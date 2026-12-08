@@ -35,6 +35,7 @@ import org.qortal.network.Network;
 import org.qortal.network.NetworkData;
 import org.qortal.network.Peer;
 import org.qortal.network.PeerFactory;
+import org.qortal.network.reticulum.RNSCommon.PeerMetaType;
 import org.qortal.network.PeerAddress;
 import org.qortal.network.PeerList;
 import org.qortal.network.message.ArbitraryDataFileListMessage;
@@ -734,7 +735,8 @@ public class ArbitraryDataFileListManager {
                         }
 
                         // Keep track of the source peer, for direct connections
-                        if (arbitraryDataFileListMessage.getPeerAddress() != null) {
+                        if (arbitraryDataFileListMessage.getPeerAddress() != null
+                                && Boolean.TRUE.equals(arbitraryDataFileListMessage.isDirectConnectable())) {
                             ArbitraryDataFileManager.getInstance().addDirectConnectionInfoIfUnique(
                                     new ArbitraryDirectConnectionInfo(signature, arbitraryDataFileListMessage.getPeerAddress(), arbitraryDataFileListMessage.getNodeId(), hashes, now));
                         }
@@ -1016,6 +1018,11 @@ public class ArbitraryDataFileListManager {
                 // We should only respond if we have at least one hash
                 LOGGER.trace("Preparing our response to GetArbitraryDataFileList, {}", signature58);
                 String ourAddress = getQdnContactAddress();
+                boolean directConnectable = ourAddress != null && NetworkData.getInstance().canAcceptInbound();
+                // Mesh links do not negotiate TCP HELLO_V2 capabilities. Keep the original mesh
+                // wire address for older readers, but never advertise it as a usable TCP endpoint.
+                if (ourAddress == null && peer.getPeerMetaType() == PeerMetaType.RETICULUM)
+                    ourAddress = "null:" + Settings.getInstance().getQDNListenPort();
                 if (!hashes.isEmpty() && !peer.canReceiveQdnFileList(ourAddress)) {
                     // A legacy peer needs an address. Keep the original request eligible for relay.
                     missingRequestedHashes = null;
@@ -1038,7 +1045,7 @@ public class ArbitraryDataFileListManager {
 
                     String nodeId = NetworkData.getInstance().getOurNodeId();
                     arbitraryDataFileListMessage = new ArbitraryDataFileListMessage(signature,
-                        hashes, NTP.getTime(), 0, ourAddress, nodeId, this.isRelayAvailable, ourAddress != null && NetworkData.getInstance().canAcceptInbound());
+                        hashes, NTP.getTime(), 0, ourAddress, nodeId, this.isRelayAvailable, directConnectable);
 
                     arbitraryDataFileListMessage.setId(message.getId());
 

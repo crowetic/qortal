@@ -547,7 +547,8 @@ public class BlockMinter extends Thread {
 		PrivateKeyAccount mintingAccount = mintingAndOnlineAccounts[0];
 
 		Block block = mintTestingBlockRetainingTimestamps(repository, mintingAccount);
-		assertNotNull("Minted block must not be null", block);
+		if (block == null)
+			throw new AssertionError("Minted block must not be null");
 
 		return block;
 	}
