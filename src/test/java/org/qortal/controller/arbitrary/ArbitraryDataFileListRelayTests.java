@@ -21,6 +21,7 @@ import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.BaseTransactionData;
 import org.qortal.list.ResourceListManager;
 import org.qortal.network.IPPeer;
+import org.qortal.network.reticulum.RNSCommon.PeerMetaType;
 import org.qortal.network.Peer;
 import org.qortal.network.PeerAddress;
 import org.qortal.network.message.ArbitraryDataFileListMessage;
@@ -426,6 +427,26 @@ public class ArbitraryDataFileListRelayTests {
         assertEquals(1, requester.sent.size());
         assertTrue(otherRequester.sent.isEmpty());
         assertArrayEquals(firstHash, decodedReply(requester.sent.get(0)).getHashes().get(0));
+    }
+
+    @Test
+    public void meshCanReceiveNonDialableFileListWithoutTcpCapabilities() throws Exception {
+        prepareServing();
+        RecordingPeer mesh = new RecordingPeer(12400) {
+            @Override
+            public PeerMetaType getPeerMetaType() {
+                return PeerMetaType.RETICULUM;
+            }
+        };
+        mesh.setPeersCapabilities(null);
+        incomingRequest(mesh, 10, firstHash);
+        invoke(lists, "processNetworkGetArbitraryDataFileListMessage", new Class<?>[0]);
+
+        assertEquals(1, mesh.sent.size());
+        ArbitraryDataFileListMessage reply = decodedReply(mesh.sent.get(0));
+        assertEquals("null:" + Settings.getInstance().getQDNListenPort(), reply.getPeerAddress());
+        assertFalse(reply.isDirectConnectable());
+        assertArrayEquals(firstHash, reply.getHashes().get(0));
     }
 
     private void prepareServing() throws Exception {
