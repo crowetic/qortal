@@ -11,8 +11,9 @@ import org.qortal.data.block.BlockData;
 import org.qortal.data.block.BlockSummaryData;
 import org.qortal.data.network.PeerData;
 import org.qortal.data.transaction.PaymentTransactionData;
+import org.qortal.network.IPPeer;
 import org.qortal.network.Peer;
-import org.qortal.network.PeerAddress;
+import org.qortal.network.IPPeerAddress;
 import org.qortal.network.message.BlockSummariesV2Message;
 import org.qortal.network.message.BlockV2Message;
 import org.qortal.network.message.GetBlocksMessage;
@@ -374,7 +375,7 @@ public class SynchronizerPartialProgressTests extends Common {
 
     // Serve the actual wire formats. The advertised tip can be far beyond the retained
     // fixture, as on a live peer serving a bounded historical replacement segment.
-    private static final class ReorgPeer extends Peer {
+    private static final class ReorgPeer extends IPPeer {
         private final Fixture fixture;
         private final List<BlockSummaryData> summaries = new ArrayList<>();
         private int batchRequests;
@@ -383,7 +384,7 @@ public class SynchronizerPartialProgressTests extends Common {
         private DuringBatch onBatch;
 
         private ReorgPeer(Fixture fixture) {
-            super(new PeerData(new PeerAddress("127.0.0.1:12392")), Peer.NETWORK);
+            super(new PeerData(new IPPeerAddress("127.0.0.1:12392")), Peer.NETWORK);
             this.fixture = fixture;
             this.summaries.add(new BlockSummaryData(fixture.base));
             this.summaries.addAll(fixture.summaries);
@@ -454,7 +455,7 @@ public class SynchronizerPartialProgressTests extends Common {
         }
     }
 
-    private static final class ScriptedPeer extends Peer {
+    private static final class ScriptedPeer extends IPPeer {
         private final Fixture fixture;
         private final int availableBlocks;
         private int batchRequests;
@@ -464,7 +465,7 @@ public class SynchronizerPartialProgressTests extends Common {
         private Runnable onMissingBlock;
 
         private ScriptedPeer(Fixture fixture, int availableBlocks) {
-            super(new PeerData(new PeerAddress("127.0.0.1:12392")), Peer.NETWORK);
+            super(new PeerData(new IPPeerAddress("127.0.0.1:12392")), Peer.NETWORK);
             this.fixture = fixture;
             this.availableBlocks = availableBlocks;
             setPeersVersion("qortal-6.1.9", 0x0600010009L);

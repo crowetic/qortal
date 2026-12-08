@@ -38,9 +38,11 @@ import org.qortal.gui.Gui;
 import org.qortal.gui.SysTray;
 import org.qortal.network.Network;
 import org.qortal.network.NetworkData;
+import org.qortal.network.reticulum.RNS;
 import org.qortal.network.Peer;
 import org.qortal.network.PeerSendManagement;
 import org.qortal.network.PeerAddress;
+import org.qortal.network.PeerAddressFactory;
 import org.qortal.network.message.*;
 import org.qortal.repository.*;
 import org.qortal.repository.hsqldb.HSQLDBCacheUtils;
@@ -141,6 +143,7 @@ public class Controller extends Thread {
 	private long repositoryMaintenanceTimestamp = startTime; // ms
 	private long repositoryCheckpointTimestamp = startTime; // ms
 	private long prunePeersTimestamp = startTime + 120000; // ms
+  private long pruneRNSPeersTimestamp = startTime + 120000; // ms - allow backbone to connect before first prune
 	private long ntpCheckTimestamp = startTime; // ms
 	private long deleteExpiredTimestamp = startTime + DELETE_EXPIRED_INTERVAL; // ms
 
@@ -563,6 +566,15 @@ public class Controller extends Thread {
 			return; // Not System.exit() so that GUI can display error
 		}
 
+		//LOGGER.info("Starting Reticulum");
+		//try {
+		//	RNSNetwork rns = RNSNetwork.getInstance();
+		//	rns.start();
+		//	LOGGER.debug("Reticulum instance: {}", rns.toString());
+		//} catch (IOException | DataException e) {
+		//	LOGGER.error("Unable to start Reticulum", e);
+		//}
+
 		Runtime.getRuntime().addShutdownHook(new Thread() {
 			@Override
 			public void run() {
@@ -573,6 +585,9 @@ public class Controller extends Thread {
 
 		LOGGER.info("Starting synchronizer");
 		Synchronizer.getInstance().start();
+
+		//LOGGER.info("Starting synchronizer over Reticulum");
+		//RNSSynchronizer.getInstance().start();
 
 		LOGGER.info("Starting block minter");
 		blockMinter = new BlockMinter();
@@ -705,6 +720,15 @@ public class Controller extends Thread {
 		checkBlockMinter.schedule(new TimerTask() {
 			@Override
 			public void run() {
+				// Never resurrect the block minter during shutdown. shutdown() sets isStopping and
+				// then calls blockMinter.shutdown()+join(), which makes it not-alive — without this
+				// guard this watchdog "helpfully" restarts a fresh, non-daemon BlockMinter that then
+				// spins on an NPE (repository is tearing down → parentBlockData null) and keeps the
+				// JVM alive until stop.sh force-kills at 120s. It's a timing race with the 10-min
+				// period, so it only bites the occasional node/shutdown (test-23 wadin).
+				if (isStopping) {
+					return;
+				}
 				if (blockMinter.isAlive()) {
 					LOGGER.debug("Block minter is running? {}", blockMinter.isAlive());
 				} else if (!blockMinter.isAlive()) {
@@ -715,8 +739,17 @@ public class Controller extends Thread {
 						// Wait 10 seconds before restart
 						TimeUnit.SECONDS.sleep(10);
 
-						// Start new block minter thread
+						// Shutdown may have begun during the 10s wait — re-check before restarting.
+						if (isStopping) {
+							return;
+						}
+
+						// Start new block minter thread.
+						// A Thread can only be started once, so we must create a fresh
+						// BlockMinter instance here — calling start() on the old (terminated)
+						// one throws IllegalThreadStateException (seen in Qortal test-14).
 						LOGGER.info("Restarting block minter");
+						blockMinter = new BlockMinter();
 						blockMinter.start();
 					} catch (InterruptedException e) {
 						// Couldn't start new block minter thread
@@ -732,6 +765,8 @@ public class Controller extends Thread {
 		syncFromGenesis.schedule(new TimerTask() {
 			@Override
 			public void run() {
+        // Note: the logic in this block only works for IPPeers
+        //       might need rework to work for ReticulumPeer
 				LOGGER.debug("Start sync from genesis check.");
 				boolean canBootstrap = Settings.getInstance().getBootstrap();
 				boolean needsArchiveRebuild = false;
@@ -762,14 +797,17 @@ public class Controller extends Thread {
 
 					int index = new SecureRandom().nextInt(seeds.size());
 					String syncNode = String.valueOf(seeds.get(index));
-					PeerAddress peerAddress = PeerAddress.fromString(syncNode);
+					//PeerAddress peerAddress = PeerAddress.fromString(syncNode);
 					InetSocketAddress resolvedAddress = null;
 
 					try {
+            PeerAddress peerAddress = PeerAddressFactory.create("uri", syncNode);
 						resolvedAddress = peerAddress.toSocketAddress();
 					} catch (UnknownHostException e) {
 						throw new RuntimeException(e);
-					}
+					} catch (ReflectiveOperationException e) {
+                        throw new RuntimeException(e);
+                    }
 
 					InetSocketAddress finalResolvedAddress = resolvedAddress;
 					Peer targetPeer = seeds.stream().filter(peer -> peer.getResolvedAddress().equals(finalResolvedAddress)).findFirst().orElse(null);
@@ -814,6 +852,8 @@ public class Controller extends Thread {
 		final long repositoryCheckpointInterval = Settings.getInstance().getRepositoryCheckpointInterval();
 		long repositoryMaintenanceInterval = getRandomRepositoryMaintenanceInterval();
 		final long prunePeersInterval = 90 * 1000L; // Every 90 seconds (1.5 minutes)
+		//final long pruneRNSPeersInterval = 2 * 60 * 1000L; // Every 2 minutes
+		final long pruneRNSPeersInterval = 1 * 60 * 1000L; // Every 1 minute (during development)
 
 		// Start executor service for trimming or pruning
 		PruneManager.getInstance().start();
@@ -949,6 +989,25 @@ public class Controller extends Thread {
 					}
 				}
 
+                // Prune mesh peers
+				if (now >= pruneRNSPeersTimestamp) {
+					pruneRNSPeersTimestamp = now + pruneRNSPeersInterval;
+
+					try {
+						RNS rns = RNS.getInstance();
+						if (rns.isMeshStarted()) {
+							LOGGER.debug("Pruning Reticulum peers...");
+							rns.prunePeers();
+						} else {
+							LOGGER.debug("Skipping Reticulum prune — mesh not yet started");
+						}
+					} catch (DataException e) {
+						LOGGER.warn("Repository issue when trying to prune Reticulum peers: {}", e.getMessage());
+					} catch (Exception e) {
+						LOGGER.error("Unexpected exception pruning Reticulum peers", e);
+					}
+				}
+
 				// Delete expired transactions
 				if (now >= deleteExpiredTimestamp) {
 					deleteExpiredTimestamp = now + DELETE_EXPIRED_INTERVAL;
@@ -1015,22 +1074,46 @@ public class Controller extends Thread {
 		return peerChainTipData == null || peerChainTipData.getTimestamp() == null || peerChainTipData.getTimestamp() < minLatestBlockTimestamp;
 	};
 
+	//public static final Predicate<RNSPeer> hasNoRecentBlock2 = peer -> {
+	//	final Long minLatestBlockTimestamp = getMinimumLatestBlockTimestamp();
+	//	final BlockSummaryData peerChainTipData = peer.getChainTipData();
+	//	return peerChainTipData == null || peerChainTipData.getTimestamp() == null || peerChainTipData.getTimestamp() < minLatestBlockTimestamp;
+	//};
+
 	public static final Predicate<Peer> hasNoOrSameBlock = peer -> {
 		final BlockData latestBlockData = getInstance().getChainTip();
 		final BlockSummaryData peerChainTipData = peer.getChainTipData();
 		return peerChainTipData == null || peerChainTipData.getSignature() == null || Arrays.equals(latestBlockData.getSignature(), peerChainTipData.getSignature());
 	};
 
+	//public static final Predicate<RNSPeer> hasNoOrSameBlock2 = peer -> {
+	//	final BlockData latestBlockData = getInstance().getChainTip();
+	//	final BlockSummaryData peerChainTipData = peer.getChainTipData();
+	//	return peerChainTipData == null || peerChainTipData.getSignature() == null || Arrays.equals(latestBlockData.getSignature(), peerChainTipData.getSignature());
+	//};
+
 	public static final Predicate<Peer> hasOnlyGenesisBlock = peer -> {
 		final BlockSummaryData peerChainTipData = peer.getChainTipData();
 		return peerChainTipData == null || peerChainTipData.getHeight() == 1;
 	};
+
+	//public static final Predicate<RNSPeer> hasOnlyGenesisBlock2 = peer -> {
+	//	final BlockSummaryData peerChainTipData = peer.getChainTipData();
+	//	return peerChainTipData == null || peerChainTipData.getHeight() == 1;
+	//};
+
 
 	public static final Predicate<Peer> hasInferiorChainTip = peer -> {
 		final BlockSummaryData peerChainTipData = peer.getChainTipData();
 		final List<ByteArray> inferiorChainTips = Synchronizer.getInstance().inferiorChainSignatures;
 		return peerChainTipData == null || peerChainTipData.getSignature() == null || inferiorChainTips.contains(ByteArray.wrap(peerChainTipData.getSignature()));
 	};
+
+	//public static final Predicate<RNSPeer> hasInferiorChainTip2 = peer -> {
+	//	final BlockSummaryData peerChainTipData = peer.getChainTipData();
+	//	final List<ByteArray> inferiorChainTips = Synchronizer.getInstance().inferiorChainSignatures;
+	//	return peerChainTipData == null || peerChainTipData.getSignature() == null || inferiorChainTips.contains(ByteArray.wrap(peerChainTipData.getSignature()));
+	//};
 
 	public static final Predicate<Peer> hasOldVersion = peer -> {
 		final String minPeerVersion = Settings.getInstance().getMinPeerVersion();
@@ -1058,6 +1141,18 @@ public class Controller extends Thread {
 			return true;
 		}
 	};
+
+	//public static final Predicate<RNSPeer> hasInvalidSigner2 = peer -> {
+	//	final BlockSummaryData peerChainTipData = peer.getChainTipData();
+	//	if (peerChainTipData == null)
+	//		return true;
+  //
+	//	try (Repository repository = RepositoryManager.getRepository()) {
+	//		return Account.getRewardShareEffectiveMintingLevel(repository, peerChainTipData.getMinterPublicKey()) == 0;
+	//	} catch (DataException e) {
+	//		return true;
+	//	}
+	//};
 
 	public static final Predicate<Peer> wasRecentlyTooDivergent = peer -> {
 		Long now = NTP.getTime();
@@ -1225,6 +1320,37 @@ public class Controller extends Thread {
 			if (!isStopping) {
 				isStopping = true;
 
+				// Shutdown watchdog: if shutdown stalls (e.g. the wadin-specific Network.shutdown()
+				// hang seen in test-20..23), capture full thread dumps so the stuck thread can be
+				// identified. The periodic ThreadDumpScheduler is stopped during shutdown and can't
+				// record this. Daemon thread, so it never blocks JVM exit itself; it exits early
+				// once shutdownComplete is set at the end of a clean shutdown.
+				final java.util.concurrent.atomic.AtomicBoolean shutdownComplete = new java.util.concurrent.atomic.AtomicBoolean(false);
+				Thread shutdownWatchdog = new Thread(() -> {
+					final long start = System.currentTimeMillis();
+					// Dump before stop.sh's 120s force-kill; spaced to show progression.
+					for (long markMs : new long[] { 30_000L, 60_000L, 100_000L }) {
+						long waitMs = markMs - (System.currentTimeMillis() - start);
+						if (waitMs > 0) {
+							try {
+								Thread.sleep(waitMs);
+							} catch (InterruptedException e) {
+								Thread.currentThread().interrupt();
+								return;
+							}
+						}
+						if (shutdownComplete.get()) {
+							return;
+						}
+						LOGGER.warn("Shutdown still running after {}s", markMs / 1000);
+						// Captures a full thread dump IF the thread-dump feature is enabled
+						// (threadDumpInterval > 0); otherwise a no-op (see dumpNow).
+						ThreadDumpScheduler.getInstance().dumpNow("shutdown-hang");
+					}
+				}, "Shutdown-Watchdog");
+				shutdownWatchdog.setDaemon(true);
+				shutdownWatchdog.start();
+
 				LOGGER.info("Shutting down synchronizer");
 				Synchronizer.getInstance().shutdown();
 				try {
@@ -1293,7 +1419,17 @@ public class Controller extends Thread {
 				LOGGER.info("Backing up local data");
 				this.exportRepositoryData();
 
+                // shutdown Reticulum mesh before Network for a chance to tear down ACTIVE links gracefully
+                LOGGER.info("Shutting down Reticulum");
+                RNS.getInstance().shutdown();
+
 				LOGGER.info("Shutting down networking");
+				// Close BOTH listen sockets before either teardown starts. These calls are
+				// non-blocking; the shutdown() calls below are not. In test-17 Network.shutdown()
+				// stalled, so NetworkData.shutdown() was never reached and the QDN socket kept
+				// completing handshakes for the full 120s until stop.sh force-killed the node.
+				Network.getInstance().stopAcceptingConnections();
+				NetworkData.getInstance().stopAcceptingConnections();
 				Network.getInstance().shutdown();
 				NetworkData.getInstance().shutdown();
 				PeerSendManagement.getInstance().shutdown();
@@ -1345,6 +1481,10 @@ public class Controller extends Thread {
 
 				LOGGER.info("Shutting down NTP");
 				NTP.shutdownNow();
+
+				// Clean shutdown reached the end — stand the watchdog down so it doesn't dump.
+				shutdownComplete.set(true);
+				shutdownWatchdog.interrupt();
 
 				LOGGER.info("Shutdown complete!");
 			}

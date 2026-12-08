@@ -27,7 +27,9 @@ import org.qortal.data.network.PeerData;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.network.NetworkData;
 import org.qortal.network.Peer;
+import org.qortal.network.PeerFactory;
 import org.qortal.network.PeerAddress;
+import org.qortal.network.PeerAddressFactory;
 import org.qortal.network.PeerList;
 import org.qortal.network.PeerSendManagement;
 import org.qortal.network.PeerSendManager;
@@ -70,7 +72,7 @@ public class ArbitraryDataFileRequestThread {
             PeerData peerData = peer.getPeerData();
             // Check if peer is already in the list (by PeerData)
             boolean alreadyAdded = availablePeers.stream()
-                    .anyMatch(pd -> pd.equals(peerData));
+                    .anyMatch(pd -> pd.isSameAddress(peerData));
             if (!alreadyAdded) {
                 availablePeers.add(peerData);
             }
@@ -179,21 +181,25 @@ public class ArbitraryDataFileRequestThread {
         if (arbitraryDataFileManager.pendingPeersAndChunks()) {
             for (Map.Entry<String, List<ArbitraryFileListResponseInfo>> peerWithInfos: arbitraryDataFileManager.getPendingPeerAndChunks().entrySet()) {
 
-                String peerString = peerWithInfos.getKey();
-                PeerAddress peerAddress = new PeerAddress(peerString);
-                // We need to check by IP/Host here, and then put in the proper peer object
+                try {
+                    String peerString = peerWithInfos.getKey();
+                    PeerAddress peerAddress = PeerAddressFactory.create("uri", peerString); //new PeerAddress(peerString);
+                    // We need to check by IP/Host here, and then put in the proper peer object
 
-                LOGGER.trace("We are going to look for: {}",peerString);
-                Peer connectedPeer = NetworkData.getInstance().getPeerByPeerAddress( peerAddress );
+                    LOGGER.trace("We are going to look for: {}",peerString);
+                    Peer connectedPeer = NetworkData.getInstance().getPeerByPeerAddress( peerAddress );
 
-                if (connectedPeer == null)
-                    LOGGER.debug("connectedPeer is null, not connected, {}", peerString);
-                //if (connectedPeer != null && completeConnectedPeers.contains(connectedPeer)) {            // If the peer is now connected
-                if (connectedPeer != null ) {            // If the peer is now connected
-                    LOGGER.trace("We are adding responseInfos from the queue");
-                    responseInfos.addAll(peerWithInfos.getValue());     // add all responseInfos for this peer to the list
-                    arbitraryDataFileManager.removePeerTimeOut(peerString);
-                    arbitraryDataFileManager.setIsConnecting(peerString, false);
+                    if (connectedPeer == null)
+                        LOGGER.debug("connectedPeer is null, not connected, {}", peerString);
+                    //if (connectedPeer != null && completeConnectedPeers.contains(connectedPeer)) {            // If the peer is now connected
+                    if (connectedPeer != null ) {            // If the peer is now connected
+                        LOGGER.trace("We are adding responseInfos from the queue");
+                        responseInfos.addAll(peerWithInfos.getValue());     // add all responseInfos for this peer to the list
+                        arbitraryDataFileManager.removePeerTimeOut(peerString);
+                        arbitraryDataFileManager.setIsConnecting(peerString, false);
+                    }
+                } catch (ReflectiveOperationException e) {
+                    LOGGER.error("Exception when creating peer address", e);
                 }
             }
         }
@@ -244,17 +250,21 @@ public class ArbitraryDataFileRequestThread {
                     // Peer not connected - create Peer from PeerData if needed for pending/connect
                     Peer peer;
                     PeerData peerData = responseInfo.getPeerData();
-                    if (peerData != null) {
-                        peer = new Peer(peerData, Peer.NETWORKDATA);
-                    } else {
-                        LOGGER.warn("Cannot create Peer: PeerData is null for responseInfo with hash {}", responseInfo.getHash58());
-                        continue;
-                    }
-                    arbitraryDataFileManager.addResponseToPending(peer, responseInfo);
-                    if (!arbitraryDataFileManager.getIsConnectingPeer(peer.toString())) {
-                        LOGGER.trace("Forcing Connect for QDN to: {}", peer);
-                        arbitraryDataFileManager.setIsConnecting(peer.toString(), true);
-                        NetworkData.getInstance().forceConnectPeerAsync(peer);
+                    try {
+                        if (peerData != null) {
+                                peer = PeerFactory.create("peer-data", peerData, Peer.NETWORKDATA);
+                        } else {
+                            LOGGER.warn("Cannot create Peer: PeerData is null for responseInfo with hash {}", responseInfo.getHash58());
+                            continue;
+                        }
+                        arbitraryDataFileManager.addResponseToPending(peer, responseInfo);
+                        if (!arbitraryDataFileManager.getIsConnectingPeer(peer.toString())) {
+                            LOGGER.trace("Forcing Connect for QDN to: {}", peer);
+                            arbitraryDataFileManager.setIsConnecting(peer.toString(), true);
+                            NetworkData.getInstance().forceConnectPeerAsync(peer);
+                        }
+                    } catch (ReflectiveOperationException e) {
+                        LOGGER.warn("Exception when creating data peer", e);
                     }
                     continue;
                 }

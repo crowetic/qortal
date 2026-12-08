@@ -41,6 +41,13 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
+import org.qortal.network.reticulum.RNS;
+import org.qortal.network.reticulum.ReticulumPeer;
+import org.qortal.network.reticulum.RNSCommon.PeerMetaType;
+import static io.reticulum.link.LinkStatus.ACTIVE;
+import static java.util.Objects.nonNull;
+import static org.apache.commons.codec.binary.Hex.encodeHexString;
+
 // For managing peers
 public class Network {
     private static final Logger LOGGER = LogManager.getLogger(Network.class);
@@ -75,6 +82,36 @@ public class Network {
      * Maximum time allowed for handshake to complete, in milliseconds.
      */
     private static final long HANDSHAKE_TIMEOUT = 60 * 1000L; // ms
+    /**
+     * Time budget for acquiring a repository connection to persist known peers during shutdown.
+     * Kept well inside stop.sh's 120s force-kill so a stalled pool cannot cost us a clean stop.
+     */
+    private static final long SHUTDOWN_REPOSITORY_TIMEOUT_MS = 10 * 1000L; // ms
+    /**
+     * Time budget for the UPnP port release during shutdown, which does blocking SSDP discovery.
+     */
+    private static final long SHUTDOWN_UPNP_TIMEOUT_MS = 5 * 1000L; // ms
+    /**
+     * Wall-clock budget for re-persisting known peers during shutdown. The save is one INSERT per
+     * peer and non-critical, so it is capped to keep total shutdown well under stop.sh's 120s
+     * force-kill on nodes with large peer tables (test-25 wadin hang).
+     */
+    private static final long SHUTDOWN_PEER_SAVE_BUDGET_MS = 10 * 1000L; // ms
+    /**
+     * Bounds on how long the scheduler loop sleeps when it finds no task due. See
+     * {@link #idleSleepMillis}.
+     */
+    private static final long MIN_IDLE_SLEEP = 25L; // ms
+    private static final long MAX_IDLE_SLEEP = 250L; // ms
+    /**
+     * How often the scheduler scans the peer lists for a due ping. The scan itself is the cost:
+     * it streams every handshaked and connected peer calling getPingTask(). Previously it ran on
+     * every loop iteration (up to ~40 Hz), so on a node whose peer lists have bloated with stale
+     * Reticulum entries it pinned Network-Scheduler near 100% of a core (test-20 wadin). Pings are
+     * due only every PING_INTERVAL (40s), so 250 ms (4 Hz) keeps them prompt while cutting the scan
+     * rate ~10x; 4 Hz still comfortably covers the max natural ping rate (~maxPeers/40s).
+     */
+    private static final long PING_CHECK_INTERVAL = 250L; // ms
 
     private static final byte[] MAINNET_MESSAGE_MAGIC = new byte[]{0x51, 0x4f, 0x52, 0x54}; // QORT
     // Magic for devnet. Only use for testing and development.
@@ -115,7 +152,20 @@ public class Network {
     private long nextDisconnectionCheck = 0L;
 
     private final List<PeerData> allKnownPeers = new ArrayList<>();
-    
+
+    /**
+     * Cache backing {@link #buildPeersMessage} — the advertised PEERS_V2 address list, rebuilt at
+     * most every {@link #PEERS_MESSAGE_CACHE_TTL}. Two variants: {@code local} includes local/LAN
+     * addresses (only sent to local peers), {@code remote} omits them. Rebuilding is the expensive
+     * part (known-peer snapshot + a blocking DNS lookup per peer); caching keeps it off the
+     * per-request path that was the hottest compiled code and the recurring SIGSEGV site on wadin.
+     */
+    private static final long PEERS_MESSAGE_CACHE_TTL = 60 * 1000L; // ms
+    private final Object peersMessageCacheLock = new Object();
+    private volatile List<PeerAddress> cachedPeerAddressesLocal = null;
+    private volatile List<PeerAddress> cachedPeerAddressesRemote = null;
+    private volatile long cachedPeerAddressesTimestamp = 0L;
+
     /**
      * Track whether the last peer selected was from the backoff list.
      * Used to determine retry interval when isolated.
@@ -247,6 +297,8 @@ public class Network {
     private final AtomicLong nextConnectTaskTimestamp = new AtomicLong(0L);
     /** Scheduler state: when to do next broadcast. */
     private final AtomicLong nextBroadcastTimestamp = new AtomicLong(0L);
+    /** Scheduler state: when to next scan peers for a due ping. */
+    private final AtomicLong nextPingCheckTimestamp = new AtomicLong(0L);
 
     private Selector channelSelector;
     private ServerSocketChannel serverChannel;
@@ -272,13 +324,17 @@ public class Network {
     static final UpnpPortMapper portMapper = new UpnpPortMapper();
     private volatile boolean isShuttingDown = false;
 
+    private static volatile RNS rns;
+
     // Constructors
 
     private Network() {
         maxMessageSize = 4 + 1 + 4 + BlockChain.getInstance().getMaxBlockSize();
 
         minOutboundPeers = Settings.getInstance().getMinOutboundPeers();
-        maxPeers = Settings.getInstance().getMaxPeers();
+        //maxPeers = Settings.getInstance().getMaxPeers();
+        var settings = Settings.getInstance();
+        maxPeers = settings.getIpMaxPeers() + settings.getReticulumMaxPeers();
 
         // Worker pool: message handling only (MessageTask, PingTask, ConnectTask, BroadcastTask).
         // I/O (select/read/write) runs on dedicated ioThread; workers never touch sockets.
@@ -339,9 +395,14 @@ public class Network {
                 Long addedWhen = NTP.getTime();
                 String addedBy = "fixedNetwork";
                 List<PeerAddress> peerAddresses = new ArrayList<>();
-                for (String address : fixedNetwork) {
-                    PeerAddress peerAddress = PeerAddress.fromString(address);
-                    peerAddresses.add(peerAddress);
+                try {
+                    for (String address : fixedNetwork) {
+                        //PeerAddress peerAddress = PeerAddress.fromString(address);
+                        PeerAddress peerAddress = PeerAddressFactory.create("uri", address); // only IPPeer
+                        peerAddresses.add(peerAddress);
+                    }
+                } catch (ReflectiveOperationException e) {
+                    LOGGER.error("Can't add peer address to fixed network: {}", e.getMessage());
                 }
                 List<PeerData> peers = peerAddresses.stream()
                         .map(peerAddress -> new PeerData(peerAddress, addedWhen, addedBy))
@@ -378,6 +439,22 @@ public class Network {
         } catch (IOException | DataException e) {
             LOGGER.error("Unable to start second network for data (QDN)", e);
         }
+
+        // Launch the Reticulum mesh on its own daemon thread. Its init (new Reticulum(), interface
+        // connections, initial announces) must never block Network.start() from returning —
+        // otherwise a mesh that is slow or fails to form would stall the rest of
+        // Controller.startup() (synchronizer, block minter, ...). IP peers form independently of
+        // the mesh; consumers of RNS already guard on RNS.isMeshStarted().
+        LOGGER.info("Starting Reticulum (async)");
+        Thread rnsStartThread = new Thread(() -> {
+            try {
+                RNS.getInstance().start();
+            } catch (Exception e) {
+                LOGGER.error("Unable to start Reticulum mesh", e);
+            }
+        }, "RNS-Startup");
+        rnsStartThread.setDaemon(true);
+        rnsStartThread.start();
     }
 
     // Getters / setters
@@ -708,13 +785,28 @@ public class Network {
     // Peer lists
 
     public List<PeerData> getAllKnownPeers() {
+        // Snapshot the IP known-peer list under its lock, then append Reticulum peers OUTSIDE the
+        // lock. Previously the RNS call ran while holding the allKnownPeers monitor, and the whole
+        // thing was piped through .distinct() — but PeerData has no Object.equals override, so
+        // distinct() only de-duplicated by object identity (a no-op here) at O(n) cost. Dropping it
+        // and releasing the lock before the RNS call cuts contention on this hot path (see the
+        // test-19 buildPeersMessage crash analysis).
+        List<PeerData> peers;
         synchronized (this.allKnownPeers) {
-            return new ArrayList<>(this.allKnownPeers);
+            peers = new ArrayList<>(this.allKnownPeers);
         }
+        peers.addAll(RNS.getInstance().getAllKnownPeers());
+        return peers;
     }
 
     public List<Peer> getImmutableConnectedPeers() {
         return this.immutableConnectedPeers;
+    }
+
+    public List<Peer> getImmutableConnectedIPPeers() {
+        return this.immutableConnectedPeers.stream()
+                .filter(p -> p.getPeerData().getPeerMetaType() == PeerMetaType.IP)
+                .collect(Collectors.toList());
     }
 
     public List<Peer> getImmutableConnectedDataPeers() {
@@ -733,8 +825,12 @@ public class Network {
         // ATOMIC: Synchronize to ensure add() and List.copyOf() are atomic
         // Without this, another thread could modify the list between add() and copyOf()
         synchronized (this.connectedPeers) {
-            this.connectedPeers.add(peer);
-            this.immutableConnectedPeers = List.copyOf(this.connectedPeers);
+            // Dedup by identity: makePeerAvailable() (Reticulum) can fire more than once for the
+            // same peer object, and add() does not dedup — without this the object piles up.
+            if (this.connectedPeers.stream().noneMatch(p -> p == peer)) {
+                this.connectedPeers.add(peer);
+                this.immutableConnectedPeers = List.copyOf(this.connectedPeers);
+            }
         }
     }
 
@@ -762,62 +858,71 @@ public class Network {
 
     public boolean requestDataFromPeer(String peerAddressString, byte[] signature) {
         if (peerAddressString != null) {
-            PeerAddress peerAddress = PeerAddress.fromString(peerAddressString);
-            PeerData peerData = null;
+            //PeerAddress peerAddress = PeerAddress.fromString(peerAddressString);
+            try {
+                //PeerAddress peerAddress = null;
+                PeerData peerData = null;
 
-            // Reuse an existing PeerData instance if it's already in the known peers list
-            synchronized (this.allKnownPeers) {
-                peerData = this.allKnownPeers.stream()
-                        .filter(knownPeerData -> knownPeerData.getAddress().equals(peerAddress))
-                        .findFirst()
-                        .orElse(null);
-            }
+                final PeerAddress peerAddress = PeerAddressFactory.create("uri", peerAddressString);
 
-            if (peerData == null) {
-                // Not a known peer, so we need to create one
-                Long addedWhen = NTP.getTime();
-                String addedBy = "requestDataFromPeer";
-                peerData = new PeerData(peerAddress, addedWhen, addedBy);
-            }
-
-
-
-            // Check if we're already connected to and handshaked with this peer
-            Peer connectedPeer = this.getImmutableConnectedPeers().stream()
-                        .filter(p -> p.getPeerData().getAddress().equals(peerAddress))
-                        .findFirst()
-                        .orElse(null);
-
-            boolean isConnected = (connectedPeer != null);
-
-            boolean isHandshaked = this.getImmutableHandshakedPeers().stream()
-                    .anyMatch(p -> p.getPeerData().getAddress().equals(peerAddress));
-
-            if (isConnected && isHandshaked) {
-                // Already connected
-                return this.requestDataFromConnectedPeer(connectedPeer, signature);
-            }
-            else {
-                // We need to connect to this peer before we can request data
-                try {
-                    if (!isConnected) {
-                        // Add this signature to the list of pending requests for this peer
-                        LOGGER.debug("Making connection to peer {} to request files for signature {}...", peerAddressString, Base58.encode(signature));
-                        Peer peer = new Peer(peerData, Peer.NETWORK);
-                        peer.setIsDataPeer(true);
-                        peer.addPendingSignatureRequest(signature);
-                        return this.connectPeer(peer);
-                        // If connection (and handshake) is successful, data will automatically be requested
-                    }
-                    else if (!isHandshaked) {
-                        LOGGER.debug("Peer {} is connected but not handshaked. Not attempting a new connection.", peerAddress);
-                        return false;
-                    }
-
-                } catch (InterruptedException e) {
-                    LOGGER.debug("Interrupted when connecting to peer {}", peerAddress);
-                    return false;
+                // Reuse an existing PeerData instance if it's already in the known peers list
+                synchronized (this.allKnownPeers) {
+                    peerData = this.allKnownPeers.stream()
+                            .filter(knownPeerData -> knownPeerData.getAddress().equals(peerAddress))
+                            .findFirst()
+                            .orElse(null);
                 }
+
+                if (peerData == null) {
+                    // Not a known peer, so we need to create one
+                    Long addedWhen = NTP.getTime();
+                    String addedBy = "requestDataFromPeer";
+                    peerData = new PeerData(peerAddress, addedWhen, addedBy);
+                }
+
+
+                // Check if we're already connected to and handshaked with this peer
+                Peer connectedPeer = this.getImmutableConnectedPeers().stream()
+                            .filter(p -> p.getPeerData().getAddress().equals(peerAddress))
+                            .findFirst()
+                            .orElse(null);
+
+                boolean isConnected = (connectedPeer != null);
+
+                boolean isHandshaked = this.getImmutableHandshakedPeers().stream()
+                        .anyMatch(p -> p.getPeerData().getAddress().equals(peerAddress));
+
+                if (isConnected && isHandshaked) {
+                    // Already connected
+                    return this.requestDataFromConnectedPeer(connectedPeer, signature);
+                }
+                else {
+                    // We need to connect to this peer before we can request data
+                    try {
+                        if (!isConnected) {
+                            // Add this signature to the list of pending requests for this peer
+                            LOGGER.debug("Making connection to peer {} to request files for signature {}...", peerAddressString, Base58.encode(signature));
+                            //Peer peer = new Peer(peerData, Peer.NETWORK);
+                            Peer peer = PeerFactory.create("peer-data", peerData, Peer.NETWORK);
+                            peer.setIsDataPeer(true);
+                            peer.addPendingSignatureRequest(signature);
+                            return this.connectPeer(peer);
+                            // If connection (and handshake) is successful, data will automatically be requested
+                        }
+                        else if (!isHandshaked) {
+                            LOGGER.debug("Peer {} is connected but not handshaked. Not attempting a new connection.", peerAddress);
+                            return false;
+                        }
+
+                    } catch (InterruptedException e) {
+                        LOGGER.info("Interrupted when connecting to peer {}", peerAddress);
+                        return false;
+                    } catch (ReflectiveOperationException e) {
+                        LOGGER.warn("Exception when trying to request data from peer {}", peerAddress, e);
+                    }
+                }
+            } catch (ReflectiveOperationException e) {
+                LOGGER.error("Can't create peer address: {}", e.getMessage());
             }
         }
         return false;
@@ -839,12 +944,21 @@ public class Network {
         return this.immutableHandshakedPeers;
     }
 
+    public List<Peer> getImmutableHandshakedIPPeers() {
+        return this.immutableHandshakedPeers.stream()
+                .filter(p -> p.getPeerData().getPeerMetaType() == PeerMetaType.IP)
+                .collect(Collectors.toList());
+    }
+
     public void addHandshakedPeer(Peer peer) {
         // ATOMIC: Synchronize to ensure add() and List.copyOf() are atomic
         // Without this, another thread could modify the list between add() and copyOf()
         synchronized (this.handshakedPeers) {
-            this.handshakedPeers.add(peer);
-            this.immutableHandshakedPeers = List.copyOf(this.handshakedPeers);
+            // Dedup by identity (see addConnectedPeer).
+            if (this.handshakedPeers.stream().noneMatch(p -> p == peer)) {
+                this.handshakedPeers.add(peer);
+                this.immutableHandshakedPeers = List.copyOf(this.handshakedPeers);
+            }
         }
 
         // Also add to outbound handshaked peers cache
@@ -881,8 +995,11 @@ public class Network {
         // ATOMIC: Synchronize to ensure add() and List.copyOf() are atomic
         // Without this, another thread could modify the list between add() and copyOf()
         synchronized (this.outboundHandshakedPeers) {
-            this.outboundHandshakedPeers.add(peer);
-            this.immutableOutboundHandshakedPeers = List.copyOf(this.outboundHandshakedPeers);
+            // Dedup by identity (see addConnectedPeer).
+            if (this.outboundHandshakedPeers.stream().noneMatch(p -> p == peer)) {
+                this.outboundHandshakedPeers.add(peer);
+                this.immutableOutboundHandshakedPeers = List.copyOf(this.outboundHandshakedPeers);
+            }
         }
     }
 
@@ -906,7 +1023,7 @@ public class Network {
         // Search handshakedPeers directly - this is the authoritative list for completed handshakes
         // This avoids potential race conditions where a peer might be in connectedPeers with
         // COMPLETED status but not yet in handshakedPeers (or vice versa)
-        return this.getImmutableHandshakedPeers().stream()
+        return this.getImmutableConnectedIPPeers().stream()
                 .filter(peer -> Arrays.equals(peer.getPeersPublicKey(), publicKey))
                 .findFirst().orElse(null);
     }
@@ -920,6 +1037,11 @@ public class Network {
         PeerAddress peerAddress = peerData.getAddress();
         return this.selfPeers.stream().anyMatch(selfPeer -> selfPeer.equals(peerAddress));
     };
+
+    //private final Predicate<PeerData> isNotIPPeer = peerData -> {
+    //    PeerMetaType peerMetaType = peerData.getPeerMetaType();
+    //    return this.getImmutableConnectedPeers().stream().anyMatch(Ppeer -> peerType.equals(PeerMetaType.RETICULUM));
+    //};
 
     private final Predicate<PeerData> isConnectedPeer = peerData -> {
         PeerAddress peerAddress = peerData.getAddress();
@@ -941,10 +1063,15 @@ public class Network {
 
     public static void installInitialPeers(Repository repository) throws DataException {
         for (String address : INITIAL_PEERS) {
-            PeerAddress peerAddress = PeerAddress.fromString(address);
+            try {
+                //PeerAddress peerAddress = PeerAddress.fromString(address);
+                PeerAddress peerAddress = PeerAddressFactory.create("uri", address);
 
-            PeerData peerData = new PeerData(peerAddress, System.currentTimeMillis(), "INIT");
-            repository.getNetworkRepository().save(peerData);
+                PeerData peerData = new PeerData(peerAddress, System.currentTimeMillis(), "INIT");
+                repository.getNetworkRepository().save(peerData);
+            } catch (ReflectiveOperationException e) {
+                LOGGER.error("Can't create peer address: {}", e.getMessage());
+            }
         }
 
         repository.saveChanges();
@@ -1048,8 +1175,13 @@ public class Network {
                         // key was cancelled between isValid() and isReadable/isWritable
                     } catch (RuntimeException e) {
                         LOGGER.warn("Invalid peer I/O operation on {}", socketChannel, e);
-                        if (key.attachment() instanceof Peer)
-                            ((Peer) key.attachment()).disconnect("Invalid peer I/O operation");
+                        if (key.attachment() instanceof Peer) {
+                            try {
+                                ((Peer) key.attachment()).disconnect("Invalid peer I/O operation");
+                            } catch (RuntimeException cleanupFailure) {
+                                LOGGER.debug("Unable to disconnect peer after I/O failure", cleanupFailure);
+                            }
+                        }
                     }
                 }
             }
@@ -1123,7 +1255,7 @@ public class Network {
                         LOGGER.debug("Worker pool rejected scheduler task (pool full or shutting down)");
                     }
                 } else {
-                    Thread.sleep(10);
+                    Thread.sleep(idleSleepMillis(now));
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -1141,6 +1273,34 @@ public class Network {
         LOGGER.debug("Network scheduler loop exiting");
     }
 
+    /**
+     * How long to sleep when no task was due, derived from the nearest deadline the scheduler
+     * actually knows about (next connect, next broadcast) and clamped to
+     * [{@value #MIN_IDLE_SLEEP}, {@value #MAX_IDLE_SLEEP}] ms.
+     * <p>
+     * This loop used to sleep a flat 10ms, i.e. ~100 wakeups/sec forever, each one re-streaming
+     * the handshaked and connected peer lists in {@link #maybeProducePeerPingTask}. Nothing here
+     * runs anywhere near that often — pings are every 40s, broadcasts every 30s, and the connect
+     * task reschedules at +1s — so almost every wakeup was wasted work. The cost is a fixed
+     * wakeup rate, so it lands as a fixed share of one core and hurts in inverse proportion to
+     * CPU speed: ~7% on a fast dev box, but 60%+ on the 2-4 core nodes some testers run.
+     * <p>
+     * The upper clamp matters as much as the lower one: peer ping deadlines are not tracked here,
+     * and peers can be added or timestamps moved by other threads while we sleep, so capping the
+     * sleep bounds how stale our view can get. At {@value #MAX_IDLE_SLEEP}ms that staleness is
+     * negligible against a 40s ping interval, while cutting idle wakeups by up to 25x.
+     */
+    private long idleSleepMillis(Long now) {
+        if (now == null)
+            return MIN_IDLE_SLEEP;
+
+        long nearestDeadline = Math.min(nextPingCheckTimestamp.get(),
+                Math.min(nextConnectTaskTimestamp.get(), nextBroadcastTimestamp.get()));
+        long untilDue = nearestDeadline - now;
+
+        return Math.max(MIN_IDLE_SLEEP, Math.min(MAX_IDLE_SLEEP, untilDue));
+    }
+
     /** Produces one Ping, Connect, or Broadcast task if due; otherwise null. */
     private ExecuteProduceConsume.Task producePingConnectOrBroadcastTask(Long now) {
         ExecuteProduceConsume.Task task = maybeProducePeerPingTask(now);
@@ -1156,6 +1316,14 @@ public class Network {
     }
 
     private ExecuteProduceConsume.Task maybeProducePeerPingTask(Long now) {
+        // Throttle the scan (not just the pings): it streams the whole handshaked + connected peer
+        // lists, which on a churned node bloat with stale Reticulum entries. Running it every loop
+        // iteration was the Network-Scheduler CPU sink on wadin (test-20).
+        if (now == null || now < nextPingCheckTimestamp.get()) {
+            return null;
+        }
+        nextPingCheckTimestamp.set(now + PING_CHECK_INTERVAL);
+
         ExecuteProduceConsume.Task task = getImmutableHandshakedPeers().stream()
                 .map(peer -> peer.getPingTask(now))
                 .filter(Objects::nonNull)
@@ -1191,14 +1359,46 @@ public class Network {
                         properlyConnectedFixedPeers++;
                 }
             }
+            // These "we already have enough peers" exits must advance nextConnectTaskTimestamp
+            // like the normal path below. Returning without it left the deadline permanently in
+            // the past on a well-connected fixed-network node, so the scheduler re-ran this whole
+            // scan — including the nested fixedNetwork.anyMatch over every handshaked peer — on
+            // every single loop iteration, and idleSleepMillis() could never sleep past its floor.
             if (properlyConnectedFixedPeers >= fixedNetwork.size() && getImmutableOutboundHandshakedPeers().size() >= minOutboundPeers) {
+                nextConnectTaskTimestamp.set(now + 1000L);
                 return null;
             }
-        } else {
-            if (getImmutableOutboundHandshakedPeers().size() >= minOutboundPeers) {
+
+            // only IPPeer know about Handshake.COMPLETED
+            //var iOHP = getImmutableHandshakedPeers().stream()
+            var iOHP = getImmutableHandshakedIPPeers().stream()
+                    .filter(peer -> peer.getHandshakeStatus() == Handshake.COMPLETED)
+                    .collect(Collectors.toList());
+            if (iOHP.size() >= minOutboundPeers) {
+                nextConnectTaskTimestamp.set(now + 1000L);
                 return null;
             }
         }
+        // Steady-state fast path: if we already have our target of outbound IP peers, skip the
+        // getConnectablePeer() scan entirely. That scan runs on THIS (scheduler) thread once per
+        // second and is O(allKnownPeers) — several removeIf passes, one with a per-element inner
+        // stream over connected peers, plus getAllKnownPeers()'s distinct() — so on a long-lived
+        // node with a large known-peer table it comes to dominate scheduler CPU (test-18:
+        // Network-Scheduler ramped to 80%+ on node5/wadin over 1-2h as the peer table grew).
+        // connectPeer() already enforces this exact ceiling, but only after the scan has been paid
+        // for on a worker thread and then discards the picked peer — so at target the scan is pure
+        // waste. Fixed-network peering is intentionally excluded: the block above may need to
+        // reconnect a wrongly-directed fixed peer even when the outbound count is already met.
+        if (!hasFixedNetwork) {
+            long outboundIPCount = getImmutableOutboundHandshakedPeers().stream()
+                    .filter(peer -> peer.getPeerMetaType() == PeerMetaType.IP)
+                    .count();
+            if (outboundIPCount >= minOutboundPeers) {
+                nextConnectTaskTimestamp.set(now + 1000L);
+                return null;
+            }
+        }
+
         boolean hasNoPeers = getImmutableHandshakedPeers().isEmpty();
         if (hasNoPeers && lastPeerWasFromBackoff) {
             nextConnectTaskTimestamp.set(now + ISOLATION_RETRY_INTERVAL);
@@ -1352,8 +1552,9 @@ public class Network {
         }
         
         // Group handshaked peers by their nodeId (reading from immutable snapshot)
+        // exclude ReticulumPeers
         Map<String, List<Peer>> byNodeId = getImmutableHandshakedPeers().stream()
-                .filter(p -> p.getPeersNodeId() != null)
+                .filter(p -> p.getPeersNodeId() != null && p.getPeerMetaType() != PeerMetaType.RETICULUM)
                 .collect(Collectors.groupingBy(Peer::getPeersNodeId));
         
         // Grace period before enforcing direction on single connections
@@ -1478,33 +1679,41 @@ public class Network {
             peers.removeIf(peerData -> peerData.getLastAttempted() != null
                 && (peerData.getLastConnected() == null
                 || peerData.getLastConnected() < peerData.getLastAttempted())
-                && peerData.getLastAttempted() > lastAttemptedThreshold);
+                && peerData.getLastAttempted() > lastAttemptedThreshold
+                || peerData.getPeerMetaType() == PeerMetaType.RETICULUM);
 
             // Don't consider peers that we know loop back to ourself
             synchronized (this.selfPeers) {
                 peers.removeIf(isSelfPeer);
             }
 
-            // Don't consider already connected peers (simple address match)
-            peers.removeIf(isConnectedPeer);
-
             // CRITICAL FIX: Don't consider peers we're already connected to by nodeId
             // This handles cases where we have an inbound connection on an ephemeral port
             // but allKnownPeers has the listen port (common with peer discovery/persistence)
             // EXCEPTION: For fixed peers, allow connection attempts if existing connection is wrong direction
+            //
+            // Precompute nodeId -> connected peer ONCE. Previously the removeIf below re-scanned
+            // the entire connected-peers list for every known peer, making this O(allKnownPeers x
+            // connectedPeers). On IP-starved nodes with a large known-peer table this scan runs on
+            // the Network-Scheduler thread every second (the fast-path guard only skips it once the
+            // outbound-IP target is met) and dominated scheduler CPU (test-31: caught mid-scan in
+            // ~26% of thread dumps). Building the map first makes it O(allKnownPeers + connectedPeers).
+            Map<String, Peer> connectedByNodeId = new HashMap<>();
+            for (Peer connectedPeer : this.getImmutableConnectedPeers()) {
+                String nodeId = connectedPeer.getPeersNodeId();
+                if (nodeId != null)
+                    connectedByNodeId.putIfAbsent(nodeId, connectedPeer);
+            }
+
             peers.removeIf(peerData -> {
                 String peerAddress = peerData.getAddress().toString();
                 CachedNodeIdInfo cachedInfo = addressToNodeIdCache.get(peerAddress);
-                
+
                 if (cachedInfo != null) {
                     // We know this peer's nodeId - check if already connected
                     String candidateNodeId = cachedInfo.nodeId;
-                    Peer existingPeer = this.getImmutableConnectedPeers().stream()
-                            .filter(peer -> peer.getPeersNodeId() != null 
-                                   && peer.getPeersNodeId().equals(candidateNodeId))
-                            .findFirst()
-                            .orElse(null);
-                    
+                    Peer existingPeer = connectedByNodeId.get(candidateNodeId);
+
                     if (existingPeer != null) {
                         // Already connected to this nodeId - but check if direction is correct
                         // For fixed peers, if direction is wrong, allow reconnection attempt
@@ -1596,7 +1805,7 @@ public class Network {
 
             // Pick candidate
             PeerData peerData = peers.get(peerIndex);
-            Peer newPeer = new Peer(peerData, Peer.NETWORK);
+            Peer newPeer = PeerFactory.create("peer-data", peerData, Peer.NETWORK);
             newPeer.setIsDataPeer(false);
 
             // Update connection attempt info
@@ -1610,15 +1819,26 @@ public class Network {
         } catch (DataException e) {
             LOGGER.error("Repository issue while finding a connectable peer", e);
             return null;
+        } catch (ReflectiveOperationException e) {
+            LOGGER.error("Error while creating peer from peerData", e);
+            return null;
         }
 
-        
+        //// Update connection attempt info
+        //peerData.setLastAttempted(now);
+        //
+        //return newPeer;
     }
 
     public boolean connectPeer(Peer newPeer) throws InterruptedException {
-        // Also checked before creating PeerConnectTask
-        if (getImmutableOutboundHandshakedPeers().size() >= minOutboundPeers)
+        // Count outbound IP peers only — Reticulum peers are in the outbound list too
+        // so we must filter by type, and we must count only outbound to match master semantics.
+        long outboundIPCount = getImmutableOutboundHandshakedPeers().stream()
+                .filter(peer -> peer.getPeerMetaType() == PeerMetaType.IP)
+                .count();
+        if (outboundIPCount >= minOutboundPeers) {
             return false;
+        }
 
         SocketChannel socketChannel = newPeer.connect(Peer.NETWORK);
         if (socketChannel == null) {
@@ -1665,13 +1885,12 @@ public class Network {
             return;
         }
 
-	// Find peers that have reached their maximum connection age, and disconnect them
-	// Exception: never disconnect fixed peers (prevents unnecessary churn on bootstrap nodes)
-	List<Peer> peersToDisconnect = this.getImmutableConnectedPeers().stream()
-			.filter(peer -> !peer.isSyncInProgress())
-			.filter(peer -> !isFixedPeer(peer.getPeerData().getAddress()))
-			.filter(peer -> peer.hasReachedMaxConnectionAge())
-			.collect(Collectors.toList());
+        // Find (ip) peers that have reached their maximum connection age, and disconnect them
+        List<Peer> peersToDisconnect = this.getImmutableConnectedPeers().stream()
+                .filter(peer -> !peer.isSyncInProgress())
+			          .filter(peer -> !isFixedPeer(peer.getPeerData().getAddress()))
+                .filter(peer -> peer.hasReachedMaxConnectionAge() && peer.getPeerMetaType() == PeerMetaType.IP)
+                .collect(Collectors.toList());
 
         if (peersToDisconnect != null && !peersToDisconnect.isEmpty()) {
             for (Peer peer : peersToDisconnect) {
@@ -1876,8 +2095,14 @@ public class Network {
     }
 
     public void peerMisbehaved(Peer peer) {
-        PeerData peerData = peer.getPeerData();
-        peerData.setLastMisbehaved(NTP.getTime());
+        try {
+            if (Class.forName("org.qortal.network.Peer").isInstance(peer)) {
+                PeerData peerData = (PeerData) peer.getPeerData();
+                peerData.setLastMisbehaved(NTP.getTime());
+            }
+        } catch(ClassNotFoundException e){
+            LOGGER.error("class 'Peer' not found", e);
+        }
     }
 
     /**
@@ -1889,6 +2114,18 @@ public class Network {
                     message.getType().name(), message.getId(), peer);
         }
 
+        //RNSCommon.PeerMetaType pType = PeerMetaType.IP;
+        //if (peer.hasActivePeerLink()) {
+        //    LOGGER.trace("[{}] Message for ReticulumPeer");
+        //    pType = PeerMetaType.RETICULUM;
+        //} else {
+        //    Handshake handshakeStatus = peer.getHandshakeStatus();
+        //    if (handshakeStatus != Handshake.COMPLETED) {
+        //        onHandshakingMessage(peer, message, handshakeStatus);
+        //        return;
+        //    }
+        //    //pType = PeerMetaType.IP;
+        //}
         Handshake handshakeStatus = peer.getHandshakeStatus();
         if (handshakeStatus != Handshake.COMPLETED) {
             LOGGER.trace("Calling onHandShakingMessage : {} : on {}", handshakeStatus.toString(), peer.getPeerType());
@@ -1930,6 +2167,8 @@ public class Network {
             }
         }
 
+        //PeerMetaType pType = peer.getPeerData().getPeerMetaType();
+
         // Ordered by message type value
         switch (message.getType()) {
             case GET_PEERS:
@@ -1937,6 +2176,12 @@ public class Network {
                 break;
 
             case PING:
+                // Note: probably not necessary as Reticulu PINGs are done by RNS module (non-blocking)
+                //if (pType == PeerMetaType.RETICULUM) {
+                //    rns.onPingMessage((ReticulumPeer) peer, message);
+                //} else {
+                //    onPingMessage(peer, message);
+                //}
                 onPingMessage(peer, message);
                 break;
 
@@ -2123,6 +2368,14 @@ public class Network {
     private void onPeersV2Message(Peer peer, Message message) {
         PeersV2Message peersV2Message = (PeersV2Message) message;
 
+        //if (pType == PeerMetaType.RETICULUM) {
+        //    rns.onPeersV2Message(peer, message);
+        //}
+        if (peer.hasActivePeerLink()) {
+            RNS.getInstance().onPeersV2Message(peer, peersV2Message);
+            return;
+        }
+
         List<PeerAddress> peerV2Addresses = peersV2Message.getPeerAddresses();
 
         // First entry contains remote peer's listen port but empty address.
@@ -2296,6 +2549,8 @@ public class Network {
         // Push to NetworkData for ALL peers (inbound or outbound)
         // We want to discover all QDN-capable peers regardless of who initiated Network connection
         // Duplicate detection and direction invariant enforcement handle any race conditions
+        LOGGER.info("[QDN] onHandshakeCompleted: peer={} version={} outbound={} isAtLeastV6={}",
+                peer, peer.getPeersVersionString(), peer.isOutbound(), peer.isAtLeastVersion("6.0.0"));
         if (peer.isAtLeastVersion("6.0.0"))
             NetworkData.getInstance().addPeer(peer);
 
@@ -2326,6 +2581,7 @@ public class Network {
         // FUTURE: we may want to disconnect from this peer if we've finished requesting data from it
 
         // Start regular pings
+        // Note: For Reticulum peers regular ping is enabled the moment a Link is established
         peer.startPings();
 
         // Only the outbound side needs to send anything (after we've received handshake-completing response).
@@ -2370,50 +2626,75 @@ public class Network {
      * Returns PEERS message made from peers we've connected to recently, and this node's details
      */
     public Message buildPeersMessage(Peer peer) {
+        // Serve the address list from a periodically-rebuilt cache. Building it used to run on
+        // every GetPeers request (on Network-Worker threads): a full known-peer snapshot plus a
+        // blocking InetAddress.getByName() per peer to classify local addresses. Over wadin's very
+        // large table that made this the hottest compiled path and the recurring SIGSEGV site
+        // (test-17, test-19). The PeersV2Message constructor just serialises the (small, precomputed)
+        // list, so building it per call is cheap; only the address list is cached.
+        return new PeersV2Message(getCachedPeerAddresses(peer.isLocal()));
+    }
+
+    /**
+     * Returns the cached list of peer addresses to advertise, rebuilding it if older than
+     * {@link #PEERS_MESSAGE_CACHE_TTL}. {@code forLocalPeer} selects the variant that still
+     * includes local/LAN addresses; remote peers get the variant with those removed.
+     */
+    private List<PeerAddress> getCachedPeerAddresses(boolean forLocalPeer) {
+        if (this.cachedPeerAddressesRemote == null
+                || System.currentTimeMillis() - this.cachedPeerAddressesTimestamp > PEERS_MESSAGE_CACHE_TTL) {
+            synchronized (this.peersMessageCacheLock) {
+                // Re-check under the lock so only one thread rebuilds per interval.
+                if (this.cachedPeerAddressesRemote == null
+                        || System.currentTimeMillis() - this.cachedPeerAddressesTimestamp > PEERS_MESSAGE_CACHE_TTL) {
+                    rebuildPeerAddressCache();
+                }
+            }
+        }
+        return forLocalPeer ? this.cachedPeerAddressesLocal : this.cachedPeerAddressesRemote;
+    }
+
+    private void rebuildPeerAddressCache() {
         List<PeerData> knownPeers = this.getAllKnownPeers();
 
-        // Filter out peers that we've not connected to ever or within X milliseconds
-        final long connectionThreshold = NTP.getTime() - RECENT_CONNECTION_THRESHOLD;
-        Predicate<PeerData> notRecentlyConnected = peerData -> {
+        // Filter out peers we've not connected to ever, or not within RECENT_CONNECTION_THRESHOLD.
+        final Long ntpNow = NTP.getTime();
+        final long nowMillis = (ntpNow != null) ? ntpNow : System.currentTimeMillis();
+        final long connectionThreshold = nowMillis - RECENT_CONNECTION_THRESHOLD;
+        knownPeers.removeIf(peerData -> {
             final Long lastAttempted = peerData.getLastAttempted();
             final Long lastConnected = peerData.getLastConnected();
-
             if (lastAttempted == null || lastConnected == null) {
                 return true;
             }
-
             if (lastConnected < lastAttempted) {
                 return true;
             }
-
             if (lastConnected < connectionThreshold) {
                 return true;
             }
-
             return false;
-        };
-        knownPeers.removeIf(notRecentlyConnected);
+        });
 
-        List<PeerAddress> peerAddresses = new ArrayList<>();
-
+        List<PeerAddress> localList = new ArrayList<>();
+        List<PeerAddress> remoteList = new ArrayList<>();
         for (PeerData peerData : knownPeers) {
             try {
                 InetAddress address = InetAddress.getByName(peerData.getAddress().getHost());
-
-                // Don't send 'local' addresses if peer is not 'local'.
-                // e.g. don't send localhost:9084 to node4.qortal.org
-                if (!peer.isLocal() && Peer.isAddressLocal(address)) {
-                    continue;
+                // Local peers may receive every address; remote peers must not be told about
+                // 'local' addresses (e.g. don't send localhost:9084 to node4.qortal.org).
+                localList.add(peerData.getAddress());
+                if (!Peer.isAddressLocal(address)) {
+                    remoteList.add(peerData.getAddress());
                 }
-
-                peerAddresses.add(peerData.getAddress());
             } catch (UnknownHostException e) {
                 // Couldn't resolve hostname to IP address so discard
             }
         }
 
-        // New format PEERS_V2 message that supports hostnames, IPv6 and ports
-        return new PeersV2Message(peerAddresses);
+        this.cachedPeerAddressesLocal = List.copyOf(localList);
+        this.cachedPeerAddressesRemote = List.copyOf(remoteList);
+        this.cachedPeerAddressesTimestamp = System.currentTimeMillis();
     }
 
     /** Builds either (legacy) HeightV2Message or (newer) BlockSummariesV2Message, depending on peer version.
@@ -2467,6 +2748,10 @@ public class Network {
                     ? latestBlockSummariesMessage
                     : heightMessage
             );
+
+            // Reticulum peers bypass PeerSendManager (no TCP socket); broadcast directly.
+            final Message rnsMessage = latestBlockSummariesMessage;
+            RNS.getInstance().broadcast(reticulumPeer -> rnsMessage);
         } catch (DataException e) {
             LOGGER.warn("Couldn't broadcast our chain tip info", e);
         }
@@ -2639,6 +2924,9 @@ public class Network {
         try {
             InetSocketAddress knownAddress = peerAddress.toSocketAddress();
 
+            //List<Peer> peers = this.getImmutableConnectedPeers().stream()
+            //        .filter(peer -> Peer.addressEquals(knownAddress, peer.getResolvedAddress()))
+            //        .collect(Collectors.toList());
             List<Peer> peers = this.getImmutableConnectedPeers().stream()
                     .filter(peer -> Peer.addressEquals(knownAddress, peer.getResolvedAddress()))
                     .collect(Collectors.toList());
@@ -2688,6 +2976,29 @@ public class Network {
             // Continue with other pruning operations
         }
 
+        // Reconcile dead Reticulum peers out of the connected/handshaked lists. A Reticulum peer is
+        // added here by ReticulumPeer.makePeerAvailable() on link-up; RNS normally removes it (via
+        // makePeerUnavailable()) when it tears the link down. But a peer that never entered RNS's
+        // linkedPeers/incomingPeers — e.g. a duplicate skipped by addLinkedPeer's dedup race — is
+        // never torn down by RNS, so it leaks here forever. The scheduler's ping scan then iterates
+        // an ever-growing list, raising Network-Scheduler CPU without bound (the wadin "canary",
+        // test-20..22). Sweeping only peers whose Link is null/CLOSED is safe and self-healing: a
+        // CLOSED link never recovers (reconnect makes a fresh Link), so no live connection is cut,
+        // and it catches leaked peers regardless of how they got in. removeConnectedPeer() also
+        // removes from handshakedPeers/outbound.
+        try {
+            for (Peer peer : this.getImmutableConnectedPeers()) {
+                if (peer.getPeerMetaType() == PeerMetaType.RETICULUM
+                        && peer instanceof ReticulumPeer
+                        && ((ReticulumPeer) peer).isLinkClosed()) {
+                    this.removeConnectedPeer(peer);
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.error("Error reconciling dead Reticulum peers: {}", e.getMessage(), e);
+            // Continue with other pruning operations
+        }
+
         // Disconnect peers that have stuck writes (no progress for 60 seconds)
         final long WRITE_STUCK_TIMEOUT = 60_000L;
         List<Peer> stuckWritePeers = this.getImmutableConnectedPeers().stream()
@@ -2706,9 +3017,17 @@ public class Network {
         // Needs a mutable copy of the unmodifiableList
         List<Peer> handshakePeers = new ArrayList<>(this.getImmutableConnectedPeers());
 
+        // Disregard any ReticulumPeer (handled in RNS). Note: this tests the peer passed to the
+        // predicate — the previous version ignored its parameter and did an anyMatch over the whole
+        // connected list, so it (a) removed EVERY peer whenever any reticulum peer was present and
+        // (b) was O(n^2) inside removeIf, a Network-Scheduler CPU sink.
+        Predicate<Peer> isReticulumPeer = peer -> peer.getPeerData().getPeerMetaType() == PeerMetaType.RETICULUM;
+        handshakePeers.removeIf(isReticulumPeer);
+
         // Disregard peers that have completed handshake or only connected recently
         handshakePeers.removeIf(peer -> peer.getHandshakeStatus() == Handshake.COMPLETED
-                || peer.getConnectionTimestamp() == null || peer.getConnectionTimestamp() > now - HANDSHAKE_TIMEOUT);
+                || peer.getConnectionTimestamp() == null || peer.getConnectionTimestamp() > now - HANDSHAKE_TIMEOUT
+                || peer.getPeerData().getPeerMetaType() == PeerMetaType.RETICULUM);
 
         for (Peer peer : handshakePeers) {
             peer.disconnect(String.format("handshake timeout at %s", peer.getHandshakeStatus().name()));
@@ -2717,8 +3036,14 @@ public class Network {
         // Clean up peers with closed sockets (zombie connections)
         // These can block new connections due to duplicate detection during handshake
         // This catches peers in any handshake state (including COMPLETED) where the socket
-        // has been closed but the peer hasn't been removed from the connected list yet
+        // has been closed but the peer hasn't been removed from the connected list yet.
+        // IMPORTANT: exclude ReticulumPeer — it is socket-less (getSocketChannel() is always null,
+        // Peer.java default), so this filter matched every healthy mesh link and disconnected it as
+        // "socket closed" on each prune cycle (~every 90s). That was the dominant cause of the very
+        // short Reticulum link lifetimes (avg ~39s before this disconnect). Reticulum liveness is
+        // owned by RNS (isUnreachable / link watchdog), not by socket state.
         List<Peer> deadPeers = this.getImmutableConnectedPeers().stream()
+                .filter(peer -> peer.getPeerData().getPeerMetaType() != PeerMetaType.RETICULUM)
                 .filter(peer -> peer.getSocketChannel() == null || !peer.getSocketChannel().isOpen())
                 .collect(Collectors.toList());
 
@@ -2732,8 +3057,10 @@ public class Network {
         // This catches the case where onDisconnect() might have failed to remove a peer
         // from handshakedPeers even though the socket is closed
         // NOTE: We only check for closed/null sockets, NOT isStopping() - that flag is set
-        // during normal disconnect flow and would incorrectly remove all disconnecting peers
+        // during normal disconnect flow and would incorrectly remove all disconnecting peers.
+        // Same Reticulum exclusion as above (socket-less peers are not zombies).
         List<Peer> zombieHandshakedPeers = this.getImmutableHandshakedPeers().stream()
+                .filter(peer -> peer.getPeerData().getPeerMetaType() != PeerMetaType.RETICULUM)
                 .filter(peer -> peer.getSocketChannel() == null || !peer.getSocketChannel().isOpen())
                 .collect(Collectors.toList());
 
@@ -2760,6 +3087,15 @@ public class Network {
             // Fetch all known peers
             List<PeerData> peers = new ArrayList<>(this.allKnownPeers);
 
+            //// caveman debugging
+            //for (PeerData pd: peers) {
+            //    if (pd.getPeerType() == PeerType.RETICULUM) {
+            //        LOGGER.debug("prunePeers - ReticuluPeer, peer data: {}", pd);
+            //    } else {
+            //        LOGGER.debug("prunePeers - NON-R, peer data: {}", pd);
+            //    }
+            //}
+
             // 'Old' peers:
             // We attempted to connect within the last day
             // but we last managed to connect over a week ago.
@@ -2777,15 +3113,28 @@ public class Network {
                 return false;
             };
 
+            Predicate<PeerData> isReticulumPeerData = peerData -> {
+                PeerMetaType peerType = peerData.getPeerMetaType();
+                return this.getImmutableConnectedPeers().stream().anyMatch(Ppeer -> peerType == PeerMetaType.RETICULUM);
+            };
+
             // Disregard peers that are NOT 'old'
             peers.removeIf(isNotOldPeer);
 
             // Don't consider already connected peers (simple address match)
             peers.removeIf(isConnectedPeer);
 
+            // Disregard any ReticulumPeer (handled in RNS)
+            peers.removeIf(isReticulumPeerData);
+
             for (PeerData peerData : peers) {
-                // Delete from known peer cache too
-                this.allKnownPeers.remove(peerData);
+                if (peerData.getPeerMetaType() == PeerMetaType.RETICULUM) {
+                    // ignore ReticuluPeer (handled in RNS)
+                    continue;
+                } else {
+                    // Delete from known peer cache too
+                    this.allKnownPeers.remove(peerData);
+                }
             }
         }
     }
@@ -2829,20 +3178,35 @@ public class Network {
         if (fixedNetwork != null && !fixedNetwork.isEmpty()) {
             return false;
         }
+        // Filter out duplicates, without resolving via DNS.
+        //
+        // This used to be a nested loop — for every known peer, a removeIf pass over the whole
+        // incoming list — i.e. O(allKnownPeers x peerAddresses) while holding the allKnownPeers
+        // monitor, once per inbound PEERS_V2 message. On a well-connected mainnet node that came to
+        // dominate a Network-Worker thread and blocked Network-Scheduler in getConnectablePeer
+        // (test-35: caught mid-merge in 14 of darlood's 40 thread dumps, 11 of the last 12).
+        //
+        // Hash the (small) incoming batch instead and make a single pass over the known peers:
+        // O(peerAddresses) to build, then one cheap probe per known peer, with an early exit as soon
+        // as the batch is exhausted. Hashing the *known* side instead would also be linear, but it
+        // allocates a set the size of the whole peer table on every message. Building the set here
+        // also de-duplicates within the batch, which the old loop never did.
+        Set<PeerAddress> candidates = new HashSet<>(peerAddresses);
+        if (candidates.isEmpty()) {
+            return false;
+        }
+
         List<PeerData> newPeers;
         synchronized (this.allKnownPeers) {
             for (PeerData knownPeerData : this.allKnownPeers) {
-                // Filter out duplicates, without resolving via DNS
-                Predicate<PeerAddress> isKnownAddress = peerAddress -> knownPeerData.getAddress().equals(peerAddress);
-                peerAddresses.removeIf(isKnownAddress);
-            }
-
-            if (peerAddresses.isEmpty()) {
-                return false;
+                if (candidates.remove(knownPeerData.getAddress()) && candidates.isEmpty()) {
+                    // Every address in this batch was already known
+                    return false;
+                }
             }
 
             // Add leftover peer addresses to known peers list
-            newPeers = peerAddresses.stream()
+            newPeers = candidates.stream()
                     .map(peerAddress -> new PeerData(peerAddress, addedWhen, addedBy))
                     .collect(Collectors.toList());
 
@@ -2856,6 +3220,10 @@ public class Network {
         for (Peer peer : getImmutableHandshakedPeers()) {
             if (this.isShuttingDown)
                 return;
+
+            // Reticulum peers have no TCP socket — skip PeerSendManager; RNS.broadcast() handles them.
+            if (peer.hasActivePeerLink())
+                continue;
 
             Message message = peerMessageBuilder.apply(peer);
 
@@ -2899,7 +3267,37 @@ public class Network {
 
     // Shutdown
 
-    public void shutdown() {
+    /**
+     * Polls {@link RepositoryManager#tryRepository()} until it yields a connection or the budget
+     * expires, returning null on timeout. Used in place of the blocking
+     * {@link RepositoryManager#getRepository()} on the shutdown path, which has no timeout and
+     * waits forever on an exhausted connection pool.
+     */
+    private static Repository tryRepositoryWithin(long timeoutMs) throws DataException {
+        final long deadline = System.currentTimeMillis() + timeoutMs;
+        while (true) {
+            Repository repository = RepositoryManager.tryRepository();
+            if (repository != null)
+                return repository;
+
+            if (System.currentTimeMillis() >= deadline)
+                return null;
+
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+    }
+
+    /**
+     * Stops accepting new inbound connections, without any of the slow teardown work in
+     * {@link #shutdown()}. Idempotent, non-blocking, and safe to call ahead of shutdown() so that
+     * this network stops taking on new peers even if some later teardown step stalls.
+     */
+    public void stopAcceptingConnections() {
         this.isShuttingDown = true;
         portMapper.shutdown();
 
@@ -2911,6 +3309,10 @@ public class Network {
                 // Not important
             }
         }
+    }
+
+    public void shutdown() {
+        stopAcceptingConnections();
 
         // Stop I/O and scheduler threads
         if (this.ioThread != null && this.ioThread.isAlive()) {
@@ -2946,29 +3348,54 @@ public class Network {
             this.networkWorkerPool.shutdownNow();
         }
 
-        try( Repository repository = RepositoryManager.getRepository() ){
+        // Persist known peers on a bounded acquisition. RepositoryManager.getRepository() blocks
+        // forever if the HSQLDB pool is exhausted, and this whole method runs before
+        // NetworkData.shutdown() — so a stall here left the QDN listen socket accepting new peers
+        // until stop.sh's 120s force-kill (test-17). Losing the saved peer list only costs us a
+        // re-bootstrap on next start; never returning costs us a clean shutdown.
+        try( Repository repository = tryRepositoryWithin(SHUTDOWN_REPOSITORY_TIMEOUT_MS) ){
+            if (repository == null) {
+                LOGGER.warn("Could not acquire repository connection within {}ms - skipping known-peer save",
+                        SHUTDOWN_REPOSITORY_TIMEOUT_MS);
+            } else {
+                // reset all known peers in database
+                int deletedCount = repository.getNetworkRepository().deleteAllPeers();
 
-            // reset all known peers in database
-            int deletedCount = repository.getNetworkRepository().deleteAllPeers();
+                LOGGER.debug("Deleted {} known peers", deletedCount);
 
-            LOGGER.debug("Deleted {} known peers", deletedCount);
+                List<PeerData> knownPeersToProcess;
+                synchronized (this.allKnownPeers) {
+                    knownPeersToProcess = new ArrayList<>(this.allKnownPeers);
+                }
 
-            List<PeerData> knownPeersToProcess;
-            synchronized (this.allKnownPeers) {
-                knownPeersToProcess = new ArrayList<>(this.allKnownPeers);
+                int addedPeerCount = 0;
+
+                // Save known peers for next start up, but TIME-BOXED. This re-inserts every known
+                // peer one row at a time (HSQLDBNetworkRepository.save → a per-row INSERT with AVL
+                // index maintenance + disk I/O). On a long-lived public node with a large peer
+                // table this loop alone ran past stop.sh's 120s force-kill — the wadin shutdown
+                // hang confirmed by the test-25 full-stack dumps (thread RUNNABLE in
+                // Network.shutdown:save → HSQLDB StatementInsert). Persisting peers is non-critical
+                // (the node re-bootstraps and re-learns), so cap the effort and move on.
+                final long peerSaveDeadline = System.currentTimeMillis() + SHUTDOWN_PEER_SAVE_BUDGET_MS;
+                for (PeerData knownPeerToProcess : knownPeersToProcess) {
+                    if (System.currentTimeMillis() > peerSaveDeadline) {
+                        LOGGER.warn("Known-peer save budget ({}ms) reached after {} of {} peers - stopping early",
+                                SHUTDOWN_PEER_SAVE_BUDGET_MS, addedPeerCount, knownPeersToProcess.size());
+                        break;
+                    }
+                    if (knownPeerToProcess.getPeerMetaType() == PeerMetaType.RETICULUM) {
+                        // don't save any ReticulumPeer
+                        continue;
+                    }
+                    repository.getNetworkRepository().save(knownPeerToProcess);
+                    addedPeerCount++;
+                }
+
+                repository.saveChanges();
+
+                LOGGER.debug("Added {} known peers", addedPeerCount);
             }
-
-            int addedPeerCount = 0;
-
-            // save all known peers for next start up
-            for (PeerData knownPeerToProcess : knownPeersToProcess) {
-                repository.getNetworkRepository().save(knownPeerToProcess);
-                addedPeerCount++;
-            }
-
-            repository.saveChanges();
-
-            LOGGER.debug("Added {} known peers", addedPeerCount);
         } catch (DataException e) {
             LOGGER.error(e.getMessage(), e);
         }

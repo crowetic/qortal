@@ -34,6 +34,7 @@ import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.network.Network;
 import org.qortal.network.NetworkData;
 import org.qortal.network.Peer;
+import org.qortal.network.PeerFactory;
 import org.qortal.network.PeerAddress;
 import org.qortal.network.PeerList;
 import org.qortal.network.message.ArbitraryDataFileListMessage;
@@ -720,7 +721,7 @@ public class ArbitraryDataFileListManager {
                             if (peerWithFilesString != null && Boolean.TRUE.equals(arbitraryDataFileListMessage.isDirectConnectable())) {
                                 PeerAddress pa = PeerAddress.fromString(peerWithFilesString);
                                 PeerData pd = new PeerData(pa, now, "INIT");
-                                Peer peerWithFiles = new Peer(pd, Peer.NETWORKDATA);
+                                Peer peerWithFiles = PeerFactory.create("peer-data", pd, Peer.NETWORKDATA);
                                 responseInfo = new ArbitraryFileListResponseInfo(hash58, signature58,
                                         peerWithFiles, nodeId, now, arbitraryDataFileListMessage.getRequestTime(), requestHops, true);
                                 LOGGER.debug("Adding QDN Direct Connect responseInfo to ArbDataFileManager peer: {} FileHash: {}", peerWithFilesString, hash58);
@@ -788,6 +789,8 @@ public class ArbitraryDataFileListManager {
                 }
 
             }
+        } catch (ReflectiveOperationException e) {
+            LOGGER.error("Exception when creating peer", e);
         } catch (Exception e) {
             LOGGER.error(e.getMessage(), e);
         }
@@ -1090,10 +1093,13 @@ public class ArbitraryDataFileListManager {
                         relayGetArbitraryDataFileListMessage.setId(message.getId());
 
                         LOGGER.debug("Rebroadcasting hash list request from peer {} for signature {} to our other peers... totalRequestTime: {}, requestHops: {}", peer, Base58.encode(signature), totalRequestTime, requestHops);
-                        NetworkData.getInstance().broadcast(
-                                broadcastPeer ->
-                                        broadcastPeer == peer || Objects.equals(broadcastPeer.getPeerData().getAddress().getHost(), peer.getPeerData().getAddress().getHost()) ? null : relayGetArbitraryDataFileListMessage
-                        );
+                        String senderHost = peer.getPeerData().getAddress().getHost();
+                        NetworkData.getInstance().broadcast(broadcastPeer -> {
+                            if (broadcastPeer == peer || senderHost != null
+                                    && senderHost.equals(broadcastPeer.getPeerData().getAddress().getHost()))
+                                return null;
+                            return relayGetArbitraryDataFileListMessage;
+                        });
                     } else {
                         LOGGER.trace("Request has reached the maximum number of allowed hops");
                     }

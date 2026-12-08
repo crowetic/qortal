@@ -169,6 +169,55 @@ public class ThreadDumpScheduler {
         }
     }
 
+    /**
+     * Writes a one-off full thread dump immediately to the thread-dumps folder, with the given
+     * filename prefix. Best-effort: never throws, and does not depend on NTP (which may be
+     * unavailable during shutdown). Used by the Controller shutdown watchdog to capture a stalled
+     * shutdown — the periodic scheduler is stopped early in shutdown, so it can't record the hang.
+     * <p>
+     * No-op unless the thread-dump feature is enabled ({@code threadDumpInterval > 0}). When
+     * disabled, the {@code thread-dumps/} folder is not guaranteed to exist and the operator hasn't
+     * opted in, so we neither create the folder nor write a dump.
+     */
+    public void dumpNow(String prefix) {
+        if (Settings.getInstance().getThreadDumpInterval() <= 0) {
+            return;
+        }
+        try {
+            String installDir = System.getProperty("user.dir");
+            File dir = new File(installDir, THREAD_DUMP_FOLDER);
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+
+            SimpleDateFormat dateFormat = new SimpleDateFormat(TIMESTAMP_FORMAT);
+            String timestamp = dateFormat.format(new Date());
+            File file = new File(dir, prefix + "-" + timestamp + ".txt");
+
+            ThreadMXBean threadMXBean = ManagementFactory.getThreadMXBean();
+            ThreadInfo[] threadInfos = threadMXBean.dumpAllThreads(true, true);
+
+            try (BufferedWriter writer = new BufferedWriter(new FileWriter(file))) {
+                writer.write("Thread dump generated at: " + new Date());
+                writer.newLine();
+                writer.write("Reason: " + prefix);
+                writer.newLine();
+                writer.newLine();
+                for (ThreadInfo threadInfo : threadInfos) {
+                    // NOT threadInfo.toString(): that truncates the stack at 8 frames, which hides
+                    // the frame we actually need when diagnosing a shutdown hang (the deep
+                    // Network.shutdown()/repository call). Write the FULL stack + held locks.
+                    writer.write(formatThreadInfo(threadInfo));
+                    writer.newLine();
+                }
+            }
+
+            LOGGER.warn("Shutdown watchdog wrote thread dump: {}", file.getAbsolutePath());
+        } catch (Exception e) {
+            LOGGER.error("Failed to write on-demand thread dump: {}", e.getMessage(), e);
+        }
+    }
+
     /** ThreadInfo.toString() stops after eight frames, hiding the callers involved in a stall. */
     static String formatThreadInfo(ThreadInfo threadInfo) {
         StringBuilder dump = new StringBuilder(2048);

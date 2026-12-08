@@ -47,7 +47,7 @@ public class PeerBufferTests extends Common {
             byte[] frame = new SignaturesMessage(signatures).toBytes();
             c.send(frame, 0, 7); // Partial wire header
             c.peer.readChannel();
-            assertEquals(Peer.RECEIVE_BUFFER_SIZE, c.buffer().capacity());
+            assertEquals(IPPeer.RECEIVE_BUFFER_SIZE, c.buffer().capacity());
             for (int offset = 7; offset < frame.length;) {
                 int length = Math.min(3179, frame.length - offset);
                 c.send(frame, offset, length);
@@ -62,7 +62,7 @@ public class PeerBufferTests extends Common {
             for (int i = 0; i < signatures.size(); i++)
                 assertArrayEquals(signatures.get(i), decoded.getSignatures().get(i));
             assertNotNull(c.pending().poll());
-            assertEquals(Peer.RECEIVE_BUFFER_SIZE, c.buffer().capacity());
+            assertEquals(IPPeer.RECEIVE_BUFFER_SIZE, c.buffer().capacity());
         }
     }
 
@@ -119,18 +119,18 @@ public class PeerBufferTests extends Common {
 
     @Test
     public void slowPeerSerializedQueueIsByteBoundedAndShutdownReturnsBudget() throws Exception {
-        AtomicLong global = (AtomicLong) FieldUtils.readStaticField(Peer.class, "globalQueuedSerializedBytes", true);
+        AtomicLong global = (AtomicLong) FieldUtils.readStaticField(IPPeer.class, "globalQueuedSerializedBytes", true);
         long baseline = global.get();
         try (Connection c = new Connection()) {
             // No selector is needed: these tests drive the socket writer directly.
             c.peer.setPeerType(-1);
             byte[] frame = new byte[512 * 1024];
-            int count = (int) (Peer.MAX_QUEUED_SERIALIZED_BYTES / frame.length);
+            int count = (int) (IPPeer.MAX_QUEUED_SERIALIZED_BYTES / frame.length);
             for (int i = 0; i < count; i++)
                 assertTrue(c.peer.sendPreSerializedMessage(i + 1, MessageType.ARBITRARY_DATA_FILE, frame.clone(), 0));
             assertFalse(c.peer.sendPreSerializedMessage(100, MessageType.ARBITRARY_DATA_FILE, frame, 0));
             assertEquals(count, c.peer.getSendQueueSize());
-            assertEquals(baseline + Peer.MAX_QUEUED_SERIALIZED_BYTES, global.get());
+            assertEquals(baseline + IPPeer.MAX_QUEUED_SERIALIZED_BYTES, global.get());
             c.peer.shutdown();
             c.peer.shutdown(); // Idempotent release
             assertEquals(0, c.peer.getSendQueueSize());
@@ -140,12 +140,12 @@ public class PeerBufferTests extends Common {
 
     @Test
     public void globalSerializedBudgetLimitsManySlowPeersAndCanBeReused() throws Exception {
-        AtomicLong global = (AtomicLong) FieldUtils.readStaticField(Peer.class, "globalQueuedSerializedBytes", true);
+        AtomicLong global = (AtomicLong) FieldUtils.readStaticField(IPPeer.class, "globalQueuedSerializedBytes", true);
         long baseline = global.get();
         List<Connection> connections = new ArrayList<>();
         try {
-            int peers = (int) (Peer.MAX_GLOBAL_QUEUED_SERIALIZED_BYTES / Peer.MAX_QUEUED_SERIALIZED_BYTES) + 1;
-            byte[] frame = new byte[(int) Peer.MAX_QUEUED_SERIALIZED_BYTES];
+            int peers = (int) (IPPeer.MAX_GLOBAL_QUEUED_SERIALIZED_BYTES / IPPeer.MAX_QUEUED_SERIALIZED_BYTES) + 1;
+            byte[] frame = new byte[(int) IPPeer.MAX_QUEUED_SERIALIZED_BYTES];
             for (int i = 0; i < peers; i++) {
                 Connection c = new Connection();
                 connections.add(c);
@@ -155,7 +155,7 @@ public class PeerBufferTests extends Common {
                     assertFalse(accepted);
                 else
                     assertTrue(accepted);
-                assertTrue(global.get() <= Peer.MAX_GLOBAL_QUEUED_SERIALIZED_BYTES);
+                assertTrue(global.get() <= IPPeer.MAX_GLOBAL_QUEUED_SERIALIZED_BYTES);
             }
             connections.get(0).peer.shutdown();
             assertTrue(connections.get(peers - 1).peer.sendPreSerializedMessage(100, MessageType.ARBITRARY_DATA_FILE, frame, 0));
@@ -168,7 +168,7 @@ public class PeerBufferTests extends Common {
 
     @Test(timeout = 10000)
     public void drainingSerializedFramesPreservesWireBytesAndReturnsBudget() throws Exception {
-        AtomicLong global = (AtomicLong) FieldUtils.readStaticField(Peer.class, "globalQueuedSerializedBytes", true);
+        AtomicLong global = (AtomicLong) FieldUtils.readStaticField(IPPeer.class, "globalQueuedSerializedBytes", true);
         long baseline = global.get();
         try (Connection c = new Connection()) {
             c.peer.setPeerType(-1);
@@ -198,7 +198,7 @@ public class PeerBufferTests extends Common {
 
     @Test
     public void concurrentProducersAndDisconnectCannotLeakSerializedBudget() throws Exception {
-        AtomicLong global = (AtomicLong) FieldUtils.readStaticField(Peer.class, "globalQueuedSerializedBytes", true);
+        AtomicLong global = (AtomicLong) FieldUtils.readStaticField(IPPeer.class, "globalQueuedSerializedBytes", true);
         long baseline = global.get();
         ExecutorService producers = Executors.newFixedThreadPool(8);
         CountDownLatch start = new CountDownLatch(1);
@@ -244,7 +244,7 @@ public class PeerBufferTests extends Common {
                 receiver = listener.accept();
             }
             receiver.configureBlocking(false);
-            peer = new Peer(new PeerData(PeerAddress.fromString("127.0.0.1:12392")), Peer.NETWORK);
+            peer = new IPPeer(new PeerData(PeerAddress.fromString("127.0.0.1:12392")), Peer.NETWORK);
             FieldUtils.writeField(peer, "socketChannel", receiver, true);
             FieldUtils.writeField(peer, "resolvedAddress", receiver.getRemoteAddress(), true);
         }

@@ -27,7 +27,7 @@ public class QdnFileListAddressTests extends Common {
 
     @Test
     public void missingContactAddressIsOptionalForRequestsAndNegotiatedForReplies() throws Exception {
-        Peer peer = new Peer(new PeerData(PeerAddress.fromString("198.51.100.5:12394")), Peer.NETWORKDATA);
+        Peer peer = new IPPeer(new PeerData(PeerAddress.fromString("198.51.100.5:12394")), Peer.NETWORKDATA);
         assertTrue(peer.canReceiveQdnFileList("198.51.100.1:12394"));
         assertFalse(peer.canReceiveQdnFileList(null));
 

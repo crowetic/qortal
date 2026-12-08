@@ -25,7 +25,11 @@ import org.qortal.data.network.PeerData;
 import org.qortal.network.Network;
 import org.qortal.network.NetworkData;
 import org.qortal.network.Peer;
+import org.qortal.network.PeerFactory;
 import org.qortal.network.PeerAddress;
+import org.qortal.network.PeerAddressFactory;
+import org.qortal.network.reticulum.RNS;
+import org.qortal.network.reticulum.ReticulumPeer;
 import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
 import org.qortal.repository.RepositoryManager;
@@ -68,6 +72,40 @@ public class PeersResource {
 	)
 	public List<ConnectedPeer> getPeers() {
 		return Network.getInstance().getImmutableConnectedPeers().stream().map(ConnectedPeer::new).collect(Collectors.toList());
+	}
+
+	@GET
+	@Path("/reticulum")
+	@Produces(MediaType.APPLICATION_JSON)
+	@Operation(
+		summary = "Fetch list of connected Reticulum (mesh) peers",
+		description = "Returns all Reticulum peers (initiator and incoming, BASE/core and DATA/qdn aspects) "
+				+ "pulled directly from the mesh layer, enriched with Reticulum-specific link details "
+				+ "(link status, aspect, lastInbound, RTT, destination hash, reachability). "
+				+ "Unlike /peers this includes DATA-aspect and incoming peers. Empty if the mesh is not started.",
+		responses = {
+			@ApiResponse(
+				content = @Content(
+					mediaType = MediaType.APPLICATION_JSON,
+					array = @ArraySchema(
+						schema = @Schema(
+							implementation = ConnectedPeer.class
+						)
+					)
+				)
+			)
+		}
+	)
+	public List<ConnectedPeer> getReticulumPeers() {
+		RNS rns = RNS.getInstance();
+		if (!rns.isMeshStarted())
+			return new ArrayList<>();
+
+		List<ReticulumPeer> peers = new ArrayList<>();
+		peers.addAll(rns.getImmutableLinkedPeers());   // initiators (BASE + DATA)
+		peers.addAll(rns.getImmutableIncomingPeers());  // incoming
+
+		return peers.stream().map(ConnectedPeer::new).collect(Collectors.toList());
 	}
 
 	@GET
@@ -179,7 +217,7 @@ public class PeersResource {
 					.orElse(null);
 
 			if (peerData != null) {
-				Peer newPeer = new Peer(peerData, Peer.NETWORKDATA);
+                Peer newPeer = PeerFactory.create("peer-data", peerData, Peer.NETWORKDATA);
 				newPeer.setIsDataPeer(true);
 				
 				// Force connect immediately (same pattern as ArbitraryDataFileRequestThread)
@@ -190,6 +228,8 @@ public class PeersResource {
 			}
 
 			return addResult ? "true" : "false";
+        } catch (ReflectiveOperationException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.PEER_FAILURE);
 		} catch (IllegalArgumentException e) {
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_NETWORK_ADDRESS);
 		} catch (DataException e) {
@@ -350,7 +390,8 @@ public class PeersResource {
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.NO_TIME_SYNC);
 
 		try {
-			PeerAddress peerAddress = PeerAddress.fromString(address);
+            //PeerAddress peerAddress = PeerAddress.fromString(address);
+            PeerAddress peerAddress = PeerAddressFactory.create("uri", address);
 
 			List<PeerAddress> newPeerAddresses = new ArrayList<>(1);
 			newPeerAddresses.add(peerAddress);
@@ -362,7 +403,9 @@ public class PeersResource {
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_NETWORK_ADDRESS);
 		} catch (DataException e) {
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
-		}
+		} catch (ReflectiveOperationException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_ADDRESS, e);
+        }
 	}
 
 	@DELETE
@@ -401,7 +444,8 @@ public class PeersResource {
 		Security.checkApiCallAllowed(request);
 
 		try {
-			PeerAddress peerAddress = PeerAddress.fromString(address);
+			//PeerAddress peerAddress = PeerAddress.fromString(address);
+            PeerAddress peerAddress = PeerAddressFactory.create("uri", address);
 
 			boolean wasKnown = Network.getInstance().forgetPeer(peerAddress);
 			return wasKnown ? "true" : "false";
@@ -411,7 +455,9 @@ public class PeersResource {
 			throw e;
 		} catch (DataException e) {
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
-		}
+		} catch (ReflectiveOperationException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_ADDRESS, e);
+        }
 	}
 
 	@DELETE
@@ -478,7 +524,8 @@ public class PeersResource {
 
 		try {
 			// Try to resolve passed address to make things easier
-			PeerAddress peerAddress = PeerAddress.fromString(targetPeerAddress);
+			//PeerAddress peerAddress = PeerAddress.fromString(targetPeerAddress);
+            PeerAddress peerAddress = PeerAddressFactory.create("uri", targetPeerAddress);
 			InetSocketAddress resolvedAddress = peerAddress.toSocketAddress();
 
 			List<Peer> peers = Network.getInstance().getImmutableHandshakedPeers();
@@ -503,7 +550,9 @@ public class PeersResource {
 		} catch (UnknownHostException e) {
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_DATA);
 		} catch (DataException e) {
-			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
+        } catch (ReflectiveOperationException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_ADDRESS, e);
 		} catch (InterruptedException e) {
 			return null;
 		}

@@ -19,6 +19,9 @@ import org.qortal.network.message.MessageException;
 import org.qortal.network.message.MessageType;
 
 
+import org.qortal.network.reticulum.ReticulumPeer;
+import static org.apache.commons.codec.binary.Hex.encodeHexString;
+
 public class PeerSendManager {
     private static final Logger LOGGER = LogManager.getLogger(PeerSendManager.class);
 
@@ -105,14 +108,16 @@ public class PeerSendManager {
         // Stage 1: Disk I/O thread pool (thread count depends on network vs data peer)
         this.diskIOExecutor = Executors.newFixedThreadPool(this.diskIOThreadCount, r -> {
             Thread t = new Thread(r);
-            t.setName("DiskIO-" + peer.getResolvedAddress().getHostString() + "-" + threadCount.getAndIncrement());
+            //t.setName("DiskIO-" + peer.getResolvedAddress().getHostString() + "-" + threadCount.getAndIncrement());
+            t.setName("DiskIO-" + peer.getPeerIndexString() + "-" + threadCount.getAndIncrement());
             return t;
         });
         
         // Stage 2: Sender thread pool (2 threads for network transmission)
         this.executor = Executors.newFixedThreadPool(SENDER_THREAD_COUNT, r -> {
             Thread t = new Thread(r);
-            t.setName("PeerSender-" + peer.getResolvedAddress().getHostString() + "-" + threadCount.getAndIncrement());
+            //t.setName("PeerSender-" + peer.getResolvedAddress().getHostString() + "-" + threadCount.getAndIncrement());
+            t.setName("DiskIO-" + peer.getPeerIndexString() + "-" + threadCount.getAndIncrement());
             LOGGER.trace("Starting new sender thread: {}", peer.toString());
             return t;
         });
@@ -243,6 +248,8 @@ public class PeerSendManager {
         }
     }
 
+    //private void start() {
+    //    executor.submit(() -> {
     /**
      * Starts the sender stage that transmits pre-loaded messages over the network.
      *

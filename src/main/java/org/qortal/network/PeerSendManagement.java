@@ -55,6 +55,10 @@ public class PeerSendManagement {
         }
     }
 
+    //public PeerSendManager getOrCreateSendManager(ReticulumPeer peer) {
+    //    return peerSendManagers.computeIfAbsent(peer.toString(), p -> new PeerSendManager(peer));
+    //}
+
     private PeerSendManagement() {
         this.cleaner = Executors.newSingleThreadScheduledExecutor();
 

@@ -449,7 +449,7 @@ public enum Handshake {
 			 * 
 			 * Always return RESPONDING - completion is handled by tryCompleteHandshake().
 			 */
-			peer.setHandshakeResponseValidated(true);
+            peer.setHandshakeResponseValidated(true);
 			
 			if (peer.tryCompleteHandshake()) {
 				LOGGER.debug("[{}] Handshake completed by RX thread (message thread) for peer {}", 

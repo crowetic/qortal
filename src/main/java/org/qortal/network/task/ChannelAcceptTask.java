@@ -6,7 +6,9 @@ import org.qortal.controller.arbitrary.ArbitraryDataFileManager;
 import org.qortal.network.Network;
 import org.qortal.network.NetworkData;
 import org.qortal.network.Peer;
+import org.qortal.network.IPPeer;
 import org.qortal.network.PeerAddress;
+import org.qortal.network.IPPeerAddress;
 import org.qortal.settings.Settings;
 import org.qortal.utils.ExecuteProduceConsume.Task;
 import org.qortal.utils.NTP;
@@ -67,7 +69,8 @@ public class ChannelAcceptTask implements Task {
             return;
         }
 
-        PeerAddress address = PeerAddress.fromSocket(socketChannel.socket());
+        //PeerAddress address = PeerAddress.fromSocket(socketChannel.socket());
+        PeerAddress address = (PeerAddress) IPPeerAddress.fromSocket(socketChannel.socket());
 
         // Only check fixed network for NETWORK
         if(networkType == Peer.NETWORK) {
@@ -95,10 +98,11 @@ public class ChannelAcceptTask implements Task {
 
             LOGGER.debug("Connection accepted from peer {}", address);
 
-            newPeer = new Peer(socketChannel, this.networkType);
+            newPeer = new IPPeer(socketChannel, this.networkType);
 
             switch (this.networkType) {
                 case Peer.NETWORK:
+                    network.addConnectedPeer(newPeer);
                     network.addConnectedPeer(newPeer);
                     break;
                 case Peer.NETWORKDATA:

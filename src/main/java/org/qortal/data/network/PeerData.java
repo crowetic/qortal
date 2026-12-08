@@ -2,6 +2,9 @@ package org.qortal.data.network;
 
 import io.swagger.v3.oas.annotations.media.Schema;
 import org.qortal.network.PeerAddress;
+import org.qortal.network.PeerAddressFactory;
+import org.qortal.network.reticulum.RNSCommon.PeerMetaType;
+import org.qortal.network.reticulum.ReticulumPeerAddress;
 
 import javax.xml.bind.annotation.XmlAccessType;
 import javax.xml.bind.annotation.XmlAccessorType;
@@ -26,6 +29,8 @@ public class PeerData {
 	private Long lastMisbehaved;
 	private Long addedWhen;
 	private String addedBy;
+    private PeerData peerData;
+    private PeerMetaType peerMetaType;
 
 	/** The number of consecutive times we failed to sync with this peer */
 	private int failedSyncCount = 0;
@@ -51,9 +56,10 @@ public class PeerData {
 
 	public PeerData(PeerAddress peerAddress) {
 		this(peerAddress, null, null, null, null, null);
+        //this.peerMetaType = PeerMetaType.IP;
 	}
 
-	// Getters / setters
+    // Getters / setters
 
 	// Don't let JAXB use this getter
 	@XmlTransient
@@ -106,9 +112,27 @@ public class PeerData {
 		this.failedSyncCount++;
 	}
 
-	public Boolean equals(PeerData against) {
+	/**
+	 * Returns true if both PeerData refer to the same peer address.
+	 * <p>
+	 * Deliberately NOT named {@code equals}: it was an {@code equals(PeerData)} overload returning a
+	 * boxed Boolean, so it never overrode {@link Object#equals(Object)}. Anything routing through a
+	 * collection ({@code list.contains(peerData)}, {@code HashMap} keys, {@code distinct()}) silently
+	 * got reference identity instead. The explicit name keeps that from being mistaken for value
+	 * equality again — PeerData still has no {@code equals(Object)}/{@code hashCode()}, so collections
+	 * continue to treat it by identity.
+	 */
+	public boolean isSameAddress(PeerData against) {
 		return this.getAddress().equals(against.getAddress());
 	}
+
+  public PeerMetaType getPeerMetaType() {
+      return this.peerMetaType;
+  }
+
+  public void setPeerMetaType(PeerMetaType pt) {
+    this.peerMetaType = pt;
+  }
 
 	// Pretty peerAddress getter for JAXB
 	@XmlElement(name = "address")

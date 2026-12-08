@@ -12,6 +12,8 @@ import org.qortal.controller.arbitrary.ArbitraryDataFileManager;
 import org.qortal.controller.arbitrary.ArbitraryMetadataManager;
 import org.qortal.crypto.Crypto;
 import org.qortal.data.network.PeerData;
+import org.qortal.network.reticulum.RNS;
+import org.qortal.network.reticulum.RNSCommon.PeerMetaType;
 import org.qortal.network.message.*;
 import org.qortal.network.task.*;
 import org.qortal.repository.DataException;
@@ -39,6 +41,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import static java.util.Objects.nonNull;
 
 // For managing arbitrary data between peers
 public class NetworkData {
@@ -719,7 +722,7 @@ public class NetworkData {
                     if (!isConnected) {
                         // Add this signature to the list of pending requests for this peer
                         LOGGER.debug("Making connection to peer {} to request files for signature {}...", peerAddressString, Base58.encode(signature));
-                        Peer peer = new Peer(peerData, Peer.NETWORKDATA);
+                        Peer peer = PeerFactory.create("peer-data", peerData, Peer.NETWORKDATA);
                         peer.setIsDataPeer(true);   // This is set when we make a connection
                         peer.addPendingSignatureRequest(signature);
                         return this.connectPeer(peer);
@@ -730,6 +733,8 @@ public class NetworkData {
                         return false;
                     }
 
+                } catch (ReflectiveOperationException e) {
+                    LOGGER.error("Can't create NETWORKDATA peer: {}", e.getMessage());
                 } catch (InterruptedException e) {
                     LOGGER.warn("Interrupted when connecting to peer {}", peerAddress);
                     return false;
@@ -944,8 +949,13 @@ public class NetworkData {
                     } catch (CancelledKeyException e) {
                     } catch (RuntimeException e) {
                         LOGGER.warn("Invalid peer I/O operation on {}", socketChannel, e);
-                        if (key.attachment() instanceof Peer)
-                            ((Peer) key.attachment()).disconnect("Invalid peer I/O operation");
+                        if (key.attachment() instanceof Peer) {
+                            try {
+                                ((Peer) key.attachment()).disconnect("Invalid peer I/O operation");
+                            } catch (RuntimeException cleanupFailure) {
+                                LOGGER.debug("Unable to disconnect peer after I/O failure", cleanupFailure);
+                            }
+                        }
                     }
                 }
             }
@@ -1010,7 +1020,6 @@ public class NetworkData {
                             }
                         });
                     } catch (java.util.concurrent.RejectedExecutionException e) {
-                        // Worker pool is full or shutting down - skip this task
                         LOGGER.debug("NetworkData worker pool rejected scheduler task (pool full or shutting down)");
                     }
                 } else {
@@ -1258,7 +1267,9 @@ public class NetworkData {
 
     private Peer getConnectablePeer(final Long now) throws InterruptedException {
         List<PeerData> peers = this.getAllKnownPeers();
-            
+        LOGGER.debug("[QDN] getConnectablePeer start: {} known, {} outbound handshaked",
+                peers.size(), getImmutableOutboundHandshakedPeers().size());
+
         // Fallback: If NetworkData has no peers, try to get peers from Network
         // Only use peers that actually advertise QDN capability
         if (peers.isEmpty()) {
@@ -1272,31 +1283,33 @@ public class NetworkData {
                         String addedBy = "Network-fallback";
                         int peersAdded = 0;
                         
-                        // Only use peers that advertise QDN capability
+                        // Add all handshaked Network peers using their advertised QDN port,
+                        // or the default QDN port for pre-HELLO_V2 peers that don't advertise one.
                         for (Peer networkPeer : connectedNetworkPeers) {
                             Object qdnCapability = networkPeer.getPeerCapability("QDN");
-                            
-                            // Skip peers without QDN capability
-                            if (qdnCapability == null) {
-                                continue;
-                            }
-                            
-                            // Get the actual QDN port from peer's capability
+
                             int qdnPort;
-                            try {
-                                if (qdnCapability instanceof Integer) {
-                                    qdnPort = (Integer) qdnCapability;
-                                } else if (qdnCapability instanceof Long) {
-                                    qdnPort = ((Long) qdnCapability).intValue();
-                                } else {
-                                    LOGGER.debug("Peer {} has invalid QDN capability type: {}", 
-                                            networkPeer.getPeerData().getAddress(), qdnCapability.getClass());
+                            if (qdnCapability == null) {
+                                qdnPort = Settings.getInstance().getDefaultQDNListenPort();
+                            } else {
+                                try {
+                                    if (qdnCapability instanceof Integer) {
+                                        qdnPort = (Integer) qdnCapability;
+                                    } else if (qdnCapability instanceof Long) {
+                                        qdnPort = ((Long) qdnCapability).intValue();
+                                    } else {
+                                        LOGGER.debug("Peer {} has invalid QDN capability type: {}",
+                                                networkPeer.getPeerData().getAddress(), qdnCapability.getClass());
+                                        continue;
+                                    }
+                                } catch (Exception e) {
+                                    LOGGER.debug("Failed to parse QDN port for peer {}: {}",
+                                            networkPeer.getPeerData().getAddress(), e.getMessage());
                                     continue;
                                 }
-                            } catch (Exception e) {
-                                LOGGER.debug("Failed to parse QDN port for peer {}: {}", 
-                                        networkPeer.getPeerData().getAddress(), e.getMessage());
-                                continue;
+                                if (qdnPort == 0) {
+                                    continue;
+                                }
                             }
                             
                             String host = networkPeer.getPeerData().getAddress().getHost();
@@ -1361,22 +1374,25 @@ public class NetworkData {
                 .collect(Collectors.toList());
         }
 
-        peers.removeIf(peerData -> peerData.getLastAttempted() != null
-            && (peerData.getLastConnected() == null ));
-
+        // Remove peers attempted recently (within backoff window) that haven't yet successfully connected.
+        // "Recently attempted and not connected" = either never connected, or last attempt was after last connection.
+        // Peers attempted long ago (outside the backoff window) are eligible for retry.
         peers.removeIf(peerData ->
             peerData.getLastAttempted() != null
-            && peerData.getLastConnected() != null
-            && peerData.getLastConnected() < peerData.getLastAttempted()
-            && peerData.getLastAttempted() > lastAttemptedThreshold);
+            && peerData.getLastAttempted() > lastAttemptedThreshold
+            && (peerData.getLastConnected() == null
+                || peerData.getLastConnected() < peerData.getLastAttempted()));
+        LOGGER.debug("[QDN] after backoff filter: {} remain", peers.size());
 
         // Don't consider peers that we know loop back to self
         synchronized (this.selfPeers) {
             peers.removeIf(isSelfPeer);
         }
+        LOGGER.debug("[QDN] after self filter: {} remain", peers.size());
 
         // Don't consider already connected peers (simple address match)
         peers.removeIf(isConnectedPeer);
+        LOGGER.debug("[QDN] after connected filter: {} remain", peers.size());
 
         // Don't consider peers we're already connected to by nodeId
         // This handles cases where we have an inbound connection on an ephemeral port
@@ -1452,13 +1468,20 @@ public class NetworkData {
         // Pick random peer
         int peerIndex = new Random().nextInt(peers.size());
 
-        // Pick candidate
-        PeerData peerData = peers.get(peerIndex);
-        Peer newPeer = new Peer(peerData, Peer.NETWORKDATA);
-        newPeer.setIsDataPeer(true);
+        Peer newPeer;
+        try {
+            // Pick candidate
+            PeerData peerData = peers.get(peerIndex);
+            newPeer = PeerFactory.create("peer-data", peerData, Peer.NETWORKDATA);
+            newPeer.setIsDataPeer(true);
 
-        // Update connection attempt info
-        peerData.setLastAttempted(now);
+            // Update connection attempt info
+            peerData.setLastAttempted(now);
+            return newPeer;
+        } catch (ReflectiveOperationException e) {
+            LOGGER.error("Can't create NETWORKDATA peer: {}", e.getMessage());
+            newPeer = null;
+        }
         return newPeer;
     }
 
@@ -1468,25 +1491,27 @@ public class NetworkData {
             return false;
         }
 
+        String peerAddress = newPeer.getPeerData().getAddress().toString();
+        LOGGER.debug("[QDN] Attempting outbound connection to {}", peerAddress);
         SocketChannel socketChannel = newPeer.connect(Peer.NETWORKDATA);
         if (socketChannel == null) {
+            LOGGER.debug("[QDN] Outbound connection failed to {} (TCP refused/timeout)", peerAddress);
             // Record outbound failure for reachability fallback
             try {
-                String peerAddress = newPeer.getPeerData().getAddress().toString();
-                
                 // Try to get nodeId from cache for more accurate tracking
                 String nodeId = null;
                 CachedNodeIdInfo cachedInfo = addressToNodeIdCache.get(peerAddress);
                 if (cachedInfo != null) {
                     nodeId = cachedInfo.nodeId;
                 }
-                
+
                 recordOutboundFailure(peerAddress, nodeId);
             } catch (Exception e) {
                 LOGGER.debug("Failed to record outbound failure: {}", e.getMessage());
             }
             return false;
         }
+        LOGGER.debug("[QDN] TCP connected to {}, starting handshake", peerAddress);
 
         if (Thread.currentThread().isInterrupted()) {
             LOGGER.debug("Thread is interrupted");
@@ -1998,8 +2023,7 @@ public class NetworkData {
     }
     
     protected void onHandshakeCompleted(Peer peer) {
-        LOGGER.trace("[NetworkData: {}] Handshake completed with peer {} on {}", peer.getPeerConnectionId(), peer,
-                peer.getPeersVersionString());
+        LOGGER.info("[QDN] Handshake completed with peer {} (version {})", peer, peer.getPeersVersionString());
 
         // Clear any outbound failure records for this peer's IP since connection succeeded
         // Also update address→nodeId cache and clear direction mismatch for inbound
@@ -2330,32 +2354,38 @@ public class NetworkData {
         String remoteHost = p.getPeerData().getAddress().getHost();
         Object qdnCapability = p.getPeerCapability("QDN");
         
-        // Skip peers that don't advertise QDN capability
-        if (qdnCapability == null) {
-            LOGGER.debug("Peer {} does not advertise QDN capability, skipping NetworkData registration", remoteHost);
-            return;
-        }
-        
-        // Parse QDN port from capability (handle both Integer and Long types)
+        // Determine QDN port: use capability if advertised, else assume default (pre-HELLO_V2 mainnet nodes)
         int remoteHostQDNPort;
-        try {
-            if (qdnCapability instanceof Integer) {
-                remoteHostQDNPort = (Integer) qdnCapability;
-            } else if (qdnCapability instanceof Long) {
-                remoteHostQDNPort = ((Long) qdnCapability).intValue();
-            } else {
-                LOGGER.warn("Peer {} has invalid QDN capability type: {}, skipping", remoteHost, qdnCapability.getClass());
+        if (qdnCapability == null) {
+            remoteHostQDNPort = Settings.getInstance().getDefaultQDNListenPort();
+            LOGGER.debug("[QDN] Peer {} has no QDN capability (pre-HELLO_V2), assuming default port {}", remoteHost, remoteHostQDNPort);
+        } else {
+            try {
+                if (qdnCapability instanceof Integer) {
+                    remoteHostQDNPort = (Integer) qdnCapability;
+                } else if (qdnCapability instanceof Long) {
+                    remoteHostQDNPort = ((Long) qdnCapability).intValue();
+                } else {
+                    LOGGER.warn("Peer {} has invalid QDN capability type: {}, skipping", remoteHost, qdnCapability.getClass());
+                    return;
+                }
+            } catch (Exception e) {
+                LOGGER.warn("Failed to parse QDN capability for peer {}: {}", remoteHost, e.getMessage());
                 return;
             }
-        } catch (Exception e) {
-            LOGGER.warn("Failed to parse QDN capability for peer {}: {}", remoteHost, e.getMessage());
-            return;
+            if (remoteHostQDNPort == 0) {
+                LOGGER.debug("Peer {} advertises QDN disabled (port 0), skipping NetworkData registration", remoteHost);
+                return;
+            }
         }
 
         synchronized (this.allKnownPeers) {
-            // if All Known Peers  already has this host. return;
+            // Deduplicate by host:port (not host-only) so multiple nodes on the same host
+            // (e.g. localhost test clusters) can each register their distinct QDN port.
             boolean alreadyKnown = allKnownPeers.stream()
-                    .anyMatch(pd -> pd.getAddress().getHost().equals(remoteHost));
+                    .anyMatch(pd -> nonNull(pd.getAddress())
+                            && pd.getAddress().getHost().equals(remoteHost)
+                            && pd.getAddress().getPort() == remoteHostQDNPort);
             if (alreadyKnown)
                 return;
 
@@ -2365,14 +2395,14 @@ public class NetworkData {
             PeerAddress pa = PeerAddress.fromString(target);
             PeerData pd = new PeerData(
                     pa,
-                    0L,
-                    0L,
-                    0L,
+                    null,
+                    null,
+                    null,
                     System.currentTimeMillis(),
                     "INIT");
             allKnownPeers.add(pd);
             
-            LOGGER.debug("Added QDN peer {} (port {}) from Network connection", remoteHost, remoteHostQDNPort);
+            LOGGER.info("[QDN] Registered peer {}:{} for data connections", remoteHost, remoteHostQDNPort);
             
             // CRITICAL FIX: Update cache to map QDN listen address to nodeId
             // This allows getConnectablePeer() to identify this peer even if we're
@@ -2385,20 +2415,25 @@ public class NetworkData {
     }
 
     public boolean mergePeers(String addedBy, long addedWhen, List<PeerAddress> peerAddresses) throws DataException {
+        // Filter out duplicates, without resolving via DNS. Hash the (small) incoming batch and make
+        // a single pass over the known peers — see the matching comment in Network.mergePeersUnlocked
+        // for why the old O(n x m) nested form under this monitor hurt.
+        Set<PeerAddress> candidates = new HashSet<>(peerAddresses);
+        if (candidates.isEmpty()) {
+            return false;
+        }
+
         List<PeerData> newPeers;
         synchronized (this.allKnownPeers) {
             for (PeerData knownPeerData : this.allKnownPeers) {
-                // Filter out duplicates, without resolving via DNS
-                Predicate<PeerAddress> isKnownAddress = peerAddress -> knownPeerData.getAddress().equals(peerAddress);
-                peerAddresses.removeIf(isKnownAddress);
-            }
-
-            if (peerAddresses.isEmpty()) {
-                return false;
+                if (candidates.remove(knownPeerData.getAddress()) && candidates.isEmpty()) {
+                    // Every address in this batch was already known
+                    return false;
+                }
             }
 
             // Add leftover peer addresses to known peers list
-            newPeers = peerAddresses.stream()
+            newPeers = candidates.stream()
                     .map(peerAddress -> new PeerData(peerAddress, addedWhen, addedBy))
                     .collect(Collectors.toList());
 
@@ -2462,8 +2497,12 @@ public class NetworkData {
         // Clean up peers with closed sockets (zombie connections)
         // These can block new connections due to duplicate detection during handshake
         // This catches peers in any handshake state (including COMPLETED) where the socket
-        // has been closed but the peer hasn't been removed from the connected list yet
+        // has been closed but the peer hasn't been removed from the connected list yet.
+        // Exclude ReticulumPeer: it is socket-less (getSocketChannel() is always null) so this
+        // filter would treat every mesh peer as a dead socket. DATA mesh peers are normally tracked
+        // by RNS rather than registered here, but keep the guard for parity with Network.prunePeers.
         List<Peer> deadPeers = this.getImmutableConnectedPeers().stream()
+                .filter(peer -> peer.getPeerData().getPeerMetaType() != PeerMetaType.RETICULUM)
                 .filter(peer -> peer.getSocketChannel() == null || !peer.getSocketChannel().isOpen())
                 .collect(Collectors.toList());
 
@@ -2477,8 +2516,10 @@ public class NetworkData {
         // This catches the case where onDisconnect() might have failed to remove a peer
         // from handshakedPeers even though the socket is closed
         // NOTE: We only check for closed/null sockets, NOT isStopping() - that flag is set
-        // during normal disconnect flow and would incorrectly remove all disconnecting peers
+        // during normal disconnect flow and would incorrectly remove all disconnecting peers.
+        // Same Reticulum exclusion as above.
         List<Peer> zombieHandshakedPeers = this.getImmutableHandshakedPeers().stream()
+                .filter(peer -> peer.getPeerData().getPeerMetaType() != PeerMetaType.RETICULUM)
                 .filter(peer -> peer.getSocketChannel() == null || !peer.getSocketChannel().isOpen())
                 .collect(Collectors.toList());
 
@@ -2552,8 +2593,8 @@ public class NetworkData {
             // Use PeerSendManager for retry logic and backpressure handling
             try {
                 PeerSendManager sendManager = PeerSendManagement.getInstance().getOrCreateSendManager(peer, true);
-                
-                
+
+
                 // Calculate estimated message size for queue management
                 int estimatedSize;
                 try {
@@ -2563,7 +2604,7 @@ public class NetworkData {
                     LOGGER.warn("Failed to calculate message size for broadcast, using default: {}", e.getMessage());
                     estimatedSize = 1024;
                 }
-                
+
                 // Use HIGH_PRIORITY for broadcasts since they're important (file list requests, etc.)
                 sendManager.queueMessageFactoryWithPriority(
                     PeerSendManager.HIGH_PRIORITY,
@@ -2574,7 +2615,7 @@ public class NetworkData {
             } catch (MessageException e) {
                 // PeerSendManager rejected the message (cooldown, etc.)
                 LOGGER.debug("PeerSendManager rejected broadcast message to {}: {}", peer, e.getMessage());
-                
+
                 // Only disconnect if the socket is actually gone
                 if (peer.getSocketChannel() == null || !peer.getSocketChannel().isOpen()) {
                     LOGGER.trace("Failed to broadcast message to {} - socket closed", peer);
@@ -2582,10 +2623,25 @@ public class NetworkData {
                 }
             }
         }
+
+        // Reticulum DATA peers bypass PeerSendManager (no TCP socket); send directly via buffer.
+        for (org.qortal.network.reticulum.ReticulumPeer rPeer : RNS.getInstance().getActiveDataPeers()) {
+            if (this.isShuttingDown)
+                return;
+            Message message = peerMessageBuilder.apply(rPeer);
+            if (message == null)
+                continue;
+            LOGGER.trace("Broadcasting Message {} to Reticulum DATA peer {}", message.getType(), rPeer);
+            rPeer.sendMessage(message);
+        }
     }
 
-    // Shutdown
-    public void shutdown() {
+    /**
+     * Stops accepting new inbound QDN connections, without any of the slow teardown work in
+     * {@link #shutdown()}. Idempotent, non-blocking, and safe to call ahead of shutdown() so the
+     * QDN listen socket closes even if Network's teardown stalls before we get here.
+     */
+    public void stopAcceptingConnections() {
         this.isShuttingDown = true;
 
         // Close listen socket to prevent more incoming connections
@@ -2596,6 +2652,11 @@ public class NetworkData {
                 // Not important
             }
         }
+    }
+
+    // Shutdown
+    public void shutdown() {
+        stopAcceptingConnections();
 
         // Shutdown chunk processor pool first (stop accepting new chunk processing tasks)
         LOGGER.info("Shutting down chunk processor pool...");

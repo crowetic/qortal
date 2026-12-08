@@ -228,11 +228,15 @@ public class Settings {
 	private boolean uPnPEnabled = true;
 	/** Minimum number of peers to allow block minting / synchronization. */
 	private int minBlockchainPeers = 3;
-	/** Target number of outbound connections to peers we should make. */
+	/** Target number of outbound connections to peers we should make (IP + Reticulum). */
 	private int minOutboundPeers = 16;
+	/** Target number of outbound connections to IP peers we should make. */
+	private int ipMinOutboundPeers = 32;
 	/** Maximum number of peer connections we allow. */
-	private int maxPeers = 32;
-	/** Number of slots to reserve for QDN data transfers */
+	private int maxPeers = 55;
+	/** Maximum number of IP peer connections we allow. */
+	private int ipMaxPeers = 32;
+	/** Number of slots to reserve for short-lived QDN data transfers */
 	private int maxDataPeers = 64;
 	/** Maximum number of threads for network engine. */
 	private int maxNetworkThreadPoolSize = 512;
@@ -723,6 +727,82 @@ public class Settings {
 		}
 	}
 
+	/** Maximum number of Reticulum peers allowed. */
+	private int reticulumMaxPeers = 55;
+	/** Minimum number of outgoing peers desired */
+	private int reticulumMinOutboundPeers = 13;
+	/** Minimum number of Reticulum Core peers desired. */
+	private int reticulumMinDesiredCorePeers = 5;
+	/** Minimum number of Reticulum Data peers desired. */
+	private int reticulumMinDesiredDataPeers = 8;
+	/**
+	 * Upper bound on simultaneous Reticulum DATA peers, counting both directions.
+	 * The per-aspect counterpart of {@code maxDataPeers} on the IP side; enforced by
+	 * the peer pruner, which drops the least recently used above the cap. 0 disables
+	 * the cap. Values below {@code reticulumMinDesiredDataPeers} are raised to it,
+	 * since a cap under the floor would make the reconnect loop and the pruner fight
+	 * each other.
+	 */
+	private int reticulumMaxDataPeers = 24;
+	/** Maximum number of task executor network threads */
+	private int reticulumMaxNetworkThreadPoolSize = 20;
+	/** Node provides a TCPServerInterface or other "qortal"/"qortaltest" gateway interface */
+	private boolean reticulumHasServerInterface = false;
+	/** Number of desired client Interfaces (taken from core server list) */
+	private int reticulumDesiredClientInterfaces = 2;
+	/** Array of core Reticulum server hostname[:port], TCP or Backbone only */
+	private String[] reticulumTcpGatewayServers = new String[]{
+			""
+	};
+	private String[] reticulumBackboneGatewayServers = new String[]{
+			"reticulum.qortal.link:4442",
+			"reticulum2.qortal.link:4442",
+			"reticulum3.qortal.link:4442"
+	};
+	/** There is a Python rnsd running on the node with a gateway inteface to use */
+	private boolean reticulumUsePythonRNS = false;
+	/** Specify the port if reticulumUsePythonRNS=true and rnsd has a TCPServerInterface */
+	private int reticulumPythonRNSGatewayPort = 4242;
+	/**
+	 * Reticulum gateway port: listen_port of this node's server interface
+	 * (reticulumHasServerInterface), the port advertised with reticulumAnnounceGateway,
+	 * and the port dialled for gateway entries given without one.
+	 * 0 (default) = 4242, or 4240 on testnet.
+	 */
+	private int reticulumPort = 0;
+	/** Shared IFAC passphrase for backbone interface isolation. Empty string = no passphrase. */
+	private String reticulumPassphrase = "";
+	/** Override network_name in generated config. Empty string = use APP_NAME (qortal/qortaltest). */
+	private String reticulumNetworkName = "";
+	/** Regenerate .reticulum/config.yml on every startup instead of only when missing. */
+	private boolean reticulumRegenerateConfigOnRestart = true;
+	/** Announce us as routing gateway.
+	 * Prerequisite: Transport has to be enabled (enable_transport: true) and
+	 *               there has to be a server interface configured.
+	 **/
+	private boolean reticulumAnnounceGateway = false;
+	/**
+	 * Host (FQDN or IP) that this node should advertise to peers when
+	 * reticulumAnnounceGateway is enabled. When empty (default), the node tries
+	 * to auto-detect via InetAddress.getLocalHost().getCanonicalHostName() and
+	 * rejects unusable results (localhost, 127.x, single-label names) — it then
+	 * skips advertising rather than poisoning the mesh with a name peers cannot
+	 * resolve. Set explicitly when running behind a NAT-traversed public name
+	 * or anywhere the local hostname does not match the public DNS entry.
+	 */
+	private String reticulumAnnouncedHost = "";
+
+	/**
+	 * Serve git repositories over Reticulum, compatible with the reference rngit
+	 * node and git-remote-rns. Requires the Reticulum mesh. Off by default.
+	 */
+	private boolean rngitEnabled = false;
+	/**
+	 * Directory holding the rngit node's config file (reference rngit format),
+	 * its repositories identity and, by convention, its repository groups.
+	 */
+	private String rngitConfigPath = "rngit";
+
 	// Constructors
 
 	private Settings() {
@@ -1134,6 +1214,8 @@ public class Settings {
 	public int getMaxPeers() {
 		return this.maxPeers;
 	}
+
+    public int getIpMaxPeers() { return this.ipMaxPeers; }
 
 	public int getMaxDataPeers() {
 		return this.maxDataPeers;
@@ -1612,6 +1694,61 @@ public class Settings {
 	public boolean isConnectionPoolMonitorEnabled() {
 		return connectionPoolMonitorEnabled;
 	}
+
+	public int getReticulumMaxPeers() {
+		return this.reticulumMaxPeers;
+	}
+
+    public int getReticulumMinOutboundPeers() {
+        return this.reticulumMinOutboundPeers;
+    }
+
+	public int getReticulumMinDesiredCorePeers() {
+		return this.reticulumMinDesiredCorePeers;
+	}
+
+    public int getReticulumMinDesiredDataPeers() {
+        return this.reticulumMinDesiredDataPeers;
+    }
+
+    public int getReticulumMaxDataPeers() {
+        return this.reticulumMaxDataPeers;
+    }
+
+	public int getReticulumMaxNetworkThreadPoolSize() {
+		return this.reticulumMaxNetworkThreadPoolSize;
+	}
+
+	public boolean getReticulumIsGateway() { return this.reticulumHasServerInterface; }
+
+	public int getReticulumDesiredClientInterfaces() { return this.reticulumDesiredClientInterfaces; }
+
+	public String[] getReticulumTcpGatewayServers() {
+		return this.reticulumTcpGatewayServers;
+	}
+	public String[] getReticulumBackboneGatewayServers() {
+		return this.reticulumBackboneGatewayServers;
+	}
+
+	public boolean getReticulumUsePythonRNS() { return this.reticulumUsePythonRNS; }
+
+	public int getReticulumPythonRNSGatewayPort() { return this.reticulumPythonRNSGatewayPort; }
+
+	public int getReticulumPort() { return this.reticulumPort; }
+
+	public String getReticulumPassphrase() { return this.reticulumPassphrase; }
+
+	public String getReticulumNetworkName() { return this.reticulumNetworkName; }
+
+	public boolean isReticulumRegenerateConfigOnRestart() { return this.reticulumRegenerateConfigOnRestart; }
+
+	public boolean getReticulumAnnounceGateway() { return this.reticulumAnnounceGateway; }
+
+	public String getReticulumAnnouncedHost() { return this.reticulumAnnouncedHost; }
+
+	public boolean isRngitEnabled() { return this.rngitEnabled; }
+
+	public String getRngitConfigPath() { return this.rngitConfigPath; }
 
 	public int getBuildArbitraryResourcesBatchSize() {
 		return buildArbitraryResourcesBatchSize;

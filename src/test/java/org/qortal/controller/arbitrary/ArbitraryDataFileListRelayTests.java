@@ -20,6 +20,7 @@ import org.qortal.data.network.PeerData;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.BaseTransactionData;
 import org.qortal.list.ResourceListManager;
+import org.qortal.network.IPPeer;
 import org.qortal.network.Peer;
 import org.qortal.network.PeerAddress;
 import org.qortal.network.message.ArbitraryDataFileListMessage;
@@ -569,7 +570,7 @@ public class ArbitraryDataFileListRelayTests {
         }
     }
 
-    private static class RecordingPeer extends Peer {
+    private static class RecordingPeer extends IPPeer {
         final List<Message> sent = new ArrayList<>();
 
         RecordingPeer(int port) {

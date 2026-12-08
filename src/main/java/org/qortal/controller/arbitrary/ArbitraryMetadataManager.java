@@ -655,10 +655,13 @@ public class ArbitraryMetadataManager {
 
                             Peer peer = peerMessage.peer;
                             LOGGER.debug("Rebroadcasting metadata request from peer {} for signature {} to our other peers... totalRequestTime: {}, requestHops: {}", peer, Base58.encode(signature), totalRequestTime, requestHops);
-                            NetworkData.getInstance().broadcast(
-                                    broadcastPeer ->
-                                            !broadcastPeer.isAtLeastVersion(RELAY_MIN_PEER_VERSION) ? null :
-                                                    broadcastPeer == peer || Objects.equals(broadcastPeer.getPeerData().getAddress().getHost(), peer.getPeerData().getAddress().getHost()) ? null : relayGetArbitraryMetadataMessage);
+                            String senderHost = peer.getPeerData().getAddress().getHost();
+                            NetworkData.getInstance().broadcast(broadcastPeer -> {
+                                if (!broadcastPeer.isAtLeastVersion(RELAY_MIN_PEER_VERSION) || broadcastPeer == peer
+                                        || senderHost != null && senderHost.equals(broadcastPeer.getPeerData().getAddress().getHost()))
+                                    return null;
+                                return relayGetArbitraryMetadataMessage;
+                            });
 
                         } else {
                             // This relay request has reached the maximum number of allowed hops
