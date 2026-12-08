@@ -167,11 +167,12 @@ a secret voluntarily before the other party can recover locked XMR.
    changing the shared eight-decimal adapter. Decide checked signed-long limits
    versus wider storage explicitly. Add the exact deployment hash only with
    coordinated activation.
-5. **Hub/Q-App execution.** Give trades their own approval flow; bind
-   every approval to account, both networks, counterparty, exact amounts, AT hash,
-   escrow address, fee limits and timeout schedule. Persist encrypted transcripts
-   before releasing signatures; resume after crash, support monitoring/refunds,
-   and never let a Q-App receive either account private key or trade spend share.
+5. **Hub approval and Core execution.** Bind each approval to the account, both
+   networks, counterparty, exact amounts, AT hash, escrow address, fee limits and
+   timeout schedule. Hub signs primary-wallet funding locally. Core persists the
+   encrypted trade-specific transcript before releasing any trade witness or
+   submitting a transaction. It resumes monitoring and recovery after restart.
+   Q-Apps receive public trade state and never receive private keys or spend shares.
 6. **Testing and rollout.** Both trade directions, every abort/refund, unknown
    broadcast outcome, concurrent requests, malformed proofs, stale chain tips,
    reorgs and backup recovery must pass on isolated chains. Then use worthless
@@ -213,8 +214,8 @@ Core owns daemon connections, candidate discovery/loading, network validation,
 health checks, selection, load distribution and failover. Hub connects only to
 the selected Core for XMR network operations, with no direct-daemon fallback.
 Hub continues to derive keys, scan locally, prepare/sign payments, obtain
-approvals and preserve encrypted caches and pending-payment journals. Core
-receives public chain requests and locally signed transaction bytes, never root
+approvals and preserve encrypted caches and pending-payment journals. For this
+wallet transport, Core receives public chain requests and locally signed transaction bytes, never root
 seeds, private spend/view keys, wallet files or wallet-RPC signing requests.
 This transport work does not enable mainnet wallets or cross-chain trading.
 
