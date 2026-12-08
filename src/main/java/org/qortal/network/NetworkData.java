@@ -1,6 +1,5 @@
 package org.qortal.network;
 
-import com.dosse.upnp.UPnP;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
@@ -192,9 +191,9 @@ public class NetworkData {
     private String bindAddress = null;
 
     /** Dedicated I/O: select/read/write only. Never runs message handling. */
-    private Thread ioThread;
+    private volatile Thread ioThread;
     /** Produces Connect tasks and submits to worker pool. */
-    private Thread schedulerThread;
+    private volatile Thread schedulerThread;
     /** Message handling only (MessageTask, ConnectTask). Never does I/O. */
     private ExecutorService networkDataWorkerPool;
     /** Scheduler state: when to try next connect. */
@@ -235,7 +234,8 @@ public class NetworkData {
     private final Object peerListsLock = new Object();
 
     private final List<String> ourExternalIpAddressHistory = new ArrayList<>();
-    private String ourExternalIpAddress = null;
+    private boolean peerAddressConfirmed; // guarded by this
+    private volatile String ourExternalIpAddress = null;
     private int ourExternalPort = Settings.getInstance().getQDNListenPort();
     private boolean canAcceptInbound = false; 
     private volatile boolean isShuttingDown = false;
@@ -304,27 +304,19 @@ public class NetworkData {
             }
         }
 
-        // Attempt to set up UPnP for QDN. All errors are ignored.
-        int qdnPort = Settings.getInstance().getQDNListenPort();
-        if (Settings.getInstance().isUPnPEnabled()) {
-            UPnP.openPortTCP(qdnPort);
-            if (UPnP.isMappedTCP(qdnPort)) {
-                this.ourExternalIpAddress = UPnP.getExternalAddress();
-                LOGGER.info("UPnP Mapped for QDN, port: {}", qdnPort);
-            } else {
-                LOGGER.warn("Unable to map QDN port: {} with UPnP, port in use?", qdnPort);
-            }
-        }
-        else {
-            UPnP.closePortTCP(qdnPort);
-        }
-
         this.ioThread = new Thread(this::runIOLoop, "NetworkData-IO");
         this.ioThread.setDaemon(false);
+        this.ioThread.setUncaughtExceptionHandler((thread, failure) ->
+                LOGGER.error("CRITICAL: {} terminated; network service requires operator recovery", thread.getName(), failure));
         this.ioThread.start();
         this.schedulerThread = new Thread(this::runSchedulerLoop, "NetworkData-Scheduler");
         this.schedulerThread.setDaemon(false);
+        this.schedulerThread.setUncaughtExceptionHandler((thread, failure) ->
+                LOGGER.error("CRITICAL: {} terminated; network service requires operator recovery", thread.getName(), failure));
         this.schedulerThread.start();
+
+        if (serverSelectionKey != null && serverSelectionKey.isValid())
+            Network.portMapper.configure(listenPort, Settings.getInstance().isUPnPEnabled(), this::useRouterAddress);
     }
 
     // Getters / setters
@@ -855,6 +847,14 @@ public class NetworkData {
     //     }
     // };
 
+    public boolean isIoThreadAlive() {
+        return this.ioThread != null && this.ioThread.isAlive();
+    }
+
+    public boolean isSchedulerThreadAlive() {
+        return this.schedulerThread != null && this.schedulerThread.isAlive();
+    }
+
     /**
      * Dedicated I/O loop: select(), then read/write/accept for all ready channels.
      * Never runs message handling; after each read, drains peer's pending messages to worker pool.
@@ -942,6 +942,10 @@ public class NetworkData {
                             setInterestOps(serverSelectionKey.channel(), SelectionKey.OP_ACCEPT);
                         }
                     } catch (CancelledKeyException e) {
+                    } catch (RuntimeException e) {
+                        LOGGER.warn("Invalid peer I/O operation on {}", socketChannel, e);
+                        if (key.attachment() instanceof Peer)
+                            ((Peer) key.attachment()).disconnect("Invalid peer I/O operation");
                     }
                 }
             }
@@ -1015,6 +1019,14 @@ public class NetworkData {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
+            } catch (RuntimeException e) {
+                LOGGER.error("Network scheduler iteration failed", e);
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
         }
         LOGGER.debug("NetworkData scheduler loop exiting");
@@ -1024,7 +1036,8 @@ public class NetworkData {
         if (now == null || now < nextConnectTaskTimestamp.get()) {
             return null;
         }
-        if (getImmutableOutboundHandshakedPeers().size() >= minOutboundPeers) {
+        // synchronizedList.size() reads the count without building a PeerList snapshot and lookup map.
+        if (this.outboundHandshakedPeers.size() >= minOutboundPeers) {
             return null;
         }
         boolean hasNoPeers = getImmutableHandshakedPeers().isEmpty();
@@ -2222,6 +2235,7 @@ public class NetworkData {
             // Last 10 readings were the same - i.e. more than one peer agreed on the new IP address...
             String ip = ipAddressHistory.get(size - 1);
             if (ip != null && !Objects.equals(ip, "null")) {
+                this.peerAddressConfirmed = true;
                 if (!Objects.equals(ip, this.ourExternalIpAddress)) {
                     // ... and the readings were different to our current recorded value, so
                     // update our external IP address value
@@ -2229,6 +2243,12 @@ public class NetworkData {
                 }
             }
         }
+    }
+
+    private synchronized void useRouterAddress(String address) {
+        // A single early peer report is provisional. Preserve an address already confirmed by peer history.
+        if (!this.peerAddressConfirmed)
+            this.ourExternalIpAddress = address;
     }
 
     public String getOurExternalIpAddress() {
@@ -2638,11 +2658,6 @@ public class NetworkData {
             this.networkDataWorkerPool.shutdownNow();
         }
 
-        try {  // DeMap QDN uPnP so other nodes can use it when we are done
-            UPnP.closePortTCP(Settings.getInstance().getQDNListenPort());
-        } catch (Exception e) {
-            // do nothing
-        }
         // Close all peer connections
         for (Peer peer : this.getImmutableConnectedPeers()) {
             peer.shutdown();

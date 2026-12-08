@@ -32,10 +32,14 @@ import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.PriorityQueue;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.ConcurrentHashMap;
@@ -108,6 +112,7 @@ public class HSQLDBCacheUtils {
             String description,
             boolean prefixOnly,
             List<String> exactMatchNames,
+            List<String> keywords,
             boolean defaultResource,
             SearchMode mode,
             Integer minLevel,
@@ -121,20 +126,50 @@ public class HSQLDBCacheUtils {
             Integer offset,
             Boolean reverse) {
 
-        List<ArbitraryResourceData> candidates = new ArrayList<>();
+        if (service == null)
+            return new ArrayList<>();
 
-        // cache all results for requested service
-        if( service != null ) {
-            synchronized (cache.getDataByService()) {
-                Map<String, ArbitraryResourceData> serviceMap = cache.getDataByService().get(service.value);
-                if (serviceMap != null) {
-                    candidates.addAll(serviceMap.values());
-                }
-            }
+        return cache.indexedCandidates(service.value, query, identifier, names, title, description,
+                prefixOnly, exactMatchNames, keywords, defaultResource);
+    }
+
+    private static final class PageEntry {
+        private ArbitraryResourceData data;
+        private long position;
+
+        private PageEntry(ArbitraryResourceData data, long position) {
+            this.data = data;
+            this.position = position;
         }
-        // if no requested, then empty cache
+    }
 
-        return candidates;
+    private static List<ArbitraryResourceData> selectPage(Stream<ArbitraryResourceData> stream,
+            Comparator<? super ArbitraryResourceData> order, int window, int offset) {
+        // Stable stream sorting preserves encounter order for equal timestamps, even
+        // in reverse order. Include that order in the heap so page boundaries agree.
+        Comparator<PageEntry> ranked = (a, b) -> {
+            int comparison = order.compare(a.data, b.data);
+            return comparison != 0 ? comparison : Long.compare(a.position, b.position);
+        };
+        PriorityQueue<PageEntry> best = new PriorityQueue<>(window, ranked.reversed());
+        long[] position = {0};
+        stream.forEachOrdered(data -> {
+            long current = position[0]++;
+            if (best.size() < window) {
+                best.add(new PageEntry(data, current));
+            } else if (order.compare(data, best.peek().data) < 0) {
+                PageEntry replacement = best.poll();
+                replacement.data = data;
+                replacement.position = current;
+                best.add(replacement);
+            }
+        });
+        List<PageEntry> sorted = new ArrayList<>(best);
+        sorted.sort(ranked);
+        List<ArbitraryResourceData> page = new ArrayList<>(Math.max(0, sorted.size() - offset));
+        for (int i = offset; i < sorted.size(); ++i)
+            page.add(sorted.get(i).data);
+        return page;
     }
 
     /**
@@ -201,11 +236,15 @@ public class HSQLDBCacheUtils {
             stream = stream.filter( candidate -> candidate.created < before.get().longValue() );
         }
 
-        if(exclude.isPresent())
-            stream = stream.filter( candidate -> !exclude.get().get().contains( candidate.name ));
+        // Resolve each list once per search, rather than rebuilding it for every candidate.
+        if (exclude.isPresent()) {
+            Set<String> excludedNames = new HashSet<>(exclude.get().get());
+            stream = stream.filter(candidate -> !excludedNames.contains(candidate.name));
+        }
 
-        if( includeOnly.isPresent()) {
-            stream = stream.filter( candidate -> includeOnly.get().get().contains( candidate.name ));
+        if (includeOnly.isPresent()) {
+            Set<String> includedNames = new HashSet<>(includeOnly.get().get());
+            stream = stream.filter(candidate -> includedNames.contains(candidate.name));
         }
 
         // filter by service
@@ -234,31 +273,17 @@ public class HSQLDBCacheUtils {
         stream = filterTerm(title, data -> data.metadata != null ? data.metadata.getTitle() : null, prefixOnly, stream);
         stream = filterTerm(description, data -> data.metadata != null ? data.metadata.getDescription() : null, prefixOnly, stream);
 
-        // New: Filter by keywords if provided
+        // Filter by keywords if provided. Do this once and compare without allocating a
+        // second lower-case copy during the duplicate pass that used to run here.
         if (keywords.isPresent() && !keywords.get().isEmpty()) {
             List<String> searchKeywords = keywords.get().stream()
-                .map(String::toLowerCase)
-                .collect(Collectors.toList());
-
-            stream = stream.filter(candidate -> {
-                
-                if (candidate.metadata != null && candidate.metadata.getDescription() != null) {
-                    String descriptionLower = candidate.metadata.getDescription().toLowerCase();
-                    return searchKeywords.stream().anyMatch(descriptionLower::contains);
-                }
-                return false;
-            });
-        }
-
-        if (keywords.isPresent() && !keywords.get().isEmpty()) {
-            List<String> searchKeywords = keywords.get().stream()
-                .map(String::toLowerCase)
-                .collect(Collectors.toList());
+                    .map(keyword -> keyword.toLowerCase(Locale.ROOT))
+                    .collect(Collectors.toList());
 
             stream = stream.filter(candidate -> {
                 if (candidate.metadata != null && candidate.metadata.getDescription() != null) {
-            String descriptionLower = candidate.metadata.getDescription().toLowerCase();
-            return searchKeywords.stream().anyMatch(descriptionLower::contains);
+                    String candidateDescription = candidate.metadata.getDescription().toLowerCase(Locale.ROOT);
+                    return searchKeywords.stream().anyMatch(candidateDescription::contains);
                 }
                 return false;
             });
@@ -266,24 +291,12 @@ public class HSQLDBCacheUtils {
 
         // if exact names is set, retain resources with exact names
         if( exactMatchNames.isPresent() && !exactMatchNames.get().isEmpty()) {
-
-            // key the data by lower case name
-            Map<String, List<ArbitraryResourceData>> dataByName
-                    = stream.collect(Collectors.groupingBy(data -> data.name.toLowerCase()));
-
-            // lower the case of the exact names
-            // retain the lower case names of the data above
-            List<String> exactNamesToSearch
+            Set<String> exactNamesToSearch
                 = exactMatchNames.get().stream()
                     .map(String::toLowerCase)
-                    .collect(Collectors.toList());
-            exactNamesToSearch.retainAll(dataByName.keySet());
+                    .collect(Collectors.toSet());
 
-            // get the data for the names retained and
-            // set them to the stream
-            stream
-                = dataByName.entrySet().stream()
-                    .filter(entry -> exactNamesToSearch.contains(entry.getKey())).flatMap(entry -> entry.getValue().stream());
+            stream = stream.filter(data -> exactNamesToSearch.contains(data.name.toLowerCase()));
         }
         // if exact names is not set, retain resources that match
         else if( names.isPresent() && !names.get().isEmpty() ) {
@@ -307,72 +320,41 @@ public class HSQLDBCacheUtils {
                     )).values().stream().filter(Optional::isPresent).map(Optional::get); // if there is a value for the group, then retain it
         }
 
-        // sort
-        if( reverse.isPresent() && reverse.get())
-            stream = stream.sorted(CREATED_WHEN_COMPARATOR.reversed());
-        else
-            stream = stream.sorted(CREATED_WHEN_COMPARATOR);
-
-        // skip to offset
-        if( offset.isPresent() ) stream = stream.skip(offset.get());
-
-        // truncate to limit
-        if( limit.isPresent() && limit.get() > 0 ) stream = stream.limit(limit.get());
-
-        List<ArbitraryResourceData> listCopy1 = stream.collect(Collectors.toList());
-
-        List<ArbitraryResourceData> listCopy2 = new ArrayList<>(listCopy1.size());
-
-        // remove metadata from the first copy
-        if( includeMetadata.isEmpty() || !includeMetadata.get() ) {
-            for( ArbitraryResourceData data : listCopy1 ) {
-                ArbitraryResourceData copy = new ArbitraryResourceData();
-                copy.name = data.name;
-                copy.service = data.service;
-                copy.identifier = data.identifier;
-                copy.status = data.status;
-                copy.metadata = null;
-
-                copy.size = data.size;
-                copy.created = data.created;
-                copy.updated = data.updated;
-                copy.latestSignature = data.latestSignature;
-
-                listCopy2.add(copy);
-            }
-        }
-        // put the list copy 1 into the second copy
-        else {
-            listCopy2.addAll(listCopy1);
+        Comparator<? super ArbitraryResourceData> order = reverse.orElse(false)
+                ? CREATED_WHEN_COMPARATOR.reversed() : CREATED_WHEN_COMPARATOR;
+        int skip = offset.orElse(0);
+        if (skip < 0)
+            throw new IllegalArgumentException("Offset must not be negative");
+        long window = (long) skip + limit.orElse(0);
+        List<ArbitraryResourceData> listCopy1;
+        // A small page should not sort every matching resource. For large windows,
+        // retain the full-sort path to avoid a large heap and extra per-row wrappers.
+        if (limit.orElse(0) > 0 && window <= 4096 && window < candidates.size()) {
+            listCopy1 = selectPage(stream, order, (int) window, skip);
+        } else {
+            stream = stream.sorted(order).skip(skip);
+            if (limit.orElse(0) > 0)
+                stream = stream.limit(limit.get());
+            listCopy1 = stream.collect(Collectors.toList());
         }
 
-        // remove status from final copy
-        if( includeStatus.isEmpty() || !includeStatus.get() ) {
-
-            List<ArbitraryResourceData> finalCopy = new ArrayList<>(listCopy2.size());
-
-            for( ArbitraryResourceData data : listCopy2 ) {
-                ArbitraryResourceData copy = new ArbitraryResourceData();
-                copy.name = data.name;
-                copy.service = data.service;
-                copy.identifier = data.identifier;
-                copy.status = null;
-                copy.metadata = data.metadata;
-
-                copy.size = data.size;
-                copy.created = data.created;
-                copy.updated = data.updated;
-                copy.latestSignature = data.latestSignature;
-
-                finalCopy.add(copy);
-            }
-
-            return finalCopy;
-        }
-        // keep status included by returning the second copy
-        else {
-            return listCopy2;
-        }
+        boolean keepMetadata = includeMetadata.orElse(false);
+        boolean keepStatus = includeStatus.orElse(false);
+        // Copy once after pagination, preserving the shared cache entries when hiding fields.
+        return listCopy1.stream().map(data -> {
+            if (keepMetadata && keepStatus) return data;
+            ArbitraryResourceData copy = new ArbitraryResourceData();
+            copy.name = data.name;
+            copy.service = data.service;
+            copy.identifier = data.identifier;
+            copy.status = keepStatus ? data.status : null;
+            copy.metadata = keepMetadata ? data.metadata : null;
+            copy.size = data.size;
+            copy.created = data.created;
+            copy.updated = data.updated;
+            copy.latestSignature = data.latestSignature;
+            return copy;
+        }).collect(Collectors.toList());
     }
 
     /**
@@ -585,11 +567,12 @@ public class HSQLDBCacheUtils {
     }
 
     private static Predicate<String> getContainsPredicate(String term) {
-        return value -> value != null && value.toLowerCase().contains(term.toLowerCase());
+        String normalizedTerm = term.toLowerCase(Locale.ROOT);
+        return value -> value != null && value.toLowerCase(Locale.ROOT).contains(normalizedTerm);
     }
 
     private static Predicate<String> getPrefixPredicate(String term) {
-        return value -> value != null && value.toLowerCase().startsWith(term.toLowerCase());
+        return value -> value != null && value.regionMatches(true, 0, term, 0, term.length());
     }
 
     /**
@@ -854,7 +837,7 @@ public class HSQLDBCacheUtils {
      */
     public static void fillCache(ArbitraryResourceCache cache, Repository repository) {
 
-        try {
+        try (ArbitraryResourceCache.Refresh refresh = cache.beginRefresh()) {
             // ensure all data is committed in, before we query it
             repository.saveChanges();
 
@@ -867,11 +850,7 @@ public class HSQLDBCacheUtils {
                     .put(ArbitraryResourceCache.resourceKey(data.name, data.identifier), data);
             }
 
-            // lock, clear and refill
-            synchronized (cache.getDataByService()) {
-                cache.getDataByService().clear();
-                cache.getDataByService().putAll(dataByService);
-            }
+            refresh.replaceAll(dataByService);
 
             fillNamepMap(cache.getLevelByName(), repository);
         }

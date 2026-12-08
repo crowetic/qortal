@@ -1,6 +1,5 @@
 package org.qortal.network;
 
-import com.dosse.upnp.UPnP;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
@@ -239,9 +238,9 @@ public class Network {
     private String bindAddress = null;
 
     /** Dedicated I/O: select/read/write only. Never runs message handling. */
-    private Thread ioThread;
+    private volatile Thread ioThread;
     /** Produces Ping/Connect/Broadcast tasks and submits to worker pool. */
-    private Thread schedulerThread;
+    private volatile Thread schedulerThread;
     /** Message handling only (MessageTask, PingTask, ConnectTask, BroadcastTask). Never does I/O. */
     private ExecutorService networkWorkerPool;
     /** Scheduler state: when to try next connect. */
@@ -265,10 +264,12 @@ public class Network {
     private final Object peerListsLock = new Object();
 
     private List<String> ourExternalIpAddressHistory = new ArrayList<>();
-    private String ourExternalIpAddress = Settings.getInstance().getOurExternalIpAddress();
+    private boolean peerAddressConfirmed; // guarded by this
+    private volatile String ourExternalIpAddress = Settings.getInstance().getOurExternalIpAddress();
  
     private int ourExternalPort = Settings.getInstance().getListenPort();
 
+    static final UpnpPortMapper portMapper = new UpnpPortMapper();
     private volatile boolean isShuttingDown = false;
 
     // Constructors
@@ -355,29 +356,20 @@ public class Network {
             LOGGER.debug("starting with {} known peers", this.allKnownPeers.size());
         }
 
-        // Attempt to set up UPnP for P2P. All errors are ignored.
-        int networkPort = Settings.getInstance().getListenPort();
-        if (Settings.getInstance().isUPnPEnabled()) {
-            UPnP.openPortTCP(networkPort);
-            if (UPnP.isMappedTCP(networkPort)){
-                this.ourExternalIpAddress = UPnP.getExternalAddress();
-                LOGGER.info("UPnP Mapped for P2P, port: {}", networkPort);
-            }
-                
-            else
-                LOGGER.warn("Unable to map P2P port: {} with UPnP, port in use?", networkPort);
-        }
-        else {
-            UPnP.closePortTCP(networkPort);
-        }
-
         // Start dedicated I/O thread (select/read/write only) and scheduler (feeds worker pool)
         this.ioThread = new Thread(this::runIOLoop, "Network-IO");
         this.ioThread.setDaemon(false);
+        this.ioThread.setUncaughtExceptionHandler((thread, failure) ->
+                LOGGER.error("CRITICAL: {} terminated; network service requires operator recovery", thread.getName(), failure));
         this.ioThread.start();
         this.schedulerThread = new Thread(this::runSchedulerLoop, "Network-Scheduler");
         this.schedulerThread.setDaemon(false);
+        this.schedulerThread.setUncaughtExceptionHandler((thread, failure) ->
+                LOGGER.error("CRITICAL: {} terminated; network service requires operator recovery", thread.getName(), failure));
         this.schedulerThread.start();
+
+        if (serverSelectionKey != null && serverSelectionKey.isValid())
+            Network.portMapper.configure(listenPort, Settings.getInstance().isUPnPEnabled(), this::useRouterAddress);
 
         // Completed Setup for Network, Time to launch NetworkData for non-priority tasks
         LOGGER.info("Starting second network (QDN) on port {}", Settings.getInstance().getQDNListenPort());
@@ -958,6 +950,14 @@ public class Network {
         repository.saveChanges();
     }
 
+    public boolean isIoThreadAlive() {
+        return this.ioThread != null && this.ioThread.isAlive();
+    }
+
+    public boolean isSchedulerThreadAlive() {
+        return this.schedulerThread != null && this.schedulerThread.isAlive();
+    }
+
     /**
      * Dedicated I/O loop: select(), then read/write/accept for all ready channels.
      * Never runs message handling; after each read, drains peer's pending messages to worker pool.
@@ -1046,6 +1046,10 @@ public class Network {
                         }
                     } catch (CancelledKeyException e) {
                         // key was cancelled between isValid() and isReadable/isWritable
+                    } catch (RuntimeException e) {
+                        LOGGER.warn("Invalid peer I/O operation on {}", socketChannel, e);
+                        if (key.attachment() instanceof Peer)
+                            ((Peer) key.attachment()).disconnect("Invalid peer I/O operation");
                     }
                 }
             }
@@ -1124,6 +1128,14 @@ public class Network {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
+            } catch (RuntimeException e) {
+                LOGGER.error("Network scheduler iteration failed", e);
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
         }
         LOGGER.debug("Network scheduler loop exiting");
@@ -2551,6 +2563,7 @@ public class Network {
             // Last 10 readings were the same - i.e. more than one peer agreed on the new IP address...
             String ip = ipAddressHistory.get(size - 1);
             if (ip != null && !Objects.equals(ip, "null")) {
+                this.peerAddressConfirmed = true;
                 if (!Objects.equals(ip, this.ourExternalIpAddress)) {
                     // ... and the readings were different to our current recorded value, so
                     // update our external IP address value
@@ -2563,6 +2576,12 @@ public class Network {
 
     public void onExternalIpUpdate(String ipAddress) {
         LOGGER.info("External IP address updated to {}", ipAddress);
+    }
+
+    private synchronized void useRouterAddress(String address) {
+        // A single early peer report is provisional. Preserve an address already confirmed by peer history.
+        if (!this.peerAddressConfirmed)
+            this.ourExternalIpAddress = address;
     }
 
     public String getOurExternalIpAddress() {
@@ -2882,6 +2901,7 @@ public class Network {
 
     public void shutdown() {
         this.isShuttingDown = true;
+        portMapper.shutdown();
 
         // Close listen socket to prevent more incoming connections
         if (this.serverChannel != null && this.serverChannel.isOpen()) {
@@ -2953,12 +2973,6 @@ public class Network {
             LOGGER.error(e.getMessage(), e);
         }
 
-        // Release uPnP if it was enabled
-        try {
-            UPnP.closePortTCP(Settings.getInstance().getListenPort());
-        } catch (Exception e) {
-            // do nothing
-        }
         // Close all peer connections
         for (Peer peer : this.getImmutableConnectedPeers()) {
             peer.shutdown();

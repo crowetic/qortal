@@ -42,7 +42,7 @@ public abstract class Message {
 	private static final int DATA_SIZE_LENGTH = 4;
 	private static final int CHECKSUM_LENGTH = 4;
 
-	private static final int MAX_DATA_SIZE = 10 * 1024 * 1024; // 10MB
+	protected static final int MAX_DATA_SIZE = 10 * 1024 * 1024; // 10MB
 
 	protected static final byte[] EMPTY_DATA_BYTES = new byte[0];
 	private static final ByteBuffer EMPTY_READ_ONLY_BYTE_BUFFER = ByteBuffer.wrap(EMPTY_DATA_BYTES).asReadOnlyBuffer();
@@ -118,9 +118,9 @@ public abstract class Message {
 
 			int dataSize = readOnlyBuffer.getInt();
 
-			if (dataSize > MAX_DATA_SIZE)
-				// Too large
-				throw new MessageException(String.format("Declared data length %d larger than max allowed %d", dataSize, MAX_DATA_SIZE));
+			if (dataSize < 0 || dataSize > MAX_DATA_SIZE)
+				// Invalid payload length
+				throw new MessageException(String.format("Invalid data length %d (maximum %d)", dataSize, MAX_DATA_SIZE));
 
 			// Don't have all the data yet?
 			if (dataSize > 0 && dataSize + CHECKSUM_LENGTH > readOnlyBuffer.remaining())
