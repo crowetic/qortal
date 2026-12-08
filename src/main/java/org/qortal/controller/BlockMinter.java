@@ -36,8 +36,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertTrue;
 
 // Minting new blocks
 
@@ -573,7 +571,8 @@ public class BlockMinter extends Thread {
 		// Make sure there are no online accounts
 		OnlineAccountsManager.getInstance().removeAllOnlineAccounts();
 		List<OnlineAccountData> onlineAccounts = OnlineAccountsManager.getInstance().getOnlineAccounts();
-		assertTrue(onlineAccounts.isEmpty());
+		if (!onlineAccounts.isEmpty())
+			throw new AssertionError("Online accounts were present during single-node fallback");
 
 		return mintTestingBlockRetainingTimestamps(repository, mintingAccount);
 	}

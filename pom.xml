@@ -78,7 +78,7 @@
 		<!--<slf4j.version>1.7.36</slf4j.version>-->
 		<slf4j.version>2.0.12</slf4j.version>
     <nitrite.version>4.3.0</nitrite.version>
-    <junit.version>5.9.2</junit.version>
+    <junit.version>5.10.1</junit.version>
 	</properties>
 	<build>
 		<sourceDirectory>src/main/java</sourceDirectory>
@@ -1092,6 +1092,12 @@
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
       <version>${junit.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>junit</groupId>
+      <artifactId>junit</artifactId>
+      <version>4.13.2</version>
       <scope>test</scope>
     </dependency>
     <dependency>
