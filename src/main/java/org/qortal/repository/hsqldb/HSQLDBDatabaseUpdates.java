@@ -1200,6 +1200,22 @@ public class HSQLDBDatabaseUpdates {
 					stmt.execute("CREATE INDEX IF NOT EXISTS ArbitraryResourceDirtyAttemptIndex ON ArbitraryResourceDirty (next_attempt, updated_when)");
 					break;
 
+
+				case 57:
+					// The arbitrary metadata repair sweep pages through ArbitraryResourcesCache with a
+					// keyset cursor on (created_when, name, identifier). created_when alone is not
+					// unique - it is the publishing block's timestamp, so every resource in one block
+					// shares it - and the existing ArbitraryResourcesCreatedIndex covers only that
+					// first column. The walk therefore gets a range scan but still has to filter ties
+					// within each timestamp in memory, which degrades as more resources share a block.
+					//
+					// This index matches the tuple comparison exactly, so the walk can seek to the
+					// cursor position directly. It is additive: the single-column index is left alone
+					// so other queries ordering by created_when alone keep their existing plan.
+					stmt.execute("CREATE INDEX IF NOT EXISTS ArbitraryResourcesCreatedNameIdIndex ON ArbitraryResourcesCache (created_when, name, identifier)");
+
+					break;
+
 				default:
 					// nothing to do
 					return false;
