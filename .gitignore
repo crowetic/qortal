@@ -3,6 +3,7 @@
 /bin/
 /target/
 /codegraph-cache/
+/UNCOMMITTED/
 __pycache__/
 /qortal-backup/
 /log.txt.*
