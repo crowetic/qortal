@@ -6,6 +6,7 @@ import org.qortal.controller.tradebot.TradeBot;
 import org.qortal.crosschain.ACCT;
 import org.qortal.crosschain.AcctMode;
 import org.qortal.crosschain.SupportedBlockchain;
+import org.qortal.crosschain.TradeBacking;
 import org.qortal.data.at.ATData;
 import org.qortal.data.block.BlockData;
 import org.qortal.data.crosschain.CrossChainTradeData;
@@ -118,10 +119,6 @@ public final class CrossChainOfferIndex implements Listener {
 			new NamedThreadFactory("Cross-chain offer index", Thread.NORM_PRIORITY));
 	private final AtomicBoolean started = new AtomicBoolean(false);
 	private final Object pendingLock = new Object();
-	/** Immutable AT definitions, learned once and reused by every block refresh. */
-	private final Map<String, ATData> acctDefinitions = new HashMap<>();
-	/** Addresses whose immutable code hash is not a supported ACCT. */
-	private final Set<String> nonAcctAddresses = new HashSet<>();
 	private final Map<ByteArray, Snapshot> snapshotHistory = new LinkedHashMap<ByteArray, Snapshot>() {
 		@Override
 		protected boolean removeEldestEntry(Map.Entry<ByteArray, Snapshot> eldest) {
@@ -271,8 +268,6 @@ public final class CrossChainOfferIndex implements Listener {
 		try (Repository repository = RepositoryManager.getRepository()) {
 			List<ATData> atData = repository.getATRepository()
 					.getAllATsByFunctionalitySince(acctMap.keySet(), true, null);
-			for (ATData definition : atData)
-				this.acctDefinitions.put(definition.getATAddress(), definition);
 			Map<String, Offer> offers = buildOffers(repository, acctMap, atData);
 			BlockData tip = repository.getBlockRepository().getLastBlock();
 			Snapshot rebuilt = new Snapshot(offers, tip.getHeight(), tip.getSignature(), true);
@@ -305,39 +300,18 @@ public final class CrossChainOfferIndex implements Listener {
 						.map(state -> state.getATAddress())
 						.forEach(executedAddresses::add);
 
-			Set<String> unknownAddresses = executedAddresses.stream()
-					.filter(address -> !this.acctDefinitions.containsKey(address))
-					.filter(address -> !this.nonAcctAddresses.contains(address))
-					.collect(Collectors.toSet());
-			if (!unknownAddresses.isEmpty()) {
-				List<ATData> unknownDefinitions = repository.getATRepository()
-						.fromATAddresses(new ArrayList<>(unknownAddresses));
-				Set<String> returnedAddresses = unknownDefinitions.stream()
-						.map(ATData::getATAddress).collect(Collectors.toSet());
-				for (ATData definition : unknownDefinitions) {
-					if (acctMap.containsKey(ByteArray.wrap(definition.getCodeHash())))
-						this.acctDefinitions.put(definition.getATAddress(), definition);
-					else
-						this.nonAcctAddresses.add(definition.getATAddress());
-				}
-				unknownAddresses.stream().filter(address -> !returnedAddresses.contains(address))
-						.forEach(this.nonAcctAddresses::add);
-			}
-
-			List<ATData> changed = executedAddresses.stream()
-					.map(this.acctDefinitions::get)
-					.filter(java.util.Objects::nonNull)
-					.collect(Collectors.toList());
-			Set<String> changedAddresses = changed.stream().map(ATData::getATAddress)
-					.collect(Collectors.toSet());
+			// Reload current flags without code blobs. Finished ATs disappear from this
+			// query, so evict all executed addresses before adding eligible offers.
+			List<ATData> changed = repository.getATRepository()
+					.getAllATsByFunctionalitySince(acctMap.keySet(), true, minimumHeight);
 			Map<String, Offer> next = new HashMap<>(previous.offersByAT);
-			changedAddresses.forEach(next::remove);
+			executedAddresses.forEach(next::remove);
 			next.putAll(buildOffers(repository, acctMap, changed));
 			Snapshot refreshed = new Snapshot(next, tip.getHeight(), tip.getSignature(), true);
 			this.snapshot = refreshed;
 			rememberSnapshot(refreshed);
 			LOGGER.debug("Cross-chain offer index advanced from {} to {} using {} changed ATs in {} ms",
-					previous.height, tip.getHeight(), changedAddresses.size(),
+					previous.height, tip.getHeight(), changed.size(),
 					TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
 		}
 	}
@@ -356,7 +330,8 @@ public final class CrossChainOfferIndex implements Listener {
 		for (Map.Entry<ByteArray, List<ATData>> entry : byCodeHash.entrySet()) {
 			ACCT acct = acctMap.get(entry.getKey()).get();
 			currentOffers.addAll(acct.populateTradeDataList(repository, entry.getValue()).stream()
-					.filter(data -> data != null && data.mode == AcctMode.OFFERING)
+					.filter(data -> data != null && TradeBacking.usable(
+							atDataByAddress.get(data.qortalAtAddress), data, AcctMode.OFFERING))
 					.collect(Collectors.toList()));
 		}
 
@@ -364,9 +339,8 @@ public final class CrossChainOfferIndex implements Listener {
 		Map<String, Offer> offers = new HashMap<>();
 		for (CrossChainTradeData tradeData : currentOffers) {
 			ATData definition = atDataByAddress.get(tradeData.qortalAtAddress);
-			if (definition != null)
-				offers.put(tradeData.qortalAtAddress,
-						new Offer(tradeData, definition.getCreatorPublicKey()));
+			offers.put(tradeData.qortalAtAddress,
+					new Offer(tradeData, definition.getCreatorPublicKey()));
 		}
 		return offers;
 	}

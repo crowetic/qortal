@@ -16,6 +16,7 @@ import org.qortal.transaction.DeployAtTransaction;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class CrossChainOfferIndexTests extends Common {
@@ -26,6 +27,31 @@ public class CrossChainOfferIndexTests extends Common {
 	public void beforeTest() throws DataException {
 		Common.useDefaultSettings();
 		this.index = CrossChainOfferIndex.getInstance();
+	}
+
+	@Test
+	public void underfundedOfferExcludedFromIncrementalAndStartupSnapshots() throws Exception {
+		this.index.processPendingSafely();
+		this.index.rebuildSnapshot();
+		String atAddress;
+		BlockData tip;
+		try (Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount deployer = Common.getTestAccount(repository, "alice");
+			PrivateKeyAccount trader = Common.getTestAccount(repository, "bob");
+			byte[] creationBytes = BitcoinACCTv3.buildQortalAT(trader.getAddress(), new byte[20],
+					10_00000000L, 1_00000000L, 1440);
+			// The advertised payout alone leaves no reserve for lock and redemption.
+			DeployAtTransaction deployment = AtUtils.doDeployAT(repository, deployer, creationBytes, 10_00000000L);
+			atAddress = deployment.getATAccount().getAddress();
+			tip = repository.getBlockRepository().getLastBlock();
+		}
+		this.index.listen(new Controller.NewBlockEvent(tip));
+		this.index.processPendingSafely();
+		assertArrayEquals(tip.getSignature(), this.index.getSnapshot().getSignature());
+		assertNull(this.index.getOffer(atAddress));
+
+		this.index.rebuildSnapshot();
+		assertNull(this.index.getOffer(atAddress));
 	}
 
 	@Test
