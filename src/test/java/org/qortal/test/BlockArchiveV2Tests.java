@@ -6,7 +6,9 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.qortal.account.PrivateKeyAccount;
+import org.qortal.block.Block;
 import org.qortal.controller.BlockMinter;
+import org.qortal.crypto.Crypto;
 import org.qortal.data.at.ATStateData;
 import org.qortal.data.block.BlockData;
 import org.qortal.data.transaction.TransactionData;
@@ -21,12 +23,14 @@ import org.qortal.transaction.DeployAtTransaction;
 import org.qortal.transaction.Transaction;
 import org.qortal.transform.TransformationException;
 import org.qortal.transform.block.BlockTransformation;
+import org.qortal.transform.block.BlockTransformer;
 import org.qortal.utils.BlockArchiveUtils;
 import org.qortal.utils.NTP;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.SQLException;
@@ -51,6 +55,39 @@ public class BlockArchiveV2Tests extends Common {
 		this.deleteArchiveDirectory();
 	}
 
+
+	@Test
+	public void testV2DigestRoundTrip() throws Exception {
+		try (Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount minter = Common.getTestAccount(repository, "alice-reward-share");
+			BlockMinter.mintTestingBlock(repository, minter);
+			assertV2RoundTrip(repository, Crypto.digest(new byte[0]));
+
+			DeployAtTransaction deployment = AtUtils.doDeployAT(repository, Common.getTestAccount(repository, "alice"),
+					AtUtils.buildSimpleAT(), 1_00000000L);
+			// Deployment creates an initial state, excluded from the AT digest.
+			assertV2RoundTrip(repository, Crypto.digest(new byte[0]));
+			BlockMinter.mintTestingBlock(repository, minter);
+			int height = repository.getBlockRepository().getBlockchainHeight();
+			String address = deployment.getATAccount().getAddress();
+			ATStateData state = repository.getATRepository().getATStateAtHeight(address, height);
+			byte[] addressBytes = address.getBytes(StandardCharsets.UTF_8);
+			ByteBuffer preimage = ByteBuffer.allocate(addressBytes.length + 32 + Long.BYTES);
+			preimage.put(addressBytes).put(state.getStateHash()).putLong(state.getFees());
+			assertV2RoundTrip(repository, Crypto.digest(preimage.array()));
+		}
+	}
+
+	private static void assertV2RoundTrip(Repository repository, byte[] expectedHash) throws Exception {
+		Block original = new Block(repository, repository.getBlockRepository().getLastBlock());
+		byte[] bytes = BlockTransformer.toBytesV2(original);
+		BlockTransformation decoded = BlockTransformer.fromByteBufferV2(ByteBuffer.wrap(bytes));
+		assertArrayEquals(expectedHash, decoded.getAtStatesHash());
+		Block restored = new Block(repository, decoded.getBlockData(), decoded.getTransactions(), decoded.getAtStatesHash());
+		assertArrayEquals(bytes, BlockTransformer.toBytesV2(restored));
+		Block malformed = new Block(repository, decoded.getBlockData(), decoded.getTransactions(), new byte[31]);
+		assertThrows(TransformationException.class, () -> BlockTransformer.toBytesV2(malformed));
+	}
 
 	@Test
 	public void testSequentialBatchReaderAndMessage() throws Exception {
@@ -384,7 +421,9 @@ public class BlockArchiveV2Tests extends Common {
 				assertEquals(archivedBlockData.getTransactionCount(), repositoryBlockData.getTransactionCount());
 				assertArrayEquals(archivedBlockData.getTransactionsSignature(), repositoryBlockData.getTransactionsSignature());
 
-				// TODO: build atStatesHash and compare against value in archive
+				Block restored = new Block(repository, archivedBlockData, archivedTransactions, archivedAtStateHash);
+				assertArrayEquals(BlockTransformer.toBytesV2(new Block(repository, repositoryBlockData)),
+						BlockTransformer.toBytesV2(restored));
 			}
 
 			// Check block 10 (unarchived)
