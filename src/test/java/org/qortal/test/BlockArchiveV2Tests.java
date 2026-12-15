@@ -57,6 +57,27 @@ public class BlockArchiveV2Tests extends Common {
 
 
 	@Test
+	public void testV2HashesExecutedStatesInOrder() throws Exception {
+		try (Repository repository = RepositoryManager.getRepository()) {
+			BlockMinter.mintTestingBlock(repository, Common.getTestAccount(repository, "alice-reward-share"));
+			BlockData header = repository.getBlockRepository().getLastBlock();
+			header.setATCount(2);
+			byte[] first = Crypto.digest(new byte[] { 1 });
+			byte[] second = Crypto.digest(new byte[] { 2 });
+			List<ATStateData> states = List.of(new ATStateData("A1", first, 123L),
+					new ATStateData("A2", header.getHeight(), first, 0L, true),
+					new ATStateData("A3", second, 4_294_967_297L));
+			Block block = new Block(repository, header, List.of(), states);
+			byte[] expected = ByteBuffer.allocate(2 * (2 + 32 + Long.BYTES))
+					.put((byte) 'A').put((byte) '1').put(first).putLong(123L)
+					.put((byte) 'A').put((byte) '3').put(second).putLong(4_294_967_297L).array();
+			BlockTransformation decoded = BlockTransformer.fromByteBufferV2(ByteBuffer.wrap(BlockTransformer.toBytesV2(block)));
+			assertArrayEquals(Crypto.digest(expected), decoded.getAtStatesHash());
+			assertEquals(4_294_967_420L, decoded.getBlockData().getATFees());
+		}
+	}
+
+	@Test
 	public void testV2DigestRoundTrip() throws Exception {
 		try (Repository repository = RepositoryManager.getRepository()) {
 			PrivateKeyAccount minter = Common.getTestAccount(repository, "alice-reward-share");

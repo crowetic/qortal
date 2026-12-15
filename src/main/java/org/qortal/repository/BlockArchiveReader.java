@@ -29,17 +29,7 @@ public class BlockArchiveReader {
 
     }
 
-    private static final class ArchiveFileInfo {
-        private final String filename;
-        private final int startHeight;
-        private final int endHeight;
-
-        private ArchiveFileInfo(String filename, int startHeight, int endHeight) {
-            this.filename = filename;
-            this.startHeight = startHeight;
-            this.endHeight = endHeight;
-        }
-    }
+    private record ArchiveFileInfo(String filename, int startHeight, int endHeight) {}
 
     /** Immutable serialized block read directly from an archive file. */
     public static final class SerializedBlock {
@@ -78,9 +68,15 @@ public class BlockArchiveReader {
         return instance;
     }
 
-    private synchronized void fetchFileList() {
+    // Hold one immutable snapshot even if a writer invalidates the cache during a lookup.
+    private List<ArchiveFileInfo> archiveFiles() {
+        List<ArchiveFileInfo> snapshot = this.fileListCache;
+        return snapshot != null ? snapshot : fetchFileList();
+    }
+
+    private synchronized List<ArchiveFileInfo> fetchFileList() {
         if (this.fileListCache != null)
-            return;
+            return this.fileListCache;
 
         Path archivePath = Paths.get(Settings.getInstance().getRepositoryPath(), "archive").toAbsolutePath();
         File archiveDirFile = archivePath.toFile();
@@ -115,17 +111,14 @@ public class BlockArchiveReader {
             }
         }
 
-        fileInfos.sort(Comparator.comparingInt((ArchiveFileInfo info) -> info.startHeight)
-                .thenComparingInt(info -> info.endHeight)
-                .thenComparing(info -> info.filename));
+        fileInfos.sort(Comparator.comparingInt(ArchiveFileInfo::startHeight)
+                .thenComparingInt(ArchiveFileInfo::endHeight)
+                .thenComparing(ArchiveFileInfo::filename));
         this.fileListCache = List.copyOf(fileInfos);
+        return this.fileListCache;
     }
 
     public Integer fetchSerializationVersionForHeight(int height) {
-        if (this.fileListCache == null) {
-            this.fetchFileList();
-        }
-
         Triple<byte[], Integer, Integer> serializedBlock = this.fetchSerializedBlockBytesForHeight(height);
         if (serializedBlock == null) {
             return null;
@@ -135,10 +128,6 @@ public class BlockArchiveReader {
     }
 
     public BlockTransformation fetchBlockAtHeight(int height) {
-        if (this.fileListCache == null) {
-            this.fetchFileList();
-        }
-
         Triple<byte[], Integer, Integer> serializedBlock = this.fetchSerializedBlockBytesForHeight(height);
         if (serializedBlock == null) {
             return null;
@@ -178,10 +167,6 @@ public class BlockArchiveReader {
     }
 
     public BlockTransformation fetchBlockWithSignature(byte[] signature, Repository repository) {
-
-        if (this.fileListCache == null) {
-            this.fetchFileList();
-        }
 
         Integer height = this.fetchHeightForSignature(signature, repository);
         if (height != null) {
@@ -229,11 +214,7 @@ public class BlockArchiveReader {
     }
 
     private ArchiveFileInfo getFileForHeight(int height) {
-        if (this.fileListCache == null) {
-            this.fetchFileList();
-        }
-
-        List<ArchiveFileInfo> files = this.fileListCache;
+        List<ArchiveFileInfo> files = archiveFiles();
         int low = 0;
         int high = files.size() - 1;
         int candidate = -1;
@@ -264,10 +245,6 @@ public class BlockArchiveReader {
     }
 
     public Triple<byte[], Integer, Integer> fetchSerializedBlockBytesForSignature(byte[] signature, boolean includeHeightPrefix, Repository repository) {
-        if (this.fileListCache == null) {
-            this.fetchFileList();
-        }
-
         Integer height = this.fetchHeightForSignature(signature, repository);
         if (height != null) {
             Triple<byte[], Integer, Integer> serializedBlock = this.fetchSerializedBlockBytesForHeight(height);
@@ -487,12 +464,8 @@ public class BlockArchiveReader {
     }
 
     public int getHeightOfLastArchivedBlock() {
-        if (this.fileListCache == null) {
-            this.fetchFileList();
-        }
-
-        List<ArchiveFileInfo> files = this.fileListCache;
-        return files.isEmpty() ? 0 : files.get(files.size() - 1).endHeight;
+        List<ArchiveFileInfo> files = archiveFiles();
+        return files.isEmpty() ? 0 : files.getLast().endHeight();
     }
 
     public synchronized void invalidateFileListCache() {

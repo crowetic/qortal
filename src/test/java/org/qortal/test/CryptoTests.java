@@ -38,6 +38,18 @@ import static org.junit.Assert.*;
 public class CryptoTests extends Common {
 
 	@Test
+	public void testFileDigestHexUsesLowercaseAndLeadingZeros() throws IOException {
+		Path file = Files.createTempFile("digest", ".bin");
+		try {
+			Files.write(file, new byte[] { 0 });
+			assertEquals("6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+					Crypto.digestHexString(file.toFile(), 1));
+		} finally {
+			Files.deleteIfExists(file);
+		}
+	}
+
+	@Test
 	public void testDigest() {
 		byte[] input = HashCode.fromString("00").asBytes();
 		byte[] digest = Crypto.digest(input);

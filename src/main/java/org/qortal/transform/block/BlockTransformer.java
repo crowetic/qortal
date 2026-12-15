@@ -5,7 +5,6 @@ import com.google.common.primitives.Longs;
 import io.druid.extendedset.intset.ConciseSet;
 import org.qortal.block.Block;
 import org.qortal.block.BlockChain;
-import org.qortal.crypto.Crypto;
 import org.qortal.data.at.ATStateData;
 import org.qortal.data.block.BlockData;
 import org.qortal.data.transaction.TransactionData;
@@ -22,6 +21,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -296,6 +297,38 @@ public class BlockTransformer extends Transformer {
 		return toBytes(block, true);
 	}
 
+	private record AtSummary(long fees, byte[] hash) {}
+
+	private static AtSummary summarizeAtStates(Block block) throws TransformationException, DataException {
+		// A V2 archive or peer supplies the final digest, not a new hash preimage.
+		byte[] existingHash = block.getAtStatesHash();
+		if (existingHash != null) {
+			if (existingHash.length != SHA256_LENGTH)
+				throw new TransformationException("Invalid V2 AT states hash length");
+			return new AtSummary(block.getBlockData().getATFees(), existingHash);
+		}
+
+		// Stream the original UTF-8 address, state hash and big-endian fee in execution order.
+		// Avoid building and then copying a full block of AT summaries for every V2 response.
+		MessageDigest digest;
+		try {
+			digest = MessageDigest.getInstance("SHA-256");
+		} catch (NoSuchAlgorithmException e) {
+			throw new TransformationException(e);
+		}
+		long fees = 0;
+		ByteBuffer fee = ByteBuffer.allocate(AT_FEES_LENGTH);
+		for (ATStateData state : block.getATStates()) {
+			if (state.isInitial())
+				continue;
+			digest.update(state.getATAddress().getBytes(StandardCharsets.UTF_8));
+			digest.update(state.getStateHash());
+			digest.update(fee.clear().putLong(state.getFees()).flip());
+			fees += state.getFees();
+		}
+		return new AtSummary(fees, digest.digest());
+	}
+
 	private static byte[] toBytes(Block block, boolean isV2) throws TransformationException {
 		BlockData blockData = block.getBlockData();
 
@@ -310,29 +343,10 @@ public class BlockTransformer extends Transformer {
 			bytes.write(blockData.getMinterSignature());
 
 			if (isV2) {
-				// A V2 archive or peer supplies the final digest, not a new hash preimage.
-				byte[] atHash = block.getAtStatesHash();
-				long atFees = blockData.getATFees();
-				if (atHash == null) {
-					ByteArrayOutputStream atHashBytes = new ByteArrayOutputStream();
-					atFees = 0;
-					for (ATStateData atStateData : block.getATStates()) {
-						if (atStateData.isInitial())
-							continue;
-
-						atHashBytes.write(atStateData.getATAddress().getBytes(StandardCharsets.UTF_8));
-						atHashBytes.write(atStateData.getStateHash());
-						atHashBytes.write(Longs.toByteArray(atStateData.getFees()));
-						atFees += atStateData.getFees();
-					}
-					atHash = Crypto.digest(atHashBytes.toByteArray());
-				} else if (atHash.length != SHA256_LENGTH) {
-					throw new TransformationException("Invalid V2 AT states hash length");
-				}
-
+				AtSummary summary = summarizeAtStates(block);
 				bytes.write(Ints.toByteArray(blockData.getATCount()));
-				bytes.write(Longs.toByteArray(atFees));
-				bytes.write(atHash);
+				bytes.write(Longs.toByteArray(summary.fees()));
+				bytes.write(summary.hash());
 			} else {
 				bytes.write(Ints.toByteArray(blockData.getATCount() * AT_ENTRY_LENGTH));
 

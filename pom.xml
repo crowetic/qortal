@@ -62,9 +62,7 @@
 		<replacer.version>1.5.3</replacer.version>
 		<!--<reticulum.version>dd0f01ac0c</reticulum.version>  reticulum-git -->
 		<reticulum.version>4ed685818d</reticulum.version>
-		<!-- Jinjava 2.8 targets Java 17. The maintained 2.7 line supports Java 11. -->
 		<jinjava.version>2.7.7</jinjava.version>
-		<!-- JGit 7.x requires Java 17; 6.10.x is the last line supporting Java 11 -->
 		<jgit.version>6.10.1.202505221210-r</jgit.version>
 		<simplemagic.version>1.17</simplemagic.version>
 		<!--<swagger-api.version>2.0.10</swagger-api.version>-->
@@ -113,7 +111,7 @@
 				<artifactId>maven-compiler-plugin</artifactId>
 				<version>${maven-compiler-plugin.version}</version>
 				<configuration>
-					<release>11</release>
+					<release>21</release>
 				</configuration>
 			</plugin>
 			<!-- unpack swagger-ui to target folder -->

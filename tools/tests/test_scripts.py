@@ -119,9 +119,23 @@ esac''')
         self.assertIn('Qortal stopped', result.stdout)
         self.assertFalse((self.work / 'run.pid').exists())
 
+    def test_launchers_require_java_21(self):
+        self.fake('id', 'echo 1000')
+        (self.work / 'run.pid').write_text(str(os.getpid()))
+        for script in ('start.sh', 'testnet/start.sh'):
+            for version in ('11', '17', 'unknown', '21', '25'):
+                with self.subTest(script=script, version=version):
+                    self.fake('java', f'echo "java.specification.version = {version}" >&2')
+                    result = self.run_script(script)
+                    self.assertNotEqual(result.returncode, 0)
+                    if version in ('21', '25'):
+                        self.assertIn('still running', result.stderr)
+                    else:
+                        self.assertIn('upgrade your Java to version 21', result.stdout)
+
     def test_start_rejects_duplicate_and_ambiguous_jars(self):
         self.fake('id', 'echo 1000')
-        self.fake('java', 'echo \'openjdk version "17.0.1"\' >&2')
+        self.fake('java', 'echo \'java.specification.version = 21\' >&2')
         self.fake('nohup', 'echo launched > "$TMPDIR/launched"')
         (self.work / 'run.pid').write_text(str(os.getpid()))
         result = self.run_script('start.sh')

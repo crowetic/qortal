@@ -18,6 +18,7 @@ import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.HexFormat;
 
 public abstract class Crypto {
 
@@ -119,14 +120,7 @@ public abstract class Crypto {
 	 * @throws IOException if the file cannot be read
 	 */
 	public static String digestHexString(File file, int bufferSize) throws IOException {
-		byte[] digest = Crypto.digest(file, bufferSize);
-
-		// Convert to hex
-		StringBuilder stringBuilder = new StringBuilder();
-		for (byte b : digest) {
-			stringBuilder.append(String.format("%02x", b));
-		}
-		return stringBuilder.toString();
+		return HexFormat.of().formatHex(Crypto.digest(file, bufferSize));
 	}
 
 	/**
