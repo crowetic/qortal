@@ -115,7 +115,8 @@
 		"ignoreLevelForRewardShareHeight": 0,
 		"adminQueryFixHeight": 0,
 		"multipleNamesPerAccountHeight": 0,
-		"mintedBlocksAdjustmentRemovalHeight": 0
+		"mintedBlocksAdjustmentRemovalHeight": 0,
+		"adminCanKickBan": 0
 	},
 	"genesisInfo": {
 		"version": 4,

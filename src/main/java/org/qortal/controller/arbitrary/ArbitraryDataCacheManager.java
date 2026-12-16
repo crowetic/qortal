@@ -301,6 +301,50 @@ public class ArbitraryDataCacheManager extends Thread {
         this.interrupt();
     }
 
+    /**
+     * Synchronously drain every currently-due QDN cache update.
+     * <p>
+     * Production runs {@link #processResourceQueue()} on the cache-manager thread and lets it
+     * yield whenever chain work is queued. A test has no chain work and no worker thread, so a
+     * transaction's cache rows and metadata rows would otherwise stay missing until the worker
+     * happened to run. This is the same per-resource transaction the worker executes, minus the
+     * chain-work gate and the deferral backoff.
+     *
+     * @return the number of dirty resources processed
+     */
+    public int flushDirtyResources() {
+        int completed = 0;
+        while (true) {
+            List<ArbitraryResourceDirtyData> dirtyResources;
+            try (final Repository repository = RepositoryManager.getRepository()) {
+                dirtyResources = repository.getArbitraryRepository()
+                        .getDirtyResources(UPDATE_BATCH_SIZE, System.currentTimeMillis());
+                repository.discardChanges();
+            } catch (DataException e) {
+                LOGGER.error("Repository issue while reading arbitrary resource cache queue", e);
+                break;
+            }
+
+            if (dirtyResources.isEmpty())
+                break;
+
+            for (ArbitraryResourceDirtyData dirtyData : dirtyResources) {
+                try {
+                    if (processDirtyResourceTransaction(dirtyData))
+                        completed++;
+                } catch (Exception e) {
+                    LOGGER.warn("Unable to flush QDN cache update for {}/{}", dirtyData.getName(),
+                            dirtyData.getIdentifier(), e);
+                }
+            }
+
+            // A short page means the queue is drained; a full one may have more behind it.
+            if (dirtyResources.size() < UPDATE_BATCH_SIZE)
+                break;
+        }
+        return completed;
+    }
+
 
     private void processResourceQueue() {
         ReentrantLock blockchainLock = Controller.getInstance().getBlockchainLock();

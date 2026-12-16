@@ -12,6 +12,7 @@ import org.qortal.arbitrary.exception.MissingDataException;
 import org.qortal.arbitrary.misc.Category;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.block.BlockChain;
+import org.qortal.controller.arbitrary.ArbitraryDataCacheManager;
 import org.qortal.controller.arbitrary.ArbitraryDataManager;
 import org.qortal.data.arbitrary.ArbitraryResourceCursor;
 import org.qortal.data.arbitrary.ArbitraryResourceData;
@@ -486,6 +487,7 @@ public class ArbitraryTransactionMetadataTests extends Common {
             ArbitraryDataFile arbitraryDataFile = ArbitraryUtils.createAndMintTxn(repository, publicKey58, path1, name,
                     identifier, ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
                     title, description, tags, category);
+            flushCacheUpdates();
 
             // Transaction processing should have created the metadata cache row
             assertTrue("Metadata cache row should exist after publishing",
@@ -575,6 +577,7 @@ public class ArbitraryTransactionMetadataTests extends Common {
                     ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
                     "Targeted repair", "Targeted repair description",
                     Arrays.asList("targeted"), Category.QORTAL);
+            flushCacheUpdates();
 
             // Healthy state: this resource must not be reported as missing
             assertFalse("Resource with a metadata row must not be reported as missing",
@@ -641,6 +644,7 @@ public class ArbitraryTransactionMetadataTests extends Common {
                     ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
                     "Hollow title", "Hollow description",
                     Arrays.asList("hollow"), Category.QORTAL);
+            flushCacheUpdates();
 
             assertFalse("Resource with real metadata must not be reported as missing",
                     containsResource(repository, service, name, identifier));
@@ -703,6 +707,7 @@ public class ArbitraryTransactionMetadataTests extends Common {
                         ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
                         "Page walk " + i, "description", Arrays.asList("walk"), Category.QORTAL);
             }
+            flushCacheUpdates();
 
             // Walk with a page size that does not divide the resource count, so the final page is short.
             final int pageSize = 3;
@@ -788,6 +793,18 @@ public class ArbitraryTransactionMetadataTests extends Common {
      * filtering to the repairable ones: the sweeper needs an unfiltered page to advance its cursor.
      * So the flag, not mere presence in the page, is what decides candidacy here.
      */
+    /**
+     * Drain the QDN cache update queue.
+     * <p>
+     * Arbitrary transaction processing marks a resource dirty and defers the cache and metadata
+     * writes to the cache-manager worker, so a test that mints a transaction cannot observe the
+     * rows until the queue is drained. Flushing here keeps the assertions about the write path
+     * itself rather than about worker timing.
+     */
+    private static void flushCacheUpdates() {
+        ArbitraryDataCacheManager.getInstance().flushDirtyResources();
+    }
+
     private static boolean containsResource(Repository repository, Service service, String name, String identifier)
             throws DataException {
         ArbitraryResourceRepairCandidate entry = findInPage(repository, service, name, identifier);
