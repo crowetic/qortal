@@ -59,6 +59,8 @@ def request(pid, path, key=None, body=None):
             headers['Content-Type'] = 'text/plain'
         conn.request('GET' if body is None else 'POST', path, body=body, headers=headers)
         response = conn.getresponse()
+        if path == '/transactions/process' and response.status != 200:
+            raise RuntimeError(f'Update transaction rejected: {response.status} {response.read(256)!r}')
         require(response.status == 200, f'HTTP {response.status} for {path}')
         return response.read().decode().strip()
 
@@ -133,6 +135,11 @@ def smoke(root, cleanup, jar, java):
     require(chain['isTestChain'], 'Expected a private chain')
     genesis = chain['genesisInfo']['timestamp'] / 1000
     require(chain['featureTriggers']['atValidateHeight'] == 2**31 - 1, 'Unexpected AT admission policy')
+    if os.getenv('QORTAL_TEST_UPDATE') == '1':
+        # Leave the initial peer and online-account window intact, then accelerate the fixture.
+        chain['blockTimingsByHeight'] = [dict(height=1, target=30000, deviation=15000, power=0.2),
+                                         dict(height=2, target=12000, deviation=4000, power=0.2)]
+        (generated / 'devchain.json').write_text(json.dumps(chain))
     token = secrets.token_hex(32)
     processes = []
     for i, pid in enumerate(pids, 1):
@@ -204,6 +211,10 @@ def smoke(root, cleanup, jar, java):
         return True
 
     wait_for('Reticulum BASE and DATA links', 45, mesh)
+    if os.getenv('QORTAL_TEST_UPDATE') == '1':
+        from testnet_update_smoke import exercise
+        exercise(root, jar, cleanup, apis, keys, processes, common_block)
+        wait_for('post-update mesh', 60, mesh)
     for pid, key in apis:
         request(pid, '/admin/stop', key)
     for proc in processes:

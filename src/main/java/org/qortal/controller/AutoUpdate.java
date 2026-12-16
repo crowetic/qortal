@@ -47,11 +47,11 @@ public class AutoUpdate extends Thread {
 	private static final Logger LOGGER = LogManager.getLogger(AutoUpdate.class);
 	private static final long CHECK_INTERVAL = 20 * 60 * 1000L; // ms
 
-	private static final int DEV_GROUP_ID = 1;
-	private static final int UPDATE_SERVICE = 1;
+	static final int DEV_GROUP_ID = 1;
+	static final int UPDATE_SERVICE = 1;
 
 	private static final int GIT_COMMIT_HASH_LENGTH = 20; // SHA-1
-	private static final int EXPECTED_DATA_LENGTH = Transformer.TIMESTAMP_LENGTH + GIT_COMMIT_HASH_LENGTH + Transformer.SHA256_LENGTH;
+	static final int EXPECTED_DATA_LENGTH = Transformer.TIMESTAMP_LENGTH + GIT_COMMIT_HASH_LENGTH + Transformer.SHA256_LENGTH;
 
 	/** This byte value used to hide contents from deep-inspection firewalls in case they block updates. */
 	public static final byte XOR_VALUE = (byte) 0x5a;
@@ -75,6 +75,10 @@ public class AutoUpdate extends Thread {
 		Thread.currentThread().setName("Auto-update");
 
 		long buildTimestamp = Controller.getInstance().getBuildTimestamp() * 1000L;
+		if (Settings.getInstance().isTestNet()) {
+			runTestnet(buildTimestamp);
+			return;
+		}
 		boolean attemptedUpdate = false;
 
 		while (!isStopping) {
@@ -148,6 +152,30 @@ public class AutoUpdate extends Thread {
 		}
 
 		LOGGER.info("Stopping auto-update service");
+	}
+
+	private void runTestnet(long buildTimestamp) {
+		if (!Boolean.getBoolean("qortal.testnetLauncher")) {
+			LOGGER.warn("Use start-testnet.sh to enable automatic restarts");
+			return;
+		}
+		while (!isStopping) {
+			try {
+				Thread.sleep(60_000);
+				if (Controller.getInstance().isUpToDate() && TestnetAutoUpdate.stage(buildTimestamp) && !isStopping) {
+					// The launcher replaces the JAR only after Core has closed its repository.
+					new Thread(() -> {
+						Controller.getInstance().shutdown();
+						System.exit(42);
+					}, "Testnet update restart").start();
+					return;
+				}
+			} catch (InterruptedException e) {
+				return;
+			} catch (IOException | DataException | RuntimeException e) {
+				LOGGER.warn("Testnet update check failed ({})", e.getClass().getSimpleName());
+			}
+		}
 	}
 
 	public void shutdown() {

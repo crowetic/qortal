@@ -162,6 +162,9 @@ public interface TransactionRepository {
 	 */
 	public byte[] getLatestAutoUpdateTransaction(TransactionType txType, int txGroupId, Integer service) throws DataException;
 
+	/** Directly signed by a current group admin, for the opt-in testnet updater only. */
+	byte[] getLatestTestnetUpdate(int groupId, int service, int maxHeight) throws DataException;
+
 	/**
 	 * Returns signatures for all name-registration related transactions relating to supplied name.
 	 * Note: this does not currently include ARBITRARY data relating to the name.

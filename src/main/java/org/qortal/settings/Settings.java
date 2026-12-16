@@ -136,6 +136,8 @@ public class Settings {
     // Remove this guard only when the experimental AT format is release-qualified.
     public static final boolean EXPERIMENTAL_DATA_FORMAT = true;
 	private boolean autoUpdateEnabled = true;
+	/** Explicit testnet-only source. Never inherit production update mirrors on a test chain. */
+	private String testnetAutoUpdateUrl;
 	/** Whether we check, restart node without connected peers */
 	private boolean autoRestartEnabled = false;
 	/** How long between repository backups (ms), or 0 if disabled. */
@@ -1417,7 +1419,14 @@ public class Settings {
 	public int getMaxBlocksPerResponse() { return this.maxBlocksPerResponse; }
 
 	public boolean isAutoUpdateEnabled() {
+		if (this.isTestNet)
+			return this.autoUpdateEnabled && this.testnetAutoUpdateUrl != null && !this.testnetAutoUpdateUrl.isBlank()
+					&& BlockChain.getInstance().isTestChain() && !this.isLite();
 		return !EXPERIMENTAL_DATA_FORMAT && this.autoUpdateEnabled;
+	}
+
+	public String getTestnetAutoUpdateUrl() {
+		return this.testnetAutoUpdateUrl;
 	}
 
 	public boolean isAutoRestartEnabled() {

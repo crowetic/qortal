@@ -822,6 +822,26 @@ public class HSQLDBTransactionRepository implements TransactionRepository {
 	}
 
 	@Override
+	public byte[] getLatestTestnetUpdate(int groupId, int service, int maxHeight) throws DataException {
+		String sql = """
+				SELECT t.signature FROM Transactions t
+				JOIN ArbitraryTransactions a ON a.signature = t.signature
+				JOIN Accounts c ON c.public_key = t.creator
+				JOIN GroupAdmins g ON g.admin = c.account AND g.group_id = t.tx_group_id
+				WHERE t.type = ? AND t.tx_group_id = ? AND a.service = ?
+				  AND t.approval_status = ? AND t.block_height BETWEEN 2 AND ?
+				  AND a.is_data_raw = TRUE AND OCTET_LENGTH(a.data) = 60
+				ORDER BY t.block_height DESC, t.created_when DESC, t.signature DESC LIMIT 1
+				""";
+		try (ResultSet rs = this.repository.checkedExecute(sql, TransactionType.ARBITRARY.value, groupId, service,
+				ApprovalStatus.NOT_REQUIRED.value, maxHeight)) {
+			return rs == null ? null : rs.getBytes(1);
+		} catch (SQLException e) {
+			throw new DataException("Unable to fetch testnet update", e);
+		}
+	}
+
+	@Override
 	public byte[] getLatestAutoUpdateTransaction(TransactionType txType, int txGroupId, Integer service) throws DataException {
 		StringBuilder sql = new StringBuilder(1024);
 		sql.append("SELECT Transactions.signature FROM Transactions");
