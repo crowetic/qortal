@@ -43,6 +43,20 @@ def https(url):
     return url
 
 
+def share_base(url):
+    # Nextcloud's browser download link redirects. Its public DAV endpoint
+    # serves the actual file and can also be used by Core's native updater.
+    require(not any(c.isspace() for c in url) and '\\' not in url, 'Invalid public folder URL')
+    try:
+        share = urllib.parse.urlsplit(https(url))
+        port = share.port
+    except ValueError:
+        raise SystemExit('Invalid public folder URL')
+    match = re.fullmatch(r'/(?:index\.php/)?s/([A-Za-z0-9_-]+)/?', share.path)
+    require(match and not share.query and port != 0, 'Expected a public HTTPS folder URL ending in /s/TOKEN')
+    return f'https://{share.netloc}/public.php/dav/files/{match[1]}/'
+
+
 class DirectOnly(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         raise SystemExit('Use a direct HTTPS download URL without redirects')
@@ -110,7 +124,10 @@ def java_check():
 
 def setup():
     parser = argparse.ArgumentParser(prog='testnet-setup.sh', description='Install a fresh Qortal testnet node')
-    parser.add_argument('--bundle', required=True, help='Direct HTTPS URL or local release ZIP')
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--bundle', help='Direct HTTPS URL or local release ZIP')
+    source.add_argument('--share', help='Nextcloud HTTPS folder share containing Qortal-Trading-Testnet.zip, '
+                        'bootstrap.7z and qortal.update')
     parser.add_argument('--sha256', required=True, help='Release ZIP digest from a trusted developer')
     parser.add_argument('--bootstrap', help='Direct HTTPS URL or local Core bootstrap.7z if omitted from ZIP')
     parser.add_argument('--bootstrap-sha256')
@@ -119,6 +136,16 @@ def setup():
                         help='Enable built-in public HTTPS Monero stagenet servers')
     parser.add_argument('--dir', type=Path, default=Path.home() / 'qortal-testnet')
     args = parser.parse_args(sys.argv[2:])
+    if args.share is not None:
+        base = share_base(args.share)
+        args.bundle = base + 'Qortal-Trading-Testnet.zip'
+        args.update_url = args.update_url or base + 'qortal.update'
+        if args.bootstrap_sha256 and not args.bootstrap:
+            args.bootstrap = base + 'bootstrap.7z'
+    require(not args.bootstrap or args.bootstrap_sha256, 'Supply the trusted bootstrap digest')
+    require(not args.bootstrap_sha256 or args.bootstrap, 'Specify --bootstrap or --share for the bootstrap digest')
+    if args.bootstrap:
+        require(re.fullmatch('[a-fA-F0-9]{64}', args.bootstrap_sha256), 'Supply a trusted bootstrap SHA-256 value')
     java_check()
     dest = args.dir.absolute()
     require(not os.path.lexists(dest), 'Choose a new directory. Existing installations are never overwritten.')
@@ -133,6 +160,10 @@ def setup():
         settings.setdefault('apiPort', 63391)
         settings.setdefault('listenPort', 63392)
         settings.setdefault('listenDataPort', 63394)
+        # Old client bundles may omit these lists. Never inherit Core's
+        # public gateways when the testnet has not assigned any.
+        settings.setdefault('reticulumBackboneGatewayServers', [])
+        settings.setdefault('reticulumTcpGatewayServers', [])
         require(type(settings['apiPort']) is int and 1024 <= settings['apiPort'] <= 65535
                 and settings['apiPort'] != 12391, 'Use a dedicated testnet API port')
         require(settings.get('localAuthBypassEnabled', False) is False
@@ -159,6 +190,8 @@ def setup():
         with zipfile.ZipFile(node / JAR) as jar:
             require('org/qortal/controller/TestnetAutoUpdate.class' in jar.namelist(), 'Missing testnet updater')
         boot = node / 'bootstrap'
+        require(boot.exists() or args.bootstrap,
+                'Bundle lacks a bootstrap. Supply --bootstrap-sha256 with --share or a separate --bootstrap file.')
         if args.bootstrap:
             require(not boot.exists() and args.bootstrap_sha256, 'Supply one bootstrap and its trusted digest')
             archive = work / 'bootstrap.7z'

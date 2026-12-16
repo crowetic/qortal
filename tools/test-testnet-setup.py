@@ -52,6 +52,59 @@ class SetupTests(unittest.TestCase):
         self.assertNotEqual(0, self.install().returncode)
         self.assertEqual('database', (self.node / 'db-devnet/blockchain.script').read_text())
 
+    def share_install(self, share, *args):
+        with zipfile.ZipFile(self.bundle, 'w') as archive:
+            for name, body in self.files.items():
+                archive.writestr(name, body)
+        # Intercept only the downloader in the child. No network or TLS exception.
+        (self.root / 'sitecustomize.py').write_text("""import urllib.request
+from pathlib import Path
+def fixture(self, url, **kwargs):
+    root = Path(__file__).parent
+    base = 'https://cloud.example:8443/public.php/dav/files/a-B_c/'
+    return (root / {base+'Qortal-Trading-Testnet.zip': 'files.zip', base+'bootstrap.7z': 'bootstrap.7z'}[url]).open('rb')
+urllib.request.OpenerDirector.open = fixture
+""")
+        return subprocess.run([SETUP, '--dir', self.node, '--share', share, '--sha256',
+                               hashlib.sha256(self.bundle.read_bytes()).hexdigest(), *args],
+                              env=dict(os.environ, PYTHONPATH=str(self.root)), capture_output=True, text=True)
+
+    def test_share_embedded_bootstrap_and_update_override(self):
+        url = 'https://cloud.example:8443/index.php/s/a-B_c/'
+        result = self.share_install(url, '--update-url', 'https://releases.example/{commit}')
+        self.assertEqual(0, result.returncode, result.stderr)
+        settings = json.loads((self.node / 'settings.json').read_text())
+        self.assertEqual('https://releases.example/{commit}', settings['testnetAutoUpdateUrl'])
+
+    @unittest.skipUnless(shutil.which('7z'), '7z required')
+    def test_share_external_bootstrap_requires_independent_pin(self):
+        (self.root / 'bootstrap').mkdir()
+        for name in list(self.files):
+            if name.startswith('bootstrap/'):
+                (self.root / name).write_text(self.files.pop(name))
+        subprocess.run(['7z', 'a', '-bso0', 'bootstrap.7z', 'bootstrap'], cwd=self.root, check=True)
+        digest = hashlib.sha256((self.root / 'bootstrap.7z').read_bytes()).hexdigest()
+        share = 'https://cloud.example:8443/s/a-B_c'
+        self.assertIn('--bootstrap-sha256', self.share_install(share).stderr)
+        self.assertIn('checksum mismatch', self.share_install(share, '--bootstrap-sha256', '0'*64).stderr)
+        self.assertFalse(self.node.exists())
+        result = self.share_install(share, '--bootstrap-sha256', digest)
+        self.assertEqual(0, result.returncode, result.stderr)
+        settings = json.loads((self.node / 'settings.json').read_text())
+        self.assertEqual('https://cloud.example:8443/public.php/dav/files/a-B_c/qortal.update',
+                         settings['testnetAutoUpdateUrl'])
+        self.assertEqual('database', (self.node / 'db-devnet/blockchain.script').read_text())
+
+    def test_invalid_share_does_not_download(self):
+        for url in ('http://cloud.example/s/test', 'https://user@cloud.example/s/test',
+                    'https://cloud.example/s/../', 'https://cloud.example/s/test/download',
+                    'https://cloud.example/s/test?path=/other', 'https://cloud.example/s/t%2Fother',
+                    'https://cloud.example:bad/s/test'):
+            result = self.share_install(url)
+            self.assertNotEqual(0, result.returncode)
+            self.assertNotIn('Traceback', result.stderr)
+            self.assertFalse(self.node.exists())
+
     def test_default_ports_and_independent_xmr_credentials(self):
         result = self.install()
         self.assertEqual(0, result.returncode, result.stderr)
@@ -59,6 +112,8 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(63391, settings['apiPort'])
         self.assertEqual(63392, settings['listenPort'])
         self.assertEqual(63394, settings['listenDataPort'])
+        self.assertEqual([], settings['reticulumBackboneGatewayServers'])
+        self.assertEqual([], settings['reticulumTcpGatewayServers'])
         self.assertFalse(settings.get('moneroUsePublicStagenetDaemons', False))
         first = self.node / 'monero-stagenet.key'
         self.assertRegex(first.read_text().strip(), r'^[0-9a-f]{64}$')
