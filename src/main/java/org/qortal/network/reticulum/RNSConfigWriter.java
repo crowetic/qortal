@@ -28,11 +28,11 @@ import static java.nio.file.StandardOpenOption.WRITE;
 
 /**
  * Generates the Reticulum {@code config.yml} from the packaged Jinjava template, falling back to a
- * packaged default config if rendering fails.
+ * packaged default config on mainnet only. A testnet must keep its own gateway policy.
  * <p>
  * Runs once, from the RNS constructor, before the Reticulum stack is built. Written only when the
- * file is missing or {@code reticulumRegenerateConfigOnRestart} is set, so operator edits survive
- * restarts by default.
+ * file is missing or {@code reticulumRegenerateConfigOnRestart} is set. Disable regeneration
+ * explicitly to preserve operator edits across restarts.
  */
 @Slf4j
 final class RNSConfigWriter {
@@ -70,19 +70,27 @@ final class RNSConfigWriter {
         try {
             render(configFile, appName, targetPort);
         } catch (Exception e) {
+            // The packaged testnet example dials a public gateway. RNS can run
+            // without a mesh if we cannot render the operator's own settings.
+            if (Settings.getInstance().isTestNet())
+                throw new IOException("Cannot generate testnet Reticulum configuration", e);
             log.error("Failed to render config file - creating fallback default  config file", e);
             copyPackagedDefault(configFile);
         }
     }
 
     private static void render(Path configFile, String appName, int targetPort) throws IOException {
-        String fqdn = InetAddress.getLocalHost().getCanonicalHostName();
-
         // A node must not list itself as a gateway to dial.
         // An empty list in settings.json unmarshals to null: no gateways, not a render failure,
         // whose packaged fallback config would dial public gateways
         List<String> tcpGatewayServers = gatewayList(Settings.getInstance().getReticulumTcpGatewayServers());
         List<String> backboneGatewayServers = gatewayList(Settings.getInstance().getReticulumBackboneGatewayServers());
+        // No self-dial check is necessary without gateways. A clean testnet
+        // client must also work on machines without a resolvable local hostname.
+        boolean noGateways = tcpGatewayServers.stream().allMatch(StringUtils::isBlank)
+                && backboneGatewayServers.stream().allMatch(StringUtils::isBlank);
+        String fqdn = noGateways && Settings.getInstance().isTestNet()
+                ? "" : InetAddress.getLocalHost().getCanonicalHostName();
         tcpGatewayServers.remove(fqdn);
         backboneGatewayServers.remove(fqdn);
 
@@ -141,8 +149,7 @@ final class RNSConfigWriter {
     }
 
     private static void copyPackagedDefault(Path configFile) throws IOException {
-        String resource = Settings.getInstance().isTestNet()
-                ? RNSCommon.defaultRNSConfigTestnet : RNSCommon.defaultRNSConfig;
+        String resource = RNSCommon.defaultRNSConfig;
         InputStream defaultConfig = RNSConfigWriter.class.getClassLoader().getResourceAsStream(resource);
         Files.copy(defaultConfig, configFile, StandardCopyOption.REPLACE_EXISTING);
     }
