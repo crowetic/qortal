@@ -34,6 +34,7 @@ __pycache__/
 /data*
 /src/test/resources/arbitrary/*/.qortal/cache
 apikey.txt
+monero-stagenet.key
 /.env
 /.m2-local
 qdn-unified-wallet*

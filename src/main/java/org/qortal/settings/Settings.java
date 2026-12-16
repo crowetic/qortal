@@ -6,6 +6,7 @@ import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -219,6 +220,8 @@ public class Settings {
 	private boolean isTestNet = false;
 	/** Optional wallet network override. Keep raw text so invalid enum names cannot silently become null. */
 	private String moneroNetwork;
+	/** Opt-in local daemon ports for the private trading devnet. */
+	private Integer[] moneroStagenetDaemonPorts = new Integer[0];
 	/** Single node testnet mode */
 	private boolean singleNodeTestnet = false;
 	/** Port number for inbound peer-to-peer connections. */
@@ -1149,6 +1152,10 @@ public class Settings {
 
 	public boolean isTestNet() {
 		return this.isTestNet;
+	}
+
+	public List<Integer> getMoneroStagenetDaemonPorts() {
+		return this.moneroStagenetDaemonPorts == null ? List.of() : Arrays.asList(this.moneroStagenetDaemonPorts.clone());
 	}
 
 	public MoneroNetwork getMoneroNetwork() {

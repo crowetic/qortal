@@ -46,6 +46,15 @@ public class MoneroNetworkSelectionTests {
 	}
 
 	@Test
+	public void daemonPortsAreOptInAndCopied() throws Exception {
+		assertTrue(settings("{}").getMoneroStagenetDaemonPorts().isEmpty());
+		Settings configured = settings("{\"moneroStagenetDaemonPorts\":[38081,38082]}");
+		assertEquals(java.util.List.of(38081, 38082), configured.getMoneroStagenetDaemonPorts());
+		configured.getMoneroStagenetDaemonPorts().set(0, 1);
+		assertEquals(Integer.valueOf(38081), configured.getMoneroStagenetDaemonPorts().getFirst());
+	}
+
+	@Test
 	public void preservesAutomaticNetworkPairing() throws Exception {
 		assertEquals(MoneroNetwork.MAINNET, settings("{}").getMoneroNetwork());
 		assertEquals(MoneroNetwork.STAGENET, settings("{\"isTestNet\":true}").getMoneroNetwork());

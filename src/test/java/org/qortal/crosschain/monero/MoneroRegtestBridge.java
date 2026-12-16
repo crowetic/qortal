@@ -2,11 +2,8 @@ package org.qortal.crosschain.monero;
 
 import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
-import java.net.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
@@ -22,49 +19,27 @@ import org.qortal.crosschain.monero.MoneroWalletRpc.Operation;
  * The test controller owns daemon administration. Wallet traffic gets only the observed routes.
  */
 public final class MoneroRegtestBridge {
-	private static final int MAX_RESPONSE = 16 << 20;
+	private static final String PREFIX = "/crosschain/xmr/v1";
 	static final String GENESIS = "418015bb9ae982a1975da7d79277c2705727a56894ba0fb246adaabb1f4632e3";
 	private static final ObjectMapper JSON = new ObjectMapper();
 
-	private final URI daemon;
+	private final int port;
+	private String token;
 	private boolean loseReply = true;
 	private String firstRelay;
 
 	MoneroRegtestBridge(int port) {
 		if (port < 1 || port > 65535)
 			throw new IllegalArgumentException("Invalid daemon port");
-		this.daemon = URI.create("http://127.0.0.1:" + port);
+		this.port = port;
 	}
 
 	private record Reply(String type, byte[] bytes) {}
 
 	private Reply call(String path, byte[] body) throws IOException {
-		HttpURLConnection connection = (HttpURLConnection) daemon.resolve(path).toURL().openConnection(Proxy.NO_PROXY);
-		connection.setConnectTimeout(2000);
-		connection.setReadTimeout(15000);
-		connection.setInstanceFollowRedirects(false);
-		try {
-			if (body.length > 0) {
-				connection.setRequestProperty("Content-Type", "application/json");
-				connection.setDoOutput(true);
-				// Streaming mode prevents HttpURLConnection from transparently replaying a POST.
-				connection.setFixedLengthStreamingMode(body.length);
-				try (var output = connection.getOutputStream()) {
-					output.write(body);
-				}
-			}
-			if (connection.getResponseCode() != 200 || connection.getContentLengthLong() > MAX_RESPONSE)
-				throw new IOException("Unexpected daemon response");
-			try (InputStream input = connection.getInputStream()) {
-				byte[] bytes = input.readNBytes(MAX_RESPONSE + 1);
-				if (bytes.length > MAX_RESPONSE ||
-						(connection.getContentLengthLong() >= 0 && connection.getContentLengthLong() != bytes.length))
-					throw new IOException("Invalid response length");
-				return new Reply(connection.getContentType(), bytes);
-			}
-		} finally {
-			connection.disconnect();
-		}
+		var reply = MoneroDaemonPool.call(port, path, body, MoneroDaemonPool.MAX_RESPONSE,
+				System.nanoTime() + 20_000_000_000L);
+		return new Reply(reply.binary() ? "application/octet-stream" : "application/json", reply.bytes());
 	}
 
 	void verifyChain() throws IOException {
@@ -92,8 +67,16 @@ public final class MoneroRegtestBridge {
 				URI target = exchange.getRequestURI();
 				if (target.isAbsolute() || target.getRawAuthority() != null)
 					throw new IllegalArgumentException();
+				String route = target.toString();
+				if (token != null) {
+					String session = exchange.getRequestHeaders().getFirst("X-Qortal-XMR-Session");
+					if (!route.startsWith(PREFIX + "/") || session == null || !session.matches("[0-9a-f]{32}")
+							|| !token.equals(exchange.getRequestHeaders().getFirst("X-Qortal-XMR-Key")))
+						throw new IllegalArgumentException();
+					route = route.substring(PREFIX.length());
+				}
 				byte[] body = exchange.getRequestBody().readNBytes(MoneroWalletRpc.MAX_REQUEST + 1);
-				Operation op = MoneroWalletRpc.classify(exchange.getRequestMethod(), target.toString(), body);
+				Operation op = MoneroWalletRpc.classify(exchange.getRequestMethod(), route, body);
 				System.out.println("REQUEST " + op);
 				if (op == Operation.TRANSACTIONS && firstRelay != null && loseReply) {
 					System.out.println("LOOKUP_WITHHELD");
@@ -114,7 +97,8 @@ public final class MoneroRegtestBridge {
 						System.out.println("IDENTICAL_RETRY");
 					}
 				}
-				Reply result = call(target.getRawPath(), body);
+				Reply result = call(route, body);
+				MoneroDaemonPool.validateRead(route, result.bytes(), "fakechain");
 				if (!op.isReadOnly() && loseReply) {
 					if (!"OK".equals(JSON.readTree(result.bytes()).path("status").asText()))
 						throw new IOException("Relay was not accepted");
@@ -143,6 +127,11 @@ public final class MoneroRegtestBridge {
 		server.createContext("/", bridge::handle);
 		try (var executor = Executors.newSingleThreadExecutor();
 				var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+			if (args.length > 1 && "--authenticated".equals(args[1])) {
+				bridge.token = input.readLine();
+				if (bridge.token == null || !bridge.token.matches("[0-9a-f]{64}"))
+					throw new IOException("Missing test credential");
+			}
 			server.setExecutor(executor);
 			server.start();
 			System.out.println("READY " + server.getAddress().getPort());

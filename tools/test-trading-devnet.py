@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -62,6 +63,29 @@ def request(pid, path, key=None, body=None):
         return response.read().decode().strip()
 
 
+def check_transport(pid, token, admin_key, enabled):
+    def check(route, status, key=None, body=None):
+        with network(pid), contextlib.closing(http.client.HTTPConnection('127.0.0.1', 63391, timeout=5)) as conn:
+            headers = {'X-Qortal-XMR-Session': 'a' * 32, 'Content-Type': 'application/json'}
+            if key:
+                headers['X-Qortal-XMR-Key'] = key
+            conn.request('GET' if body is None else 'POST', '/crosschain/xmr/v1/' + route, body, headers)
+            response = conn.getresponse()
+            require(response.status == status, f'Unexpected {response.status} on {route}, expected {status}')
+            return json.loads(response.read())
+
+    if enabled:
+        check('capabilities', 403)
+        check('capabilities', 403, admin_key)
+        check('capabilities?key=invalid', 400, token)
+        require(check('capabilities', 200, token) == {'version': 1, 'network': 'stagenet', 'relay': True},
+                'Wrong wallet capability')
+        check('json_rpc', 400, token, '{"jsonrpc":"2.0","id":"0","method":"stop_daemon"}')
+        check('get_info', 503, token)  # No daemon in the isolated network
+    else:
+        require(check('capabilities', 404, token)['error'] == 'DISABLED', 'Transport enabled by default')
+
+
 def terminate(proc):
     if proc.poll() is None:
         proc.terminate()
@@ -98,13 +122,15 @@ def smoke(root, cleanup, jar, java):
     pids = isolated_pair(cleanup)
     generated = root / 'generated'
     run(java, '-cp', f'{jar}:{ROOT}/target/test-classes', 'org.qortal.devnet.DevnetGenerator',
-        '--out', generated, '--hosts', ','.join(HOSTS), '--start-minutes', '2', cwd=root)
+        '--out', generated, '--hosts', ','.join(HOSTS), '--start-minutes', '2', '--open-at-deployment', cwd=root)
     key_file = generated / 'devnet-keys.json'
     require(key_file.stat().st_mode & 0o077 == 0, 'Private fixture keys must be owner-only')
     keys = json.loads(key_file.read_text())
     chain = json.loads((generated / 'devchain.json').read_text())
     require(chain['isTestChain'], 'Expected a private chain')
     genesis = chain['genesisInfo']['timestamp'] / 1000
+    require(chain['featureTriggers']['atValidateHeight'] == 2**31 - 1, 'Unexpected AT admission policy')
+    token = secrets.token_hex(32)
     processes = []
     for i, pid in enumerate(pids, 1):
         node = root / f'node-{i}'
@@ -116,9 +142,15 @@ def smoke(root, cleanup, jar, java):
         require(settings['isTestNet'] and not settings['bootstrap'], 'Unexpected network settings')
         settings.update(bindAddress='0.0.0.0', testNtpOffset=0, autoUpdateEnabled=False,
                         apiRestricted=False, minOutboundPeers=1, allowConnectionsWithOlderPeerVersions=True)
+        if i == 1:
+            settings['moneroStagenetDaemonPorts'] = [38081]
+            credential = node / 'monero-stagenet.key'
+            credential.touch(mode=0o600)
+            credential.write_text(token + '\n')
         (node / 'settings.json').write_text(json.dumps(settings))
         with network(pid), (node / 'run.log').open('wb') as log:
             proc = subprocess.Popen([java, '-Xmx512m', '-XX:ActiveProcessorCount=4', f'-Duser.home={node}',
+                                     f'-Dlog4j2.configurationFile={node}/log4j2.properties',
                                      '--add-opens=java.base/java.lang=ALL-UNNAMED',
                                      '--add-opens=java.base/java.net=ALL-UNNAMED',
                                      '-jar', jar, 'settings.json'], cwd=node, stdout=log, stderr=subprocess.STDOUT)
@@ -131,6 +163,7 @@ def smoke(root, cleanup, jar, java):
         require(info['isTestNet'] and info['moneroNetwork'] == 'stagenet', 'Unexpected network identity')
         key = request(pid, '/admin/apikey/generate', body='').strip('"')
         require(re.fullmatch(r'[A-Za-z0-9]+', key), 'Missing API key')
+        check_transport(pid, token, key, i == 1)
         apis.append((pid, key))
         minted = request(pid, '/admin/mintingaccounts', key, keys[f'minter{i}']['mintingKey'])
         require(minted == 'true', 'Minting key rejected')
@@ -172,7 +205,9 @@ def smoke(root, cleanup, jar, java):
         request(pid, '/admin/stop', key)
     for proc in processes:
         require(proc.wait(timeout=30) == 0, 'Node shutdown failed')
-    print('Verified Reticulum BASE and DATA links and clean shutdown')
+    for log in root.glob('node-*/*.log'):
+        require(token.encode() not in log.read_bytes(), 'Transport credential appeared in a node log')
+    print('Verified Reticulum BASE and DATA links, credential privacy and clean shutdown')
 
 
 def main():
@@ -186,7 +221,10 @@ def main():
     os.unshare(os.CLONE_NEWNET)
     run('ip', 'link', 'set', 'lo', 'up')
     with tempfile.TemporaryDirectory(prefix='qortal-trading-') as temp, contextlib.ExitStack() as cleanup:
-        smoke(Path(temp), cleanup, jars[0], java)
+        # A concurrent Maven rebuild can replace the JAR during lazy class loading.
+        staged = Path(temp) / jars[0].name
+        shutil.copyfile(jars[0], staged)
+        smoke(Path(temp), cleanup, staged, java)
 
 
 if __name__ == '__main__':

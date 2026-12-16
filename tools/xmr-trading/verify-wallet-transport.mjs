@@ -2,7 +2,7 @@
 // XMR_MONEROD_PATH=/verified/monerod node tools/xmr-trading/verify-wallet-transport.mjs /path/to/Qortal-Hub
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
@@ -57,6 +57,19 @@ let worker;
 let status;
 let sequence = 0;
 let endpoint;
+const authenticated = process.env.XMR_VERIFY_CORE_TRANSPORT === '1';
+const token = randomBytes(32).toString('hex');
+function session() {
+  return { port: Number(new URL(endpoint).port), key: token, session: randomBytes(16).toString('hex') };
+}
+
+async function checkFakechain(profile) {
+  const response = await fetch('http://127.0.0.1:' + profile.port + '/crosschain/xmr/v1/get_info', {
+    redirect: 'error',
+    headers: { 'X-Qortal-XMR-Key': profile.key, 'X-Qortal-XMR-Session': profile.session },
+  });
+  if (!response.ok || (await response.json()).nettype !== 'fakechain') throw new Error('Expected fakechain');
+}
 
 function start(command, args) {
   const child = spawn(command, args, { cwd: dir, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -118,6 +131,7 @@ async function open() {
   status = undefined;
   worker = new Worker(path.join(dir, 'worker.cjs'), {
     workerData: {
+      core: authenticated ? session() : undefined,
       input: { network: 'stagenet', qortalAddress: 'Q' + 'a'.repeat(33),
         address: sender.address, privateSpendKey: sender.privateSpendKey, restoreHeight: 0 },
       directory: path.join(dir, 'wallet'), daemonUrl: endpoint, sdkPath: path.join(dir, 'adapter.cjs'),
@@ -133,6 +147,16 @@ async function open() {
 try {
   fs.mkdirSync(path.join(dir, 'wallet'), { mode: 0o700 });
   fs.writeFileSync(path.join(dir, 'worker.cjs'), workerCode);
+  if (authenticated) {
+    // The fixture bridge verifies offline fakechain. Replace only the stagenet
+    // handshake in this temporary copy, exercising the real SDK HTTP transport.
+    const transport = ts.transpileModule(fs.readFileSync(
+      path.join(hub, 'electron/src/monero-core-transport.ts'), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText;
+    fs.writeFileSync(path.join(dir, 'monero-core-transport.js'),
+      transport + '\nexports.probeCore = ' + checkFakechain.toString());
+  }
   // wallet2 uses mainnet-format keys for fakechain. The adapter changes network selection only.
   fs.writeFileSync(path.join(dir, 'adapter.cjs'), [
     'const sdk = require(' + JSON.stringify(sdk) + ');',
@@ -162,12 +186,19 @@ try {
     return rpc.result;
   }
   await waitFor(() => control('get_info').then(r => r.nettype === 'fakechain', () => false), 30000);
-  const bridge = start('java', ['-cp', classpath, 'org.qortal.crosschain.monero.MoneroRegtestBridge', String(port)]);
+  const bridge = start('java', ['-cp', classpath, 'org.qortal.crosschain.monero.MoneroRegtestBridge',
+    String(port), ...(authenticated ? ['--authenticated'] : [])]);
+  if (authenticated) bridge.stdin.write(token + '\n');
   createInterface({ input: bridge.stdout }).on('line', line => events.push(line));
   await waitFor(() => events.some(e => e.startsWith('READY ')), 15000);
   endpoint = 'http://127.0.0.1:' + events.find(e => e.startsWith('READY ')).split(' ')[1];
-  const info = await fetch(endpoint + '/get_info', { redirect: 'error' });
-  assert.equal((await info.json()).nettype, 'fakechain');
+  if (authenticated) {
+    await checkFakechain(session());
+    console.log('Authenticated Hub transport enabled');
+  } else {
+    const info = await fetch(endpoint + '/get_info', { redirect: 'error' });
+    assert.equal((await info.json()).nettype, 'fakechain');
+  }
   const mine = count => control('generateblocks', { amount_of_blocks: count, wallet_address: sender.address });
   await mine(160);
   await open();
@@ -211,6 +242,7 @@ try {
   const operations = new Set(events.filter(e => e.startsWith('REQUEST ')).map(e => e.slice(8)));
   for (const op of ['INFO', 'BLOCKS', 'OUTPUTS', 'RELAY', 'TRANSACTIONS']) assert(operations.has(op), op);
   const monero = require(sdk);
+  if (authenticated) require(path.join(dir, 'monero-core-transport.js')).installCoreTransport(monero, session());
   const wallet = await monero.createWalletFull({ networkType: monero.MoneroNetworkType.MAINNET,
     regtest: true, privateSpendKey: receiver.privateSpendKey, restoreHeight: 0, proxyToWorker: false });
   try {
