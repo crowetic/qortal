@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -58,6 +59,35 @@ class SetupTests(unittest.TestCase):
         self.files['devchain.json'] = '{"isTestChain":false}'
         self.assertNotEqual(0, self.install().returncode)
         self.assertFalse(self.node.exists())
+
+    def test_supervised_release_is_applied_as_a_set(self):
+        with tempfile.TemporaryDirectory() as tools:
+            # Simulate the verified-update exit once, then an ordinary node stop.
+            java = Path(tools) / 'java'
+            java.write_text("""#!/bin/sh
+set -eu
+if [ "$1" = "-version" ]; then echo 'openjdk version "21"' >&2; exit 0; fi
+if [ -f candidate.jar ]; then mv candidate.jar testnet-next.jar; exit 42; fi
+exit 0
+""")
+            java.chmod(0o700)
+            for valid in (False, True):
+                self.node = self.root / str(valid)
+                result = self.install()
+                self.assertEqual(0, result.returncode, result.stderr)
+                update = self.node / 'candidate.jar'
+                with zipfile.ZipFile(update, 'w') as jar:
+                    jar.writestr('testnet/log4j2.properties', 'newlog')
+                    jar.writestr('testnet/rngit/config', 'newconfig' if valid else 'x' * (1 << 20))
+                    jar.writestr('testnet/settings.json', 'never install this')
+                expected = update.read_bytes() if valid else self.files['qortal.jar']
+                settings = (self.node / 'settings.json').read_bytes()
+                subprocess.run([self.node / 'start-testnet.sh'], check=True, capture_output=True, timeout=10,
+                               env=dict(os.environ, PATH=tools + ':' + os.environ['PATH']))
+                self.assertEqual(expected, (self.node / 'qortal.jar').read_bytes())
+                self.assertEqual(settings, (self.node / 'settings.json').read_bytes())
+                self.assertEqual('newlog' if valid else 'logging', (self.node / 'log4j2.properties').read_text())
+                self.assertEqual('newconfig' if valid else 'config', (self.node / 'rngit/config').read_text())
 
     @unittest.skipUnless(shutil.which('7z'), '7z required')
     def test_external_bootstrap(self):

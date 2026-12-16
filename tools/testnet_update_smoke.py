@@ -58,7 +58,7 @@ def exercise(root, jar, cleanup, apis, keys, processes, common_block):
             if path.is_file():
                 archive.write(path, 'bootstrap/' + path.name)
     run(ROOT / 'testnet-setup.sh', '--bundle', bundle, '--sha256', hashlib.sha256(bundle.read_bytes()).hexdigest(),
-        '--dir', node, '--update-url', 'https://127.0.0.1:19443/update')
+        '--dir', node, '--update-url', 'https://localhost:19443/update')
     updated = root / 'updated.jar'
     with zipfile.ZipFile(jar) as src, zipfile.ZipFile(updated, 'w') as dest:
         for item in src.infolist():
@@ -70,7 +70,7 @@ def exercise(root, jar, cleanup, apis, keys, processes, common_block):
     web.mkdir()
     payload = bytes.fromhex(run(sys.executable, ROOT / 'tools/testnet-release.py', updated, 'a' * 40, web / 'update'))
     run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'key.pem', '-out', 'cert.pem',
-        '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1', cwd=root)
+        '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', cwd=root)
     run('keytool', '-importcert', '-noprompt', '-alias', 'fixture', '-file', 'cert.pem', '-keystore', 'test.jks',
         '-storetype', 'JKS', '-storepass', 'changeit', cwd=root)
     serve = """
