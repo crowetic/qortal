@@ -51,6 +51,7 @@ public class DevnetGenerator {
         Path base;
         List<String> hosts = new ArrayList<>(List.of("127.0.0.1", "127.0.0.1", "127.0.0.1"));
         int startMinutes = 15;
+        boolean openAtDeployment;
         int apiPort = 63391;
         int listenPort = 63392;
         int dataPort = 63394;
@@ -131,6 +132,7 @@ public class DevnetGenerator {
             String value = i + 1 < args.length ? args[i + 1] : null;
             switch (args[i]) {
                 case "--out": o.out = Path.of(value); i++; break;
+                case "--open-at-deployment": o.openAtDeployment = true; break;
                 case "--base": o.base = Path.of(value); i++; break;
                 case "--hosts": o.hosts = List.of(value.split(",")); i++; break;
                 case "--start-minutes": o.startMinutes = Integer.parseInt(value); i++; break;
@@ -206,6 +208,10 @@ public class DevnetGenerator {
             if (key.equals("featureTriggers")) {
                 Map<String, Object> triggers = new LinkedHashMap<>();
                 ((Map<String, Object>) value).forEach((name, trigger) -> triggers.put(name, activeNow(name, (Number) trigger)));
+                // DeployAtTransaction compares candidate height strictly above this int.
+                // Existing creation, state, execution and funding limits remain in force.
+                if (o.openAtDeployment)
+                    triggers.put("atValidateHeight", Integer.MAX_VALUE);
                 value = triggers;
             } else if (value instanceof Number && (key.endsWith("Timestamp") || key.endsWith("Height") || key.equals("referenceTimestampBlock"))) {
                 value = activeNow(key, (Number) value);
@@ -219,6 +225,9 @@ public class DevnetGenerator {
             }
             chain.put(key, value);
         }
+
+        if (o.openAtDeployment && !chain.containsKey("featureTriggers"))
+            throw new IllegalArgumentException("Missing featureTriggers in base chain");
 
         Map<String, Object> baseGenesis = (Map<String, Object>) base.get("genesisInfo");
         List<Map<String, Object>> transactions = new ArrayList<>();
