@@ -614,6 +614,12 @@
 			<artifactId>WaifUPnP</artifactId>
 			<version>${upnp.version}</version>
 		</dependency>
+		<!-- Direct use by Monero RPC. Same version already supplied by bitcoinj. -->
+		<dependency>
+			<groupId>com.squareup.okhttp3</groupId>
+			<artifactId>okhttp</artifactId>
+			<version>3.14.9</version>
+		</dependency>
 		<!-- Bitcoin support -->
 		<dependency>
 			<groupId>org.bitcoinj</groupId>

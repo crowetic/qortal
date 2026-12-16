@@ -1,6 +1,8 @@
 package org.qortal.crosschain.monero;
 
-/** Monero address prefixes. Network selection must always be explicit. */
+import java.util.List;
+
+/** Monero address prefixes and operator-selectable daemon seeds. Network selection must always be explicit. */
 public enum MoneroNetwork {
 
 	MAINNET(18, 19, 42),
@@ -15,6 +17,16 @@ public enum MoneroNetwork {
 		this.standardPrefix = standardPrefix;
 		this.integratedPrefix = integratedPrefix;
 		this.subaddressPrefix = subaddressPrefix;
+	}
+
+	/** The wallet transport remains restricted to STAGENET. No testnet fallback. */
+	public List<String> getDaemonSeeds() {
+		return switch (this) {
+			case STAGENET -> List.of("https://xmr.nodely.dev:38089", "https://stagenet.xmr.kernal.eu:38089");
+			case MAINNET -> List.of("https://xmr.nodely.dev:18089", "https://xmr-node.cakewallet.com:18081",
+					"https://node2.monerodevs.org:18089");
+			case TESTNET -> List.of();
+		};
 	}
 
 	MoneroAddress.Type addressType(int prefix) {

@@ -75,9 +75,13 @@ final class MoneroWalletRpc {
 		};
 	}
 
+	static boolean hasBinaryHeader(byte[] body) {
+		return body.length > BINARY_HEADER.length
+				&& Arrays.equals(body, 0, BINARY_HEADER.length, BINARY_HEADER, 0, BINARY_HEADER.length);
+	}
+
 	private static Operation binary(byte[] body, Operation operation) {
-		require(body.length > BINARY_HEADER.length
-				&& Arrays.equals(body, 0, BINARY_HEADER.length, BINARY_HEADER, 0, BINARY_HEADER.length));
+		require(hasBinaryHeader(body));
 		return operation;
 	}
 

@@ -55,6 +55,17 @@ public class MoneroNetworkSelectionTests {
 	}
 
 	@Test
+	public void publicSeedsRequireExplicitConfiguration() throws Exception {
+		assertTrue(settings("{}").getMoneroStagenetDaemonUrls().isEmpty());
+		assertTrue(settings("{\"moneroStagenetDaemonPorts\":[38081]}").getMoneroStagenetDaemonUrls().isEmpty());
+		String optIn = "{\"moneroUsePublicStagenetDaemons\":true";
+		assertEquals(MoneroNetwork.STAGENET.getDaemonSeeds(), settings(optIn + "}").getMoneroStagenetDaemonUrls());
+		assertEquals(java.util.List.of("https://node.example:38089"),
+				settings(optIn + ",\"moneroStagenetDaemonUrls\":[\"https://node.example:38089\"]}")
+						.getMoneroStagenetDaemonUrls());
+	}
+
+	@Test
 	public void preservesAutomaticNetworkPairing() throws Exception {
 		assertEquals(MoneroNetwork.MAINNET, settings("{}").getMoneroNetwork());
 		assertEquals(MoneroNetwork.STAGENET, settings("{\"isTestNet\":true}").getMoneroNetwork());

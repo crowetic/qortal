@@ -47,12 +47,15 @@ public class MoneroDaemonPoolTests {
 		final AtomicInteger probes = new AtomicInteger();
 		final AtomicInteger calls = new AtomicInteger();
 		volatile String network = "stagenet";
+		volatile long rpcVersion = 196624;
+		volatile String softwareVersion = "";
 		volatile String genesis = MoneroDaemonPool.GENESIS;
 		volatile String hash = "a".repeat(64);
 		volatile long height = 100;
 		volatile long timestamp = now;
 		volatile boolean busy;
 		volatile boolean oversized;
+		volatile boolean html;
 		volatile int code = 200;
 		volatile String transactionResponse = "{\"status\":\"OK\",\"txs\":[]}";
 		volatile CountDownLatch entered;
@@ -75,13 +78,20 @@ public class MoneroDaemonPoolTests {
 					case "/get_info" -> {
 						probes.incrementAndGet();
 						reply = """
-								{"nettype":"%s","height":%d,"target_height":0,"version":"0.18.5.5-release",
+								{"nettype":"%s","height":%d,"target_height":0,"version":"%s",
 								"top_block_hash":"%s","busy_syncing":%s,"offline":false,"synchronized":true,
 								"status":"OK","untrusted":false}
-								""".formatted(network, height, hash, busy).getBytes(UTF_8);
+								""".formatted(network, height, softwareVersion, hash, busy).getBytes(UTF_8);
 					}
 					case "/json_rpc" -> {
-						boolean tip = new String(body, UTF_8).contains("get_last_block_header");
+						String method = new String(body, UTF_8);
+						if (method.contains("get_version")) {
+							reply = """
+									{"result":{"status":"OK","untrusted":false,"version":%d}}
+									""".formatted(rpcVersion).getBytes(UTF_8);
+							break;
+						}
+						boolean tip = method.contains("get_last_block_header");
 						reply = """
 								{"result":{"status":"OK","untrusted":false,"block_header":{
 								"height":%d,"hash":"%s","timestamp":%d}}}
@@ -99,12 +109,13 @@ public class MoneroDaemonPoolTests {
 							}
 						}
 						if (oversized || code != 200) {
+							exchange.getResponseHeaders().set("Retry-After", "0");
 							exchange.sendResponseHeaders(code, oversized ? MoneroDaemonPool.MAX_RESPONSE + 1L : -1);
 							return;
 						}
 						exchange.getResponseHeaders().add("Content-Type", "application/octet-stream");
 						reply = exchange.getRequestURI().getPath().equals("/gettransactions")
-								? transactionResponse.getBytes(UTF_8) : body;
+								? transactionResponse.getBytes(UTF_8) : html ? "<html>error</html>".getBytes(UTF_8) : body;
 					}
 				}
 				exchange.sendResponseHeaders(200, reply.length);
@@ -173,6 +184,23 @@ public class MoneroDaemonPoolTests {
 	}
 
 	@Test
+	public void acceptsMaskedReleaseAndRejectsIncompatibleRpcEvenWithPlausibleRelease() throws Exception {
+		Daemon obsolete = new Daemon(), wrongMajor = new Daemon(), restricted = new Daemon();
+		obsolete.softwareVersion = "0.18.5.5-release";
+		obsolete.rpcVersion = (3 << 16) | 15;
+		wrongMajor.rpcVersion = (4 << 16) | 16;
+		var pool = pool(obsolete, wrongMajor, restricted);
+		assertArrayEquals(BLOCKS, read(pool, "0"));
+		assertEquals(0, obsolete.calls.get() + wrongMajor.calls.get());
+		assertEquals(1, restricted.calls.get());
+		var snapshot = pool.serverInfos();
+		assertEquals(3, snapshot.getServers().size());
+		assertEquals(2, snapshot.getUselessServers().size());
+		assertEquals(restricted.port, snapshot.getRemainingServers().getFirst().getPort());
+		assertTrue(snapshot.getRemainingServers().getFirst().isCurrent());
+	}
+
+	@Test
 	public void excludesLaggingAndConflictingTips() throws Exception {
 		Daemon first = new Daemon(), second = new Daemon();
 		var pool = pool(first, second);
@@ -183,6 +211,23 @@ public class MoneroDaemonPoolTests {
 		first.hash = "b".repeat(64);
 		now += 16;
 		assertEquals(Failure.CONFLICT, assertThrows(Unavailable.class, () -> read(pool, "0")).reason);
+		assertTrue(pool.serverInfos().getRemainingServers().isEmpty());
+	}
+
+	@Test
+	public void rejectsHtmlForBinaryReadsAndChecksJsonPoolStatus() throws Exception {
+		Daemon first = new Daemon(), second = new Daemon();
+		first.html = true;
+		assertArrayEquals(BLOCKS, read(pool(first, second), "0"));
+		assertEquals(1, second.calls.get());
+		String path = "/get_transaction_pool_hashes.bin";
+		MoneroDaemonPool.validateRead(path, second.transactionResponse.getBytes(UTF_8), "stagenet");
+		var pending = "{\"status\":\"OK\",\"tx_hashes\":\"xx\"}".getBytes(UTF_8);
+		pending[pending.length - 4] = (byte) 0xff;
+		pending[pending.length - 3] = 3;
+		MoneroDaemonPool.validateRead(path, pending, "stagenet");
+		assertThrows(IOException.class, () -> MoneroDaemonPool.validateRead("/gettransactions", pending, "stagenet"));
+		assertThrows(IOException.class, () -> MoneroDaemonPool.validateRead(path, BLOCKS, "stagenet"));
 	}
 
 	@Test
@@ -215,7 +260,18 @@ public class MoneroDaemonPoolTests {
 			assertEquals(Failure.UNAVAILABLE, call.get(3, TimeUnit.SECONDS));
 		daemon.release.countDown();
 		assertEquals(0, spare.calls.get());
-		assertArrayEquals(BLOCKS, read(pool, "1"));
+		// Cancellation releases a slot only when the corresponding I/O worker exits.
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+		while (true) {
+			try {
+				assertArrayEquals(BLOCKS, read(pool, "1"));
+				break;
+			} catch (Unavailable e) {
+				if (e.reason != Failure.BUSY || System.nanoTime() >= deadline)
+					throw e;
+				Thread.sleep(10);
+			}
+		}
 		assertEquals(1, spare.probes.get());
 	}
 }

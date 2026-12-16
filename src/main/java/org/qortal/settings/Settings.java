@@ -222,6 +222,9 @@ public class Settings {
 	private String moneroNetwork;
 	/** Opt-in local daemon ports for the private trading devnet. */
 	private Integer[] moneroStagenetDaemonPorts = new Integer[0];
+	/** Explicit opt-in. Local-only profiles never silently gain an external fallback. */
+	private boolean moneroUsePublicStagenetDaemons = false;
+	private String[] moneroStagenetDaemonUrls = new String[0];
 	/** Single node testnet mode */
 	private boolean singleNodeTestnet = false;
 	/** Port number for inbound peer-to-peer connections. */
@@ -1156,6 +1159,13 @@ public class Settings {
 
 	public List<Integer> getMoneroStagenetDaemonPorts() {
 		return this.moneroStagenetDaemonPorts == null ? List.of() : Arrays.asList(this.moneroStagenetDaemonPorts.clone());
+	}
+
+	/** An explicit allowlist replaces the bundled seeds. */
+	public List<String> getMoneroStagenetDaemonUrls() {
+		if (this.moneroStagenetDaemonUrls != null && this.moneroStagenetDaemonUrls.length > 0)
+			return Arrays.asList(this.moneroStagenetDaemonUrls.clone());
+		return this.moneroUsePublicStagenetDaemons ? MoneroNetwork.STAGENET.getDaemonSeeds() : List.of();
 	}
 
 	public MoneroNetwork getMoneroNetwork() {

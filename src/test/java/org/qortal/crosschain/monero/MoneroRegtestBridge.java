@@ -37,7 +37,7 @@ public final class MoneroRegtestBridge {
 	private record Reply(String type, byte[] bytes) {}
 
 	private Reply call(String path, byte[] body) throws IOException {
-		var reply = MoneroDaemonPool.call(port, path, body, MoneroDaemonPool.MAX_RESPONSE,
+		var reply = MoneroDaemonEndpoint.local(port).call(path, body, MoneroDaemonPool.MAX_RESPONSE,
 				System.nanoTime() + 20_000_000_000L);
 		return new Reply(reply.binary() ? "application/octet-stream" : "application/json", reply.bytes());
 	}

@@ -6,11 +6,10 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.qortal.crosschain.ServerConfigurationInfo;
+import org.qortal.crosschain.ServerInfo;
+
 import java.io.IOException;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.Proxy;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -25,8 +24,8 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Operator-provisioned local stagenet daemons only. A port can also point to
- * an operator-controlled tunnel. Neither the request nor a peer supplies a URL.
+ * Wallet sessions use only configured local ports and approved HTTPS stagenet servers.
+ * Public nodes are opt-in. Neither the wallet nor a peer supplies a URL.
  */
 public final class MoneroDaemonPool {
 	public static final int MAX_REQUEST = MoneroWalletRpc.MAX_REQUEST;
@@ -53,12 +52,19 @@ public final class MoneroDaemonPool {
 	public record Reply(byte[] bytes, boolean binary) {}
 	private record Tip(long height, String hash) {}
 	private final class Candidate {
-		final int port;
+		final MoneroDaemonEndpoint endpoint;
+		long averageMillis;
+		int samples;
 		Tip tip;
 		long refreshAt;
 
-		Candidate(int port) {
-			this.port = port;
+		Candidate(MoneroDaemonEndpoint endpoint) {
+			this.endpoint = endpoint;
+		}
+
+		ServerInfo info(boolean current) {
+			var origin = endpoint.origin;
+			return new ServerInfo(averageMillis, origin.host(), origin.port(), origin.isHttps() ? "SSL" : "TCP", current);
 		}
 
 		void suspend() {
@@ -67,30 +73,43 @@ public final class MoneroDaemonPool {
 		}
 
 		void refresh(long deadline) throws IOException {
-			// Require a fresh local identity check before every submission.
-			JsonNode info = probe(port, "/get_info", "", deadline);
-			long height = natural(info, "height");
-			String hash = info.path("top_block_hash").asText();
-			if (!"stagenet".equals(info.path("nettype").asText()) || height < 2
-					|| !info.path("version").asText().startsWith("0.18.")
-					|| !hash.matches("[a-f0-9]{64}") || natural(info, "target_height") - height > MAX_LAG
-					|| !info.path("synchronized").isBoolean() || !info.path("synchronized").booleanValue()
-					|| !isFalse(info, "busy_syncing") || !isFalse(info, "offline"))
-				throw new IOException("Daemon not ready");
-
-			JsonNode genesis = header(port, "get_block_header_by_height", "{\"height\":0}", deadline);
-			if (natural(genesis, "height") != 0 || !GENESIS.equals(genesis.path("hash").asText()))
-				throw new IOException("Wrong chain");
-			JsonNode last = header(port, "get_last_block_header", "{}", deadline);
-			long age = clock.instant().getEpochSecond() - natural(last, "timestamp");
-			if (age < -120 || age > 1800 || natural(last, "height") != height - 1
-					|| !hash.equals(last.path("hash").asText()))
-				throw new IOException("Stale or inconsistent tip");
-			this.tip = new Tip(height, hash);
+			long start = System.nanoTime();
+			Tip verified = verify(endpoint, clock, deadline);
+			long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+			averageMillis += (elapsed - averageMillis) / Math.min(++samples, 10);
+			tip = verified;
 			refreshAt = clock.millis() + REFRESH_MS;
 		}
 	}
 
+	private static Tip verify(MoneroDaemonEndpoint endpoint, Clock clock, long deadline) throws IOException {
+		JsonNode info = probe(endpoint, "/get_info", "", deadline);
+		long height = natural(info, "height");
+		String hash = info.path("top_block_hash").asText();
+		if (!"stagenet".equals(info.path("nettype").asText()) || height < 2
+				|| !hash.matches("[a-f0-9]{64}") || natural(info, "target_height") - height > MAX_LAG
+				|| !info.path("synchronized").isBoolean() || !info.path("synchronized").booleanValue()
+				|| !isFalse(info, "busy_syncing") || !isFalse(info, "offline"))
+			throw new IOException("Daemon not ready");
+
+		// Restricted daemons deliberately mask their software release in get_info.
+		// get_version encodes the RPC major and minor in the high/low 16 bits.
+		long version = natural(rpc(endpoint, "get_version", "{}", deadline), "version");
+		if (version >>> 16 != 3 || (version & 0xffff) < 16)
+			throw new IOException("Unsupported daemon RPC version");
+
+		JsonNode genesis = rpc(endpoint, "get_block_header_by_height", "{\"height\":0}", deadline).path("block_header");
+		if (natural(genesis, "height") != 0 || !GENESIS.equals(genesis.path("hash").asText()))
+			throw new IOException("Wrong chain");
+		JsonNode last = rpc(endpoint, "get_last_block_header", "{}", deadline).path("block_header");
+		long age = clock.instant().getEpochSecond() - natural(last, "timestamp");
+		if (age < -120 || age > 1800 || natural(last, "height") != height - 1
+				|| !hash.equals(last.path("hash").asText()))
+			throw new IOException("Stale or inconsistent tip");
+		return new Tip(height, hash);
+	}
+
+	private volatile Candidate current;
 	private final Clock clock;
 	private final int budgetMillis;
 	private final ReentrantLock selection = new ReentrantLock();
@@ -98,18 +117,52 @@ public final class MoneroDaemonPool {
 	private final Semaphore slots = new Semaphore(4);
 
 	public MoneroDaemonPool(List<Integer> ports) {
-		this(ports, Clock.systemUTC(), BUDGET_MS);
+		this(ports, List.of());
+	}
+
+	public MoneroDaemonPool(List<Integer> ports, List<String> urls) {
+		this(ports, urls, Clock.systemUTC(), BUDGET_MS);
 	}
 
 	MoneroDaemonPool(List<Integer> ports, Clock clock, int budgetMillis) {
+		this(ports, List.of(), clock, budgetMillis);
+	}
+
+	private MoneroDaemonPool(List<Integer> ports, List<String> urls, Clock clock, int budgetMillis) {
 		this.budgetMillis = budgetMillis;
 		this.clock = clock;
-		if (ports.isEmpty() || ports.size() > 4 || ports.stream().distinct().count() != ports.size())
-			throw new IllegalArgumentException("Expected one to four distinct stagenet daemon ports");
-		for (Integer port : ports) {
-			if (port == null || port < 1024 || port > 65535)
-				throw new IllegalArgumentException("Invalid daemon port");
-			candidates.add(new Candidate(port));
+		int count = ports.size() + urls.size();
+		if (count < 1 || count > 4)
+			throw new IllegalArgumentException("Expected one to four stagenet daemons");
+		for (Integer port : ports)
+			candidates.add(new Candidate(MoneroDaemonEndpoint.local(port)));
+		for (String url : urls)
+			candidates.add(new Candidate(MoneroDaemonEndpoint.remote(url)));
+		if (candidates.stream().map(c -> c.endpoint.origin).distinct().count() != count)
+			throw new IllegalArgumentException("Duplicate stagenet daemon");
+	}
+
+	/** Snapshot only. Reading the list never contacts a daemon or changes session selection. */
+	public ServerConfigurationInfo serverInfos() throws Unavailable {
+		if (!selection.tryLock())
+			throw new Unavailable(Failure.BUSY);
+		try {
+			var all = new ArrayList<ServerInfo>();
+			var available = new ArrayList<ServerInfo>();
+			var cooling = new ArrayList<ServerInfo>();
+			long best = candidates.stream().filter(c -> c.tip != null).mapToLong(c -> c.tip.height).max().orElse(0);
+			for (Candidate candidate : candidates) {
+				boolean conflict = candidate.tip != null && candidates.stream().anyMatch(other ->
+						other.tip != null && other.tip.height == candidate.tip.height && !other.tip.equals(candidate.tip));
+				boolean unavailable = candidate.tip == null ? candidate.refreshAt > clock.millis()
+						: conflict || best - candidate.tip.height > MAX_LAG;
+				ServerInfo info = candidate.info(candidate == current && !unavailable);
+				all.add(info);
+				(unavailable ? cooling : available).add(info);
+			}
+			return new ServerConfigurationInfo(all, available, cooling);
+		} finally {
+			selection.unlock();
 		}
 	}
 
@@ -124,13 +177,13 @@ public final class MoneroDaemonPool {
 		return value.longValue();
 	}
 
-	private static JsonNode header(int port, String method, String params, long deadline) throws IOException {
+	private static JsonNode rpc(MoneroDaemonEndpoint endpoint, String method, String params, long deadline) throws IOException {
 		String query = "{\"jsonrpc\":\"2.0\",\"id\":\"0\",\"method\":\"" + method + "\",\"params\":" + params + "}";
-		return probe(port, "/json_rpc", query, deadline).path("block_header");
+		return probe(endpoint, "/json_rpc", query, deadline);
 	}
 
-	private static JsonNode probe(int port, String path, String query, long deadline) throws IOException {
-		JsonNode response = JSON.readTree(call(port, path, query.getBytes(StandardCharsets.UTF_8), 65536, deadline).bytes());
+	private static JsonNode probe(MoneroDaemonEndpoint endpoint, String path, String query, long deadline) throws IOException {
+		JsonNode response = JSON.readTree(endpoint.call(path, query.getBytes(StandardCharsets.UTF_8), 65536, deadline).bytes());
 		JsonNode result = query.isEmpty() ? response : response.path("result");
 		if (response.has("error") || !"OK".equals(result.path("status").asText()) || !isFalse(result, "untrusted"))
 			throw new IOException("Unusable daemon response");
@@ -144,7 +197,9 @@ public final class MoneroDaemonPool {
 			checkBudget(deadline);
 			if (candidate.refreshAt <= clock.millis() || (relay && candidate.tip != null)) {
 				try {
-					candidate.refresh(deadline);
+					// Reserve time for the remaining candidates even if this server stalls.
+					long probeBudget = TimeUnit.MILLISECONDS.toNanos(12000 / candidates.size());
+					candidate.refresh(System.nanoTime() + Math.min(deadline - System.nanoTime(), probeBudget));
 				} catch (IOException failed) {
 					candidate.suspend();
 				}
@@ -209,8 +264,9 @@ public final class MoneroDaemonPool {
 		for (Candidate candidate : healthy) {
 			checkBudget(deadline);
 			try {
-				Reply reply = call(candidate.port, path, bytes, MAX_RESPONSE, deadline);
+				Reply reply = candidate.endpoint.call(path, bytes, MAX_RESPONSE, deadline);
 				validateRead(path, reply.bytes(), "stagenet");
+				current = candidate;
 				return reply;
 			} catch (IOException failed) {
 				selection.lock();
@@ -234,7 +290,12 @@ public final class MoneroDaemonPool {
 	private record Envelope(Status result, Boolean error) {}
 
 	static void validateRead(String path, byte[] bytes, String network) throws IOException {
-		if (path.endsWith(".bin") || path.equals("/sendrawtransaction"))
+		if (path.endsWith(".bin") && !path.equals("/get_transaction_pool_hashes.bin")) {
+			if (!MoneroWalletRpc.hasBinaryHeader(bytes))
+				throw new IOException("Invalid daemon binary response");
+			return;
+		}
+		if (path.equals("/sendrawtransaction"))
 			return;
 		Status status;
 		if (path.equals("/json_rpc")) {
@@ -242,6 +303,14 @@ public final class MoneroDaemonPool {
 			if (envelope == null || envelope.error != null)
 				throw new IOException("Daemon RPC error");
 			status = envelope.result;
+		} else if (path.equals("/get_transaction_pool_hashes.bin")) {
+			// monerod embeds raw hash octets (including controls and non-UTF-8 bytes)
+			// inside tx_hashes. Parse only the status and forward the original bytes.
+			var reader = new java.io.InputStreamReader(new java.io.ByteArrayInputStream(bytes),
+					java.nio.charset.StandardCharsets.ISO_8859_1);
+			status = JSON.readerFor(Status.class)
+					.with(com.fasterxml.jackson.core.json.JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS.mappedFeature())
+					.readValue(reader);
 		} else {
 			status = JSON.readValue(bytes, Status.class);
 		}
@@ -253,45 +322,5 @@ public final class MoneroDaemonPool {
 	private static void checkBudget(long deadline) throws Unavailable {
 		if (deadline - System.nanoTime() < 1_000_000L || Thread.currentThread().isInterrupted())
 			throw new Unavailable(Failure.UNAVAILABLE);
-	}
-
-	private static int remaining(long deadline) throws IOException {
-		long millis = (deadline - System.nanoTime()) / 1_000_000L;
-		if (millis <= 0 || Thread.currentThread().isInterrupted())
-			throw new IOException("Daemon deadline");
-		return (int) millis;
-	}
-
-	static Reply call(int port, String path, byte[] body, int limit, long deadline) throws IOException {
-		if (!path.matches("/[a-z_]+(\\.bin)?"))
-			throw new IOException("Invalid RPC path");
-		URI uri = URI.create("http://127.0.0.1:" + port + path);
-		HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection(Proxy.NO_PROXY);
-		connection.setInstanceFollowRedirects(false);
-		connection.setConnectTimeout(Math.min(1500, remaining(deadline)));
-		connection.setReadTimeout(Math.min(10000, remaining(deadline)));
-		try {
-			if (body.length != 0) {
-				connection.setRequestProperty("Content-Type", "application/json");
-				connection.setDoOutput(true);
-				// Streaming disables HttpURLConnection's automatic POST retry.
-				connection.setFixedLengthStreamingMode(body.length);
-				try (var output = connection.getOutputStream()) {
-					output.write(body);
-				}
-			}
-			long length = connection.getContentLengthLong();
-			if (connection.getResponseCode() != 200 || length > limit)
-				throw new IOException("Daemon HTTP failure");
-			try (InputStream input = connection.getInputStream()) {
-				byte[] bytes = input.readNBytes(limit + 1);
-				remaining(deadline);
-				if (bytes.length == 0 || bytes.length > limit || (length >= 0 && length != bytes.length))
-					throw new IOException("Invalid daemon response size");
-				return new Reply(bytes, "application/octet-stream".equals(connection.getContentType()));
-			}
-		} finally {
-			connection.disconnect();
-		}
 	}
 }

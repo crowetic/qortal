@@ -80,6 +80,9 @@ def check_transport(pid, token, admin_key, enabled):
         check('capabilities?key=invalid', 400, token)
         require(check('capabilities', 200, token) == {'version': 1, 'network': 'stagenet', 'relay': True},
                 'Wrong wallet capability')
+        check('serverinfos', 403)
+        servers = check('serverinfos', 200, token)['servers']
+        require(len(servers) == 1 and servers[0]['hostName'] == '127.0.0.1', 'Unexpected XMR servers')
         check('json_rpc', 400, token, '{"jsonrpc":"2.0","id":"0","method":"stop_daemon"}')
         check('get_info', 503, token)  # No daemon in the isolated network
     else:

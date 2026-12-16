@@ -26,13 +26,15 @@ public class CrossChainMoneroResource {
 	private static final String CAPABILITY = "{\"version\":1,\"network\":\"stagenet\",\"relay\":true}";
 	private static MoneroDaemonPool shared;
 	private static List<Integer> configuredPorts;
+	private static List<String> configuredUrls;
 
 	@Context
 	HttpServletRequest request;
 
-	private static synchronized MoneroDaemonPool pool(List<Integer> ports) {
-		if (!ports.equals(configuredPorts)) {
-			shared = new MoneroDaemonPool(ports);
+	private static synchronized MoneroDaemonPool pool(List<Integer> ports, List<String> urls) {
+		if (!ports.equals(configuredPorts) || !urls.equals(configuredUrls)) {
+			shared = new MoneroDaemonPool(ports, urls);
+			configuredUrls = List.copyOf(urls);
 			configuredPorts = List.copyOf(ports);
 		}
 		return shared;
@@ -77,7 +79,8 @@ public class CrossChainMoneroResource {
 	private Response handle(String method, String route, InputStream body) {
 		Settings settings = Settings.getInstance();
 		List<Integer> ports = settings.getMoneroStagenetDaemonPorts();
-		if (ports.isEmpty() || !settings.isTestNet() || !BlockChain.getInstance().isTestChain()
+		List<String> urls = settings.getMoneroStagenetDaemonUrls();
+		if ((ports.isEmpty() && urls.isEmpty()) || !settings.isTestNet() || !BlockChain.getInstance().isTestChain()
 				|| settings.getMoneroNetwork() != MoneroNetwork.STAGENET)
 			return error(404, "DISABLED");
 		if (!authenticated(request, java.nio.file.Path.of(settings.getApiKeyPath())))
@@ -89,7 +92,7 @@ public class CrossChainMoneroResource {
 
 		MoneroDaemonPool daemons;
 		try {
-			daemons = pool(ports);
+			daemons = pool(ports, urls);
 		} catch (IllegalArgumentException e) {
 			return error(503, "MISCONFIGURED");
 		}
@@ -100,6 +103,9 @@ public class CrossChainMoneroResource {
 		if (session == null || !session.matches("[a-f0-9]{32}"))
 			return error(400, "INVALID_SESSION");
 		try {
+			if (method.equals("GET") && route.equals("serverinfos"))
+				return Response.ok(daemons.serverInfos(), MediaType.APPLICATION_JSON)
+						.header("Cache-Control", "no-store").build();
 			byte[] bytes = body.readNBytes(MoneroDaemonPool.MAX_REQUEST + 1);
 			if (bytes.length > MoneroDaemonPool.MAX_REQUEST)
 				return error(413, "TOO_LARGE");
