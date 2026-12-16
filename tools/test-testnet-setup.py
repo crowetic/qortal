@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline setup and supervisor fixtures for Linux."""
 import hashlib
+import http.server
+import threading
 import io
 import json
 import os
@@ -25,6 +27,7 @@ class SetupTests(unittest.TestCase):
             'settings.json': json.dumps(dict(isTestNet=True, blockchainConfig='devchain.json',
                                              repositoryPath='db-devnet', bootstrap=False)),
             'devchain.json': json.dumps(dict(isTestChain=True, genesisInfo=dict(transactions=[{}]))),
+            'qort': (SETUP.parent / 'tools/qort').read_bytes(),
             'rngit/config': 'config', 'log4j2.properties': 'logging',
             'bootstrap/blockchain.properties': 'props', 'bootstrap/blockchain.script': 'database',
         }
@@ -48,6 +51,79 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(settings['autoUpdateEnabled'] and settings['apiRestricted'])
         self.assertNotEqual(0, self.install().returncode)
         self.assertEqual('database', (self.node / 'db-devnet/blockchain.script').read_text())
+
+    def test_default_ports_and_independent_xmr_credentials(self):
+        result = self.install()
+        self.assertEqual(0, result.returncode, result.stderr)
+        settings = json.loads((self.node / 'settings.json').read_text())
+        self.assertEqual(63391, settings['apiPort'])
+        self.assertEqual(63392, settings['listenPort'])
+        self.assertEqual(63394, settings['listenDataPort'])
+        self.assertFalse(settings.get('moneroUsePublicStagenetDaemons', False))
+        first = self.node / 'monero-stagenet.key'
+        self.assertRegex(first.read_text().strip(), r'^[0-9a-f]{64}$')
+        self.assertEqual(0o600, first.stat().st_mode & 0o777)
+        self.node = self.root / 'second'
+        result = self.install('--public-xmr')
+        self.assertEqual(0, result.returncode, result.stderr)
+        settings = json.loads((self.node / 'settings.json').read_text())
+        self.assertTrue(settings['moneroUsePublicStagenetDaemons'])
+        self.assertNotEqual(first.read_bytes(), (self.node / 'monero-stagenet.key').read_bytes())
+
+    def test_xmr_public_seeds_require_opt_in_and_two_available_slots(self):
+        settings = json.loads(self.files['settings.json'])
+        settings.update(moneroStagenetDaemonPorts=[38081, 38082, 38083], moneroUsePublicStagenetDaemons=True)
+        self.files['settings.json'] = json.dumps(settings)
+        self.assertNotEqual(0, self.install('--public-xmr').returncode)
+        self.assertEqual(0, self.install().returncode)
+        self.assertFalse(json.loads((self.node / 'settings.json').read_text())['moneroUsePublicStagenetDaemons'])
+
+    def test_cli_uses_installed_port_and_key_from_another_directory(self):
+        received = []
+
+        class Endpoint(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append((self.path, self.headers.get('X-API-KEY'), self.rfile.read(int(self.headers['Content-Length']))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'true')
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(('127.0.0.1', 0), Endpoint) as server:
+            settings = json.loads(self.files['settings.json'])
+            settings['apiPort'] = server.server_port
+            self.files['settings.json'] = json.dumps(settings)
+            result = self.install()
+            self.assertEqual(0, result.returncode, result.stderr)
+            (self.node / 'apikey.txt').write_text('testnetOnly')
+            (self.root / 'apikey.txt').write_text('wrongKey')
+            env = dict(os.environ, HOME=str(self.root))
+            for variable in ('BASE_URL', 'QORTAL_TESTNET_DIR'):
+                env.pop(variable, None)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                alias = self.root / 'qort'
+                alias.symlink_to(self.node / 'qort')
+                for cli in (self.node / 'qort', self.node / 'qort-testnet', alias):
+                    result = subprocess.run([cli, 'POST', 'example', '@-'], input=b'body', capture_output=True,
+                                            timeout=5, cwd=self.root, env=env)
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertEqual(('/example', 'testnetOnly', b'body'), received[-1])
+                for arg in ('http://127.0.0.1:12391/admin/status', '//example.org'):
+                    self.assertNotEqual(0, subprocess.run([cli, arg], env=env, capture_output=True).returncode)
+                port = settings.pop('apiPort')
+                (self.node / 'settings.json').write_text(json.dumps(settings))
+                self.assertNotEqual(0, subprocess.run([cli, 'admin/status'], env=env, capture_output=True).returncode)
+                settings.update(isTestNet=False, apiPort=port)
+                (self.node / 'settings.json').write_text(json.dumps(settings))
+                self.assertNotEqual(0, subprocess.run([cli, 'admin/status'], env=env, capture_output=True).returncode)
+                self.assertEqual(3, len(received))
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_bad_inputs_leave_no_node(self):
         self.assertNotEqual(0, self.install(digest='0'*64).returncode)

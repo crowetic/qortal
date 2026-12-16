@@ -4,28 +4,45 @@
 set -o pipefail
 name=${0##*/}
 port=12391
+trading=false
+# Follow every alias, including ~/bin/qort -> node/qort -> qort-testnet
+# and the repository's qort-testnet -> qort.
+source_path=${BASH_SOURCE[0]}
+while :; do
+	if [[ ${source_path##*/} == qort-testnet ]]; then trading=true; fi
+	[[ -L $source_path ]] || break
+	link=$(readlink -- "$source_path") || exit 1
+	if [[ $link == /* ]]; then source_path=$link; else source_path="$(dirname -- "$source_path")/$link"; fi
+done
 pretty=false
 method=
 curl_args=(--silent --show-error --globoff --connect-timeout 5)
 postproc=(cat)
 
 usage() {
+	local mode='use testnet port (62391 instead of 12391)'
+	if "$trading"; then
+		mode='trading testnet is already selected (local settings.json, default 63391)'
+	fi
 	cat <<USAGE
 usage: $name [-l] [-p] [-t] [-j] [-k] [GET|POST|PUT|PATCH|DELETE] <url> [<post-data>]
 -l: use localhost as source address
 -p: pretty-print JSON (requires jq or json_pp)
--t: use testnet port (62391 instead of 12391)
+-t: $mode
 -j: send Content-Type: application/json
 -k: allow HTTPS with an unverified certificate
 -h, --help: show this help
 --: end option parsing
 Supply one quoted body; @file or @- reads data from a file or standard input.
 example: $name -p blocks/last
-example: BASE_URL=node10.qortal.org $name -p blocks/last
-example: BASE_URL=https://node.example:443/api $name -p blocks/last
 example: $name -j POST peers '{"address":"node.example"}'
 example: $name -l DELETE peers/known
 USAGE
+	if "$trading"; then
+		echo 'Local testnet paths only. QORTAL_TESTNET_DIR overrides the installation directory.'
+	else
+		echo "example: BASE_URL=https://node.example:443/api $name -p blocks/last"
+	fi
 }
 
 die() {
@@ -37,7 +54,7 @@ while (( $# )); do
 	case $1 in
 		-p) pretty=true ;;
 		-l) curl_args+=(--interface localhost) ;;
-		-t) port=62391 ;;
+		-t) if ! "$trading"; then port=62391; fi ;;
 		-j) curl_args+=(--header 'Content-Type: application/json') ;;
 		-k) curl_args+=(--insecure) ;;
 		-h|--help) usage; exit 0 ;;
@@ -81,6 +98,31 @@ else
 	curl_args+=(--fail)
 fi
 
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || die 'cannot locate script directory'
+if "$trading"; then
+	# A testnet CLI must never inherit a gateway, proxy, mainnet key or curl config.
+	[[ $url != *://* && $url != //* ]] || die 'use a relative local API path'
+	[[ -z ${BASE_URL:-} ]] || die 'BASE_URL is unavailable in testnet mode'
+	node=${QORTAL_TESTNET_DIR:-}
+	if [[ -z $node ]]; then
+		node=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")") || die 'cannot locate installation'
+		if [[ ! -f $node/settings.json && $node == */tools ]]; then node=${HOME}/qortal-testnet; fi
+	fi
+	[[ $node == /* && -f $node/settings.json ]] || die 'set QORTAL_TESTNET_DIR to the absolute testnet directory'
+	port=$(python3 - "$node/settings.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as config:
+    settings = json.load(config)
+port = settings.get('apiPort')
+if settings.get('isTestNet') is not True or type(port) is not int or not 1024 <= port <= 65535 or port == 12391:
+    sys.exit('Expected testnet settings and a dedicated API port')
+print(port)
+PY
+	) || die 'invalid testnet settings'
+	BASE_URL="http://127.0.0.1:$port"
+	curl_args=(--disable --noproxy '*' "${curl_args[@]}")
+fi
+
 case $url in
 	[Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*) ;;
 	*://*) die 'URL must use http:// or https://' ;;
@@ -113,15 +155,25 @@ case $url in
 		;;
 esac
 
-# Keep the existing key-file lookup order. Do not send an empty auth header.
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || die 'cannot locate script directory'
-for key_file in apikey.txt "$script_dir/../apikey.txt" "${HOME:-}/qortal/apikey.txt"; do
+key_files=(apikey.txt "$script_dir/../apikey.txt" "${HOME:-}/qortal/apikey.txt")
+if "$trading"; then
+	key_files=("$node/apikey.txt")
+	[[ ! -L $node/apikey.txt ]] || die 'refusing a linked testnet key'
+fi
+for key_file in "${key_files[@]}"; do
 	if [[ -f $key_file ]]; then
 		[[ -r $key_file ]] || die "cannot read API key file: $key_file"
 		apikey=$(cat -- "$key_file") || die "cannot read API key file: $key_file"
 		apikey=${apikey%$'\r'} # Accept a single CRLF-terminated key.
 		[[ $apikey != *$'\n'* && $apikey != *$'\r'* ]] || die 'API key must contain a single line'
-		[[ -z $apikey ]] || curl_args+=(--header "X-API-KEY: $apikey")
+		if "$trading"; then
+			[[ $apikey =~ ^[a-zA-Z0-9]+$ ]] || die 'invalid testnet API key'
+			# Keep credentials out of argv without consuming stdin used for @-.
+			exec 3<<<"X-API-KEY: $apikey"
+			curl_args+=(--header @/dev/fd/3)
+		else
+			[[ -z $apikey ]] || curl_args+=(--header "X-API-KEY: $apikey")
+		fi
 		break
 	fi
 done

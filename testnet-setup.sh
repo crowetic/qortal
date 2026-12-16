@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -72,8 +73,10 @@ def unpack(bundle, node):
             name = entry.filename
             if name in ('bootstrap/', 'bootstrap/archive/', 'rngit/') and entry.is_dir():
                 continue
-            require(name not in seen and (name in REQUIRED or bootstrap_name(name))
+            require(name not in seen and (name in REQUIRED or name == 'qort' or bootstrap_name(name))
                     and not stat.S_ISLNK(entry.external_attr >> 16), 'Unexpected or duplicate bundle entry')
+            if name == 'qort':
+                require(0 < entry.file_size < 1 << 20, 'Invalid qort helper size')
             seen.add(name)
             total += entry.file_size
             require(total <= MAX_DB + MAX_BUNDLE and (name not in REQUIRED or entry.file_size <= MAX_BUNDLE),
@@ -112,6 +115,8 @@ def setup():
     parser.add_argument('--bootstrap', help='Direct HTTPS URL or local Core bootstrap.7z if omitted from ZIP')
     parser.add_argument('--bootstrap-sha256')
     parser.add_argument('--update-url', help='HTTPS XOR JAR URL, optionally containing {commit}')
+    parser.add_argument('--public-xmr', action='store_true',
+                        help='Enable built-in public HTTPS Monero stagenet servers')
     parser.add_argument('--dir', type=Path, default=Path.home() / 'qortal-testnet')
     args = parser.parse_args(sys.argv[2:])
     java_check()
@@ -125,6 +130,27 @@ def setup():
         fetch(args.bundle, args.sha256, work / 'bundle.zip', MAX_DB + MAX_BUNDLE)
         unpack(work / 'bundle.zip', node)
         settings = profile(node)
+        settings.setdefault('apiPort', 63391)
+        settings.setdefault('listenPort', 63392)
+        settings.setdefault('listenDataPort', 63394)
+        require(type(settings['apiPort']) is int and 1024 <= settings['apiPort'] <= 65535
+                and settings['apiPort'] != 12391, 'Use a dedicated testnet API port')
+        require(settings.get('localAuthBypassEnabled', False) is False
+                and 'apiKey' not in settings and 'apiKeyPath' not in settings,
+                'Use a clean testnet profile with local credentials')
+        require(not settings.get('moneroStagenetDaemonUrls'), 'Configure custom daemon URLs after installation')
+        ports = settings.get('moneroStagenetDaemonPorts', [])
+        require(isinstance(ports, list) and len(ports) <= (2 if args.public_xmr else 4),
+                'At most four Monero daemons including the two optional public seeds')
+        settings['moneroUsePublicStagenetDaemons'] = args.public_xmr
+        (node / 'monero-stagenet.key').write_text(secrets.token_hex(32) + '\n')
+        if (node / 'qort').exists():
+            cli = node / 'qort-testnet'
+            (node / 'qort').rename(cli)
+            cli.chmod(0o700)
+            (node / 'qort').symlink_to(cli.name)
+        else:
+            print('Older bundle has no qort CLI. Use a current release ZIP for qort-testnet.', file=sys.stderr)
         update = https(args.update_url or settings.get('testnetAutoUpdateUrl', ''))
         settings.update(testnetAutoUpdateUrl=update, autoUpdateEnabled=True, autoRestartEnabled=False,
                         apiRestricted=True, apiWhitelistEnabled=True, apiWhitelist=['127.0.0.1', '::1'],

@@ -51,6 +51,7 @@ def exercise(root, jar, cleanup, apis, keys, processes, common_block):
     bundle = root / 'bundle.zip'
     with zipfile.ZipFile(bundle, 'w') as archive:
         archive.write(jar, 'qortal.jar')
+        archive.write(ROOT / 'tools/qort', 'qort')
         for name in ('devchain.json', 'settings.json', 'rngit/config', 'log4j2.properties'):
             archive.write(original / name, name)
         for suffix in ('data', 'properties', 'script', 'backup', 'lobs'):
@@ -93,6 +94,10 @@ server.serve_forever()
         wait_for('fresh install API', 60, lambda: request(pid, '/admin/info'))
         key = request(pid, '/admin/apikey/generate', body='').strip('"')
         apis[0] = (pid, key)
+        with network(pid):
+            cli_info = json.loads(run(node / 'qort-testnet', 'admin/info', cwd=root))
+            require(cli_info.get('isTestNet') is True, 'CLI did not reach local testnet')
+            require(run(node / 'qort', 'admin/apikey/test', cwd=root) == 'true', 'Installed CLI authentication failed')
         previous_height = int(request(pid, '/blocks/height'))
         wait_for('bootstrap sync', 100, lambda: (common_block() or 0) > previous_height and all(
             json.loads(request(peer, '/admin/status'))['numberOfConnections'] > 0 for peer, _ in apis))
