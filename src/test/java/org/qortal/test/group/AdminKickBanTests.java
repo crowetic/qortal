@@ -286,7 +286,7 @@ public class AdminKickBanTests extends Common {
 	/**
 	 * Test 6.10: Null-ownership group kick/ban requires group approval.
 	 * For decentralized groups (owned by null account), kick/ban operations need group approval.
-	 * 
+	 *
 	 * Note: This test is covered by existing group approval tests. The adminCanKickBan feature
 	 * primarily affects regular groups where non-owner admins can now kick/ban regular members.
 	 * Null-owned groups already require group approval for all admin operations, which is
@@ -304,7 +304,7 @@ public class AdminKickBanTests extends Common {
 			// We need to test at a height BEFORE adminCanKickBan
 			// The test chain starts at height 1, so we test at height 1 (before trigger at height 20)
 			int currentHeight = repository.getBlockRepository().getBlockchainHeight();
-			assertTrue("Test chain should start before adminCanKickBan height", 
+			assertTrue("Test chain should start before adminCanKickBan height",
 				currentHeight < ADMIN_CAN_KICK_BAN_HEIGHT);
 
 			// Create accounts

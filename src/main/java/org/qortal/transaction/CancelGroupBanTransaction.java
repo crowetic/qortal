@@ -99,7 +99,7 @@ public class CancelGroupBanTransaction extends Transaction {
 			// Owner and fellow-admin protections are enforced below.
 		}
 
-Account member = getMember();
+		Account member = getMember();
 
 		// Can't unban group owner
 		if (member.getAddress().equals(groupData.getOwner()))

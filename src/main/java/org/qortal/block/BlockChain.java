@@ -357,15 +357,15 @@ public class BlockChain {
 		}
 
         // Load in the default feature triggers
-  defaultFeatureTriggerHeight.put(FeatureTrigger.multipleNamesPerAccountHeight, 2206300L);
-  defaultFeatureTriggerHeight.put(FeatureTrigger.mintedBlocksAdjustmentRemovalHeight, 2206300L);
-  defaultFeatureTriggerHeight.put(FeatureTrigger.onlineAccountsSignatureV2Height, 9999999999999L);
-  defaultFeatureTriggerHeight.put(FeatureTrigger.assetOrderBoundsHeight, 9999999999999L);
-  // Carried-over configs (testnet, most test chains) omit this trigger. Default it to
-  // "never" so the pre-existing owner-only behaviour is preserved instead of the chain
-  // failing validation with a missing-feature-trigger error. Must fit in an int because
-  // getAdminCanKickBanHeight() reads it with intValue().
-  defaultFeatureTriggerHeight.put(FeatureTrigger.adminCanKickBan, (long) Integer.MAX_VALUE);
+		defaultFeatureTriggerHeight.put(FeatureTrigger.multipleNamesPerAccountHeight, 2206300L);
+		defaultFeatureTriggerHeight.put(FeatureTrigger.mintedBlocksAdjustmentRemovalHeight, 2206300L);
+		defaultFeatureTriggerHeight.put(FeatureTrigger.onlineAccountsSignatureV2Height, 9999999999999L);
+		defaultFeatureTriggerHeight.put(FeatureTrigger.assetOrderBoundsHeight, 9999999999999L);
+		// Carried-over configs (testnet, most test chains) omit this trigger. Default it to
+		// "never" so the pre-existing owner-only behaviour is preserved instead of the chain
+		// failing validation with a missing-feature-trigger error. Must fit in an int because
+		// getAdminCanKickBanHeight() reads it with intValue().
+		defaultFeatureTriggerHeight.put(FeatureTrigger.adminCanKickBan, (long) Integer.MAX_VALUE);
 
 		try  {
 			// Attempt to unmarshal JSON stream to BlockChain config
