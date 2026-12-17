@@ -408,6 +408,17 @@ public class HSQLDBATRepository implements ATRepository {
 	}
 
 	@Override
+	public byte[] getDeploymentSignature(String atAddress) throws DataException {
+		String sql = "SELECT signature FROM DeployATTransactions JOIN Transactions USING (signature) "
+				+ "WHERE AT_address = ? AND block_height > 0 LIMIT 1";
+		try (ResultSet rows = repository.checkedExecute(sql, atAddress)) {
+			return rows == null ? null : rows.getBytes(1);
+		} catch (SQLException e) {
+			throw new DataException("Unable to fetch deployment signature", e);
+		}
+	}
+
+	@Override
 	public Integer getATCreationBlockHeight(String atAddress) throws DataException {
 		String sql = "SELECT block_height "
 				+ "FROM DeployATTransactions "

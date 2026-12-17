@@ -61,6 +61,9 @@ public interface ATRepository {
 	/** Returns creation block height given AT's address or null if not found */
 	public Integer getATCreationBlockHeight(String atAddress) throws DataException;
 
+	/** Confirmed deployment only, excluding any pending replacement after an orphan. */
+	byte[] getDeploymentSignature(String atAddress) throws DataException;
+
 	/** Saves ATData into repository */
 	public void save(ATData atData) throws DataException;
 

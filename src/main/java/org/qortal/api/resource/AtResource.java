@@ -27,6 +27,7 @@ import org.qortal.account.Account;
 import org.qortal.asset.Asset;
 import org.qortal.crypto.Crypto;
 import org.json.JSONObject;
+import org.qortal.controller.tradebot.MoneroOrderBook;
 import java.util.HexFormat;
 import org.qortal.data.at.ATDataDisplayDetail;
 import org.qortal.data.at.ATStateData;
@@ -62,15 +63,34 @@ public class AtResource {
 	@Context
 	HttpServletRequest request;
 
+	private void requireXmrTestnet() {
+		if (!Settings.getInstance().isTestNet() || !BlockChain.getInstance().isTestChain()
+				|| BlockChain.getInstance().getAtValidateHeight() != Integer.MAX_VALUE)
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+	}
+
+	@GET
+	@Path("/xmr/orders")
+	@Produces(MediaType.APPLICATION_JSON)
+	@Operation(summary = "Confirmed, unfilled QORT sell orders on the open XMR test chain")
+	public String xmrOrders(@QueryParam("offset") @DefaultValue("0") int offset) {
+		requireXmrTestnet();
+		if (offset < 0 || offset > 1000000)
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+		try (Repository repo = RepositoryManager.getRepository()) {
+			return MoneroOrderBook.page(repo, offset).toString();
+		} catch (DataException e) {
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
+		}
+	}
+
 	/** Public chain evidence only. Never accept a private wallet key or spend share here. */
 	@GET
 	@Path("/xmr/{signature}")
 	@Produces(MediaType.APPLICATION_JSON)
 	@Operation(summary = "Inspect a confirmed matched XMR deployment on the open trading test chain")
 	public String xmrTestnetState(@PathParam("signature") String signature) {
-		if (!Settings.getInstance().isTestNet() || !BlockChain.getInstance().isTestChain()
-				|| BlockChain.getInstance().getAtValidateHeight() != Integer.MAX_VALUE)
-			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+		requireXmrTestnet();
 		byte[] id;
 		try {
 			if (signature == null || signature.length() < 64 || signature.length() > 88)
@@ -86,8 +106,12 @@ public class AtResource {
 					|| deploy.getBlockHeight() == null || deploy.getBlockHeight() < 1 || deploy.getAssetId() != 0)
 				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.TRANSACTION_UNKNOWN);
 			String seller = Crypto.toAddress(deploy.getCreatorPublicKey());
-			if (!MoneroTestnetAt.isProgram(deploy.getCreationBytes(), seller))
+			if (!MoneroTestnetAt.isProgram(deploy.getCreationBytes(), seller)) {
+				var order = MoneroOrderBook.describe(repo, deploy, true);
+				if (order != null)
+					return order.toString();
 				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+			}
 			DeployAtTransaction.ensureATAddress(deploy);
 			String address = deploy.getAtAddress();
 			ATData at = repo.getATRepository().fromATAddress(address);
