@@ -77,9 +77,13 @@ public class MoneroOfferTests extends Common {
 	}
 
 	private void send(PrivateKeyAccount user, byte[] data) throws Exception {
+		sendTo(user, escrow, data);
+	}
+
+	private void sendTo(PrivateKeyAccount user, Account recipient, byte[] data) throws Exception {
 		var base = new BaseTransactionData(System.currentTimeMillis(), Group.NO_GROUP, user.getLastReference(),
 				user.getPublicKey(), null, null);
-		var message = new MessageTransactionData(base, 4, 0, escrow.getAddress(), 0, null, data, false, false);
+		var message = new MessageTransactionData(base, 4, 0, recipient.getAddress(), 0, null, data, false, false);
 		message.setFee(new MessageTransaction(repo, message).calcRecommendedFee());
 		TransactionUtils.signAndMint(repo, message, user);
 		BlockUtils.mintBlock(repo);
@@ -305,6 +309,204 @@ public class MoneroOfferTests extends Common {
 		send(buyer, revealed);
 		assertEquals(REFUNDED, read(state()).mode());
 		assertSellerRefund();
+	}
+
+	private void deploySleepingOffer() throws Exception {
+		byte[] candidate = sleepingOffer(seller.getAddress(), price, 50_000_000_000L, DEADLINE);
+		assertNull("Candidate must stay outside the advertised market", offerTerms(candidate, seller.getAddress()));
+		escrow = AtUtils.doDeployAT(repo, seller, candidate, price + 10_000_000L).getATAccount();
+		BlockUtils.mintBlock(repo); // Initialize and park on the first wait.
+		assertEquals(OFFERING, read(state()).mode());
+	}
+
+	private boolean scheduled(Account account, int height) throws Exception {
+		return repo.getATRepository().getATsForExecution(height).stream()
+				.anyMatch(at -> account.getAddress().equals(at.getATAddress()));
+	}
+
+	private void idle(Account account, int blocks) throws Exception {
+		var ats = repo.getATRepository();
+		String address = account.getAddress();
+		long balance = account.getConfirmedBalance(Asset.QORT);
+		int head = ats.getLatestATState(address).getHeight();
+		assertTrue(ats.fromATAddress(address).getIsSleeping());
+		assertNotNull(ats.fromATAddress(address).getSleepUntilMessageTimestamp());
+		for (int i = 0; i < blocks; ++i) {
+			int next = repo.getBlockRepository().getBlockchainHeight() + 1;
+			assertFalse("Idle AT scheduled at " + next, scheduled(account, next));
+			BlockUtils.mintBlock(repo);
+			assertNull("Unexpected idle receipt", ats.getATStateAtHeight(address, next));
+		}
+		assertEquals(head, (int) ats.getLatestATState(address).getHeight());
+		assertEquals(balance, account.getConfirmedBalance(Asset.QORT));
+	}
+
+	@Test
+	public void inactiveOfferSkipsBlocksAndWakesExactlyAtDeadlineEvenAfterOrphan() throws Exception {
+		Account polling = escrow;
+		deploySleepingOffer();
+		int start = repo.getBlockRepository().getBlockchainHeight();
+		assertTrue(DEADLINE - 1 - start > 0);
+		idle(escrow, DEADLINE - 1 - start);
+		for (int h = start + 1; h < DEADLINE; h++) {
+			var control = repo.getATRepository().getATStateAtHeight(polling.getAddress(), h);
+			assertNotNull(control);
+			assertTrue("V3 polling control must have paid execution fees", control.getFees() > 0);
+		}
+		for (int pass = 0; pass < 2; pass++) {
+			assertTrue(scheduled(escrow, DEADLINE));
+			BlockUtils.mintBlock(repo);
+			assertEquals(CANCELLED, read(state()).mode());
+			assertSellerRefund();
+			if (pass == 0) {
+				BlockUtils.orphanLastBlock(repo);
+				assertEquals(OFFERING, read(state()).mode());
+				assertEquals(Integer.valueOf(DEADLINE), repo.getATRepository().fromATAddress(escrow.getAddress()).getSleepUntilHeight());
+			}
+		}
+	}
+
+	@Test
+	public void sleepingOfferDrainsNoiseAndParksBetweenEachTradePhase() throws Exception {
+		deploySleepingOffer();
+		send(buyer, selection);
+		assertEquals(OFFERING, read(state()).mode());
+		idle(escrow, 1);
+		send(seller, selection);
+		assertEquals(RESERVED, read(state()).mode());
+		assertArrayEquals(Arrays.copyOf(selection, 128), binding(state()));
+		idle(escrow, 2);
+		arm();
+		idle(escrow, 2);
+		send(seller, Crypto.digest(refund));
+		assertEquals(READY, read(state()).mode());
+		idle(escrow, 2);
+		send(buyer, claim);
+		assertEquals(PAID, read(state()).mode());
+		assertEquals(price, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(),
+				repo.getBlockRepository().getBlockchainHeight()));
+	}
+
+	@Test
+	public void deadlineTakesPriorityWhenActivationAndTimerWakeTogether() throws Exception {
+		deploySleepingOffer();
+		send(seller, selection);
+		assertEquals(RESERVED, read(state()).mode());
+		idle(escrow, DEADLINE - 2 - repo.getBlockRepository().getBlockchainHeight());
+		send(seller, activation()); // Included at H-1, first visible to the VM at H.
+		assertEquals(DEADLINE, repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(EXPIRED, read(state()).mode());
+		assertSellerRefund();
+	}
+
+	@Test
+	public void sleepingActivationSurvivesDeadlineUntilRefundWitnessArrives() throws Exception {
+		deploySleepingOffer();
+		send(seller, selection);
+		arm();
+		idle(escrow, DEADLINE + 1 - repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(LOCKED, read(state()).mode());
+		send(buyer, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+	}
+
+	@Test
+	public void sleepingRelayIgnoresEarlyTrafficAndWakesTheSleepingEscrow() throws Exception {
+		deploySleepingOffer();
+		bindTestShares();
+		Account relay = deployRelay(refund);
+		BlockUtils.mintBlock(repo);
+		idle(relay, 1);
+		sendTo(buyer, relay, new byte[1]);
+		idle(relay, 2);
+		assertEquals(LOCKED, read(state()).mode());
+		checkRelay(relay, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+	}
+
+	// A commitment to a transition is public data. Test it as an additional
+	// decryption input, not as a certificate that the block is final.
+	private byte[] transition(byte[] parent, byte[] before, int height, byte[] after) throws Exception {
+		byte[] code = repo.getATRepository().fromATAddress(escrow.getAddress()).getCodeHash();
+		return Crypto.digest(ByteBuffer.allocate(32 * 4 + 4).put(Crypto.digest(parent))
+				.put(code).put(before).putInt(height).put(after).array());
+	}
+
+	@Test
+	public void transitionDigestCanBeReplayedBeforeExpiryBlockExists() throws Exception {
+		deploySleepingOffer();
+		send(seller, selection);
+		idle(escrow, DEADLINE - 1 - repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(RESERVED, read(state()).mode());
+		var tip = repo.getBlockRepository().getLastBlock();
+		byte[] before = Crypto.digest(state());
+		// Execute the candidate twice from public parent data, without minting
+		// or saving either result. Give the sender an ideal preview at H-1.
+		byte[] expected = previewExpiry(tip.getTimestamp() + 1);
+		byte[] token = transition(tip.getSignature(), before, DEADLINE, expected);
+		byte[] envelope = seal(buyer.getPublicKey(), refund, token);
+		byte[] predicted = previewExpiry(tip.getTimestamp() + 60_000);
+		byte[] early = transition(tip.getSignature(), before, DEADLINE, predicted);
+		assertArrayEquals(refund, unseal(buyer, envelope, early));
+		assertEquals(DEADLINE - 1, repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(RESERVED, read(state()).mode());
+		assertNull(repo.getATRepository().getATStateAtHeight(escrow.getAddress(), DEADLINE));
+		BlockUtils.mintBlock(repo);
+		assertEquals(EXPIRED, read(state()).mode());
+		assertArrayEquals(expected, Crypto.digest(state()));
+		assertSellerRefund();
+	}
+
+	private byte[] previewExpiry(long timestamp) throws Exception {
+		var preview = new org.qortal.at.AT(repo, repo.getATRepository().fromATAddress(escrow.getAddress()));
+		preview.run(DEADLINE, timestamp);
+		var result = preview.getATStateData();
+		assertEquals(EXPIRED, read(result.getStateData()).mode());
+		return result.getStateHash();
+	}
+
+	@Test
+	public void blockSpecificDecryptionInputSurvivesLossOfItsPayout() throws Exception {
+		deploySleepingOffer();
+		bindTestShares();
+		send(seller, Crypto.digest(refund));
+		assertEquals(READY, read(state()).mode());
+		byte[] before = Crypto.digest(state());
+		send(buyer, claim);
+		assertEquals(PAID, read(state()).mode());
+		var payout = repo.getBlockRepository().getLastBlock();
+		assertEquals(price, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(), payout.getHeight()));
+		byte[] receipt = transition(payout.getReference(), before, payout.getHeight(), Crypto.digest(state()));
+		byte[] token = blockToken(receipt, payout.getSignature());
+
+		// Deliberately grant the sender the actual signed block. This isolates
+		// rollback safety and does not solve how to encrypt before funding.
+		byte[] payload = new byte[32];
+		new SecureRandom().nextBytes(payload);
+		byte[] envelope = seal(seller.getPublicKey(), payload, token);
+		BlockUtils.orphanBlocks(repo, 2);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		assertEquals(READY, read(state()).mode());
+		idle(escrow, DEADLINE - repo.getBlockRepository().getBlockchainHeight());
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+		var replacement = repo.getBlockRepository().fromHeight(payout.getHeight());
+		// Old signature rules can give two empty blocks with different
+		// parents the same signature. Compare the actual transition records.
+		assertFalse(Arrays.equals(payout.getReference(), replacement.getReference()));
+		assertNull(repo.getATRepository().getATStateAtHeight(escrow.getAddress(), payout.getHeight()));
+		var returned = repo.getBlockRepository().getLastBlock();
+		byte[] refundReceipt = transition(returned.getReference(), before, returned.getHeight(), Crypto.digest(state()));
+		byte[] refundToken = blockToken(refundReceipt, returned.getSignature());
+		assertThrows(AEADBadTagException.class, () -> unseal(seller, envelope, refundToken));
+		assertArrayEquals(payload, unseal(seller, envelope, blockToken(receipt, payout.getSignature())));
+	}
+
+	private static byte[] blockToken(byte[] receipt, byte[] signature) {
+		return Crypto.digest(ByteBuffer.allocate(receipt.length + signature.length).put(receipt).put(signature).array());
 	}
 
 	// Model Hub's disposable spend shares. The fixture uses a synthetic address

@@ -34,6 +34,12 @@ public final class MoneroTestnetAt {
 	private static final int SENDER_PTR = 25, DATA_PTR = 26, CLAIM_PTR = 27, REFUND_PTR = 28, BUYER_PTR = 29;
 	private static final int SENDER = 30, DATA = 34, TXID = 38, MODE = 42, CURSOR = 43, NOW = 44, TEMP = 45;
 
+	private static final int WAKE_HEIGHT = TEMP + 1;
+
+	private enum Program {
+		MATCHED, OFFER_V2, OFFER_V3, SLEEPING
+	}
+
 	public record State(int mode, byte[] txid, byte[] witness) {}
 
 	static boolean matches(byte[] state, TradeBotData row, boolean seller) {
@@ -100,7 +106,7 @@ public final class MoneroTestnetAt {
 				|| claim.length != 32 || refund.length != 32 || joint.length != 32 || Arrays.equals(claim, refund)
 				|| qort <= 0 || xmr <= 0 || deadline < 4)
 			throw new IllegalArgumentException("Invalid matched trade");
-		return assemble(seller, buyer, claim, refund, joint, qort, xmr, deadline, false);
+		return assemble(seller, buyer, claim, refund, joint, qort, xmr, deadline, Program.MATCHED);
 	}
 
 	public static byte[] offer(String seller, long qort, long xmr, int deadline) throws Exception {
@@ -108,10 +114,19 @@ public final class MoneroTestnetAt {
 	}
 
 	static byte[] offer(String seller, long qort, long xmr, int deadline, boolean reserve) throws Exception {
+		return offer(seller, qort, xmr, deadline, reserve ? Program.OFFER_V3 : Program.OFFER_V2);
+	}
+
+	/** Offline candidate only. Excluded from order discovery and offerTerms until wallet support and recovery are ready. */
+	static byte[] sleepingOffer(String seller, long qort, long xmr, int deadline) throws Exception {
+		return offer(seller, qort, xmr, deadline, Program.SLEEPING);
+	}
+
+	private static byte[] offer(String seller, long qort, long xmr, int deadline, Program variant) throws Exception {
 		if (!Crypto.isValidAddress(seller) || !seller.startsWith("Q") || deadline < 4
 				|| qort < 1 || qort > 100_000_000L || xmr <= 10_000_000_000L || xmr > 1_000_000_000_000L)
 			throw new IllegalArgumentException("Invalid XMR offer");
-		return assemble(seller, null, new byte[32], new byte[32], new byte[32], qort, xmr, deadline, reserve);
+		return assemble(seller, null, new byte[32], new byte[32], new byte[32], qort, xmr, deadline, variant);
 	}
 
 	public record Terms(long qort, long xmr, int deadline, int market) {}
@@ -135,8 +150,11 @@ public final class MoneroTestnetAt {
 	}
 
 	private static byte[] assemble(String seller, String buyer, byte[] claim, byte[] refund, byte[] joint,
-			long qort, long xmr, int deadline, boolean reserve) throws Exception {
-		ByteBuffer data = ByteBuffer.allocate(8 * (TEMP + 1));
+			long qort, long xmr, int deadline, Program variant) throws Exception {
+		int words = variant == Program.SLEEPING ? WAKE_HEIGHT + 1 : TEMP + 1;
+		ByteBuffer data = ByteBuffer.allocate(8 * words);
+		if (variant == Program.SLEEPING)
+			data.putLong(WAKE_HEIGHT * 8, deadline); // Scheduler uses the candidate height, not the parent timestamp.
 		data.position(SELLER * 8).put(Arrays.copyOf(Base58.decode(seller), 32));
 		if (buyer != null)
 			data.position(BUYER * 8).put(Arrays.copyOf(Base58.decode(buyer), 32));
@@ -149,18 +167,20 @@ public final class MoneroTestnetAt {
 				.putLong(API.ATTransactionType.MESSAGE.value).putLong(32)
 				.putLong(SENDER).putLong(DATA).putLong(CLAIM_HASH).putLong(REFUND_HASH).putLong(BUYER);
 
-		return MachineState.toCreationBytes((short) 2, program(buyer == null, reserve), data.array(), (short) 0, (short) 0, 0L);
+		return MachineState.toCreationBytes((short) 2, program(variant), data.array(), (short) 0, (short) 0, 0L);
 	}
 
 	public static byte[] offerCodeHash() {
 		try {
-			return Crypto.digest(program(true, true));
+			return Crypto.digest(program(Program.OFFER_V3));
 		} catch (Exception e) {
 			throw new IllegalStateException(e);
 		}
 	}
 
-	private static byte[] program(boolean open, boolean reserve) throws Exception {
+	private static byte[] program(Program variant) throws Exception {
+		boolean sleeping = variant == Program.SLEEPING;
+		boolean reserve = sleeping || variant == Program.OFFER_V3;
 		ByteBuffer code = ByteBuffer.allocate(1024);
 		Integer check = null, before = null, ready = null, authorize = null;
 		int claimStart = 0;
@@ -168,16 +188,17 @@ public final class MoneroTestnetAt {
 		for (int pass = 0; pass < 2; ++pass) {
 			code.clear();
 			code.put(EXT_FUN_RET.compile(GET_CREATION_TIMESTAMP, CURSOR));
-			if (open)
-				offerLoop(code, reserve);
+			if (variant != Program.MATCHED)
+				offerLoop(code, reserve, sleeping);
 			if (reserve)
-				reservationLoop(code);
+				reservationLoop(code, sleeping);
 			code.put(SET_PCS.compile());
 			int next = code.position();
 			code.put(EXT_FUN_DAT.compile(PUT_TX_AFTER_TIMESTAMP_INTO_A, CURSOR));
 			code.put(EXT_FUN_RET.compile(CHECK_A_IS_ZERO, TEMP));
 			code.put(BZR_DAT.compile(TEMP, calcOffset(code, check)));
-			code.put(STP_IMD.compile());
+			// An activated trade cannot expire without a witness. Only a new transaction can advance it.
+			awaitInput(code, sleeping, false, next);
 			check = code.position();
 			code.put(EXT_FUN_RET.compile(GET_TIMESTAMP_FROM_TX_IN_A, CURSOR));
 			code.put(EXT_FUN_RET.compile(GET_TYPE_FROM_TX_IN_A, TEMP));
@@ -230,9 +251,23 @@ public final class MoneroTestnetAt {
 		return Arrays.copyOf(code.array(), code.position());
 	}
 
+	// Sleep only after draining the inbox. Resume at the phase's deadline check
+	// or scan, never fall through with an empty transaction register.
+	private static void awaitInput(ByteBuffer code, boolean sleeping, boolean expire, int resume) throws Exception {
+		if (!sleeping) {
+			code.put(STP_IMD.compile()); // Preserve every byte of deployed programs.
+			return;
+		}
+		if (expire)
+			code.put(EXT_FUN_DAT_2.compile(QortalFunctionCode.SLEEP_UNTIL_MESSAGE_OR_HEIGHT.value, CURSOR, WAKE_HEIGHT));
+		else
+			code.put(EXT_FUN_DAT.compile(QortalFunctionCode.SLEEP_UNTIL_MESSAGE.value, CURSOR));
+		code.put(JMP_ADR.compile(resume));
+	}
+
 	// No buyer funds exist in OFFERING. Expiry returns escrow even if the
 	// seller is offline. After activation only the witnessed refund is valid.
-	private static void offerLoop(ByteBuffer code, boolean reserve) throws Exception {
+	private static void offerLoop(ByteBuffer code, boolean reserve, boolean sleeping) throws Exception {
 		int start = code.position();
 		Integer active = null, seen = null, skip = null, bind = null, cancel = null, sizeCheck = null;
 		for (int pass = 0; pass < 2; ++pass) {
@@ -248,7 +283,7 @@ public final class MoneroTestnetAt {
 			code.put(EXT_FUN_DAT.compile(PUT_TX_AFTER_TIMESTAMP_INTO_A, CURSOR));
 			code.put(EXT_FUN_RET.compile(CHECK_A_IS_ZERO, TEMP));
 			code.put(BZR_DAT.compile(TEMP, calcOffset(code, seen)));
-			code.put(STP_IMD.compile());
+			awaitInput(code, sleeping, true, tick);
 			seen = code.position();
 			code.put(EXT_FUN_RET.compile(GET_TIMESTAMP_FROM_TX_IN_A, CURSOR));
 			code.put(EXT_FUN_RET.compile(GET_TYPE_FROM_TX_IN_A, TEMP));
@@ -269,7 +304,11 @@ public final class MoneroTestnetAt {
 			// Copy the selected address and the three commitments. The trailing
 			// signed description is independently checked by both Hub wallets.
 			for (int i = 0; i < 4; i++) {
-				code.put(SET_VAL.compile(TEMP, 32L * i));
+				// Shorter offset instructions keep the new program within the 1024-byte CIYAM code limit.
+				if (sleeping)
+					code.put(i == 0 ? CLR_DAT.compile(TEMP) : ADD_DAT.compile(TEMP, SIZE));
+				else
+					code.put(SET_VAL.compile(TEMP, 32L * i));
 				code.put(EXT_FUN_DAT.compile(QortalFunctionCode.PUT_PARTIAL_MESSAGE_FROM_TX_IN_A_INTO_B.value, TEMP));
 				code.put(SET_VAL.compile(NOW, (long) BUYER + 4L * i));
 				code.put(EXT_FUN_DAT.compile(GET_B_IND, NOW));
@@ -283,7 +322,7 @@ public final class MoneroTestnetAt {
 	 * deposit. Expire without publishing either spend share, even with both wallets down.
 	 * Never apply this rule after arming: a missing receipt is not evidence of no deposit.
 	 */
-	private static void reservationLoop(ByteBuffer code) throws Exception {
+	private static void reservationLoop(ByteBuffer code, boolean sleeping) throws Exception {
 		int start = code.position();
 		Integer active = null, seen = null, skip = null, arm = 0;
 		for (int pass = 0; pass < 2; ++pass) {
@@ -298,7 +337,7 @@ public final class MoneroTestnetAt {
 			code.put(EXT_FUN_DAT.compile(PUT_TX_AFTER_TIMESTAMP_INTO_A, CURSOR));
 			code.put(EXT_FUN_RET.compile(CHECK_A_IS_ZERO, TEMP));
 			code.put(BZR_DAT.compile(TEMP, calcOffset(code, seen)));
-			code.put(STP_IMD.compile());
+			awaitInput(code, sleeping, true, tick);
 			seen = code.position();
 			code.put(EXT_FUN_RET.compile(GET_TIMESTAMP_FROM_TX_IN_A, CURSOR));
 			code.put(EXT_FUN_RET.compile(GET_TYPE_FROM_TX_IN_A, TEMP));
