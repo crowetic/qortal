@@ -43,7 +43,7 @@ public class IntegratedPerformanceMigrationTests {
                     + "X'04',X'05',200,X'06',10000,-1,'acknowledged-funding-id')");
             c.commit();
             HSQLDBDatabaseUpdates.updateDatabase(c);
-            assertEquals(57,HSQLDBDatabaseUpdates.fetchDatabaseVersion(c));
+            assertEquals(59,HSQLDBDatabaseUpdates.fetchDatabaseVersion(c));
             HSQLDBDatabaseUpdates.updateDatabase(c); // reopening must be idempotent
             try (ResultSet r = s.executeQuery("SELECT funding_fee,funding_output_index,funding_txid,receiving_account_info FROM TradeBotStates")) {
                 assertTrue(r.next()); assertEquals(10000,r.getLong(1)); assertEquals(-1,r.getInt(2));

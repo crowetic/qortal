@@ -18,7 +18,7 @@ public class HSQLDBCreateGroupTransactionRepository extends HSQLDBTransactionRep
 	}
 
 	TransactionData fromBase(BaseTransactionData baseTransactionData) throws DataException {
-		String sql = "SELECT group_name, description, is_open, approval_threshold, min_block_delay, max_block_delay, group_id, reduced_group_name "
+		String sql = "SELECT group_name, description, is_open, approval_threshold, min_block_delay, max_block_delay, group_id, reduced_group_name, join_fee "
 				+ "FROM CreateGroupTransactions WHERE signature = ?";
 
 		try (ResultSet resultSet = this.repository.checkedExecute(sql, baseTransactionData.getSignature())) {
@@ -39,9 +39,10 @@ public class HSQLDBCreateGroupTransactionRepository extends HSQLDBTransactionRep
 				groupId = null;
 
 			String reducedGroupName = resultSet.getString(8);
+			long joinFee = resultSet.getLong(9);
 
 			return new CreateGroupTransactionData(baseTransactionData, groupName, description, isOpen, approvalThreshold,
-					minBlockDelay, maxBlockDelay, groupId, reducedGroupName);
+					minBlockDelay, maxBlockDelay, joinFee, groupId, reducedGroupName);
 		} catch (SQLException e) {
 			throw new DataException("Unable to fetch create group transaction from repository", e);
 		}
@@ -58,7 +59,8 @@ public class HSQLDBCreateGroupTransactionRepository extends HSQLDBTransactionRep
 				.bind("description", createGroupTransactionData.getDescription()).bind("is_open", createGroupTransactionData.isOpen())
 				.bind("approval_threshold", createGroupTransactionData.getApprovalThreshold().value)
 				.bind("min_block_delay", createGroupTransactionData.getMinimumBlockDelay())
-				.bind("max_block_delay", createGroupTransactionData.getMaximumBlockDelay()).bind("group_id", createGroupTransactionData.getGroupId());
+				.bind("max_block_delay", createGroupTransactionData.getMaximumBlockDelay()).bind("group_id", createGroupTransactionData.getGroupId())
+				.bind("join_fee", createGroupTransactionData.getJoinFee());
 
 		try {
 			saveHelper.execute(this.repository);
