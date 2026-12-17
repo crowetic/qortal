@@ -116,6 +116,14 @@ def profile(node):
     return settings
 
 
+def check_seeds(settings):
+    peers = settings.get('fixedNetwork')
+    require(isinstance(peers, list) and peers and all(
+        isinstance(peer, str) and re.fullmatch(r'(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\]):[0-9]{1,5}', peer)
+        and 0 < int(peer.rsplit(':', 1)[1]) <= 65535 for peer in peers),
+        'Genesis sync requires explicit testnet peers with ports')
+
+
 def java_check():
     version = subprocess.run(['java', '-version'], capture_output=True, text=True, check=True)
     match = re.search(r'version "(\d+)', version.stderr)
@@ -131,6 +139,8 @@ def setup():
     parser.add_argument('--sha256', required=True, help='Release ZIP digest from a trusted developer')
     parser.add_argument('--bootstrap', help='Direct HTTPS URL or local Core bootstrap.7z if omitted from ZIP')
     parser.add_argument('--bootstrap-sha256')
+    parser.add_argument('--from-genesis', action='store_true',
+                        help='Sync the entire chain from testnet peers without a database snapshot')
     parser.add_argument('--update-url', help='HTTPS XOR JAR URL, optionally containing {commit}')
     parser.add_argument('--public-xmr', action='store_true',
                         help='Enable built-in public HTTPS Monero stagenet servers')
@@ -185,13 +195,15 @@ def setup():
         update = https(args.update_url or settings.get('testnetAutoUpdateUrl', ''))
         settings.update(testnetAutoUpdateUrl=update, autoUpdateEnabled=True, autoRestartEnabled=False,
                         apiRestricted=True, apiWhitelistEnabled=True, apiWhitelist=['127.0.0.1', '::1'],
-                        uPnPEnabled=False)
+                        testnetApiLoopbackOnly=True, testnetAcceptInboundPeers=False, uPnPEnabled=False)
         (node / 'settings.json').write_text(json.dumps(settings, indent=2) + '\n')
         with zipfile.ZipFile(node / JAR) as jar:
             require('org/qortal/controller/TestnetAutoUpdate.class' in jar.namelist(), 'Missing testnet updater')
         boot = node / 'bootstrap'
-        require(boot.exists() or args.bootstrap,
-                'Bundle lacks a bootstrap. Supply --bootstrap-sha256 with --share or a separate --bootstrap file.')
+        require(not args.from_genesis or not (boot.exists() or args.bootstrap),
+                'Choose either a bootstrap or --from-genesis')
+        require(args.from_genesis or boot.exists() or args.bootstrap,
+                'Bundle lacks a bootstrap. Supply --bootstrap-sha256 with --share or use --from-genesis.')
         if args.bootstrap:
             require(not boot.exists() and args.bootstrap_sha256, 'Supply one bootstrap and its trusted digest')
             archive = work / 'bootstrap.7z'
@@ -218,9 +230,13 @@ def setup():
                 with path.open('xb') as output:
                     subprocess.run(['7z', 'x', '-so', str(archive), original], stdout=output, check=True)
                     require(output.tell() == int(fields['Size']), 'Bootstrap size mismatch')
-        for name in ('blockchain.script', 'blockchain.properties'):
-            require((boot / name).is_file() and (boot / name).stat().st_size, 'Missing bootstrap database')
-        boot.rename(node / 'db-devnet')
+        if args.from_genesis:
+            check_seeds(settings)
+            (node / '.sync-from-genesis').touch(mode=0o600)
+        else:
+            for name in ('blockchain.script', 'blockchain.properties'):
+                require((boot / name).is_file() and (boot / name).stat().st_size, 'Missing bootstrap database')
+            boot.rename(node / 'db-devnet')
         start = node / 'start-testnet.sh'
         shutil.copyfile(SCRIPT, start)
         start.chmod(0o700)
@@ -276,8 +292,13 @@ def start():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if (PREVIOUS / 'applying').exists():
         restore()
-    profile(Path('.'))
-    require(Path('db-devnet/blockchain.properties').is_file(), 'Missing testnet database')
+    settings = profile(Path('.'))
+    marker = Path('.sync-from-genesis')
+    if Path('db-devnet/blockchain.properties').is_file():
+        marker.unlink(missing_ok=True)
+    else:
+        check_seeds(settings)
+        require(marker.is_file() and not os.path.lexists('db-devnet'), 'Missing or incomplete testnet database')
     command = ['java', '-Dqortal.testnetLauncher=true', '-Djava.awt.headless=true',
                '-Dlog4j2.configurationFile=log4j2.properties', '--add-opens=java.base/java.lang=ALL-UNNAMED',
                '--add-opens=java.base/java.net=ALL-UNNAMED', '-jar', str(JAR), 'settings.json']

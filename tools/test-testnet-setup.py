@@ -44,6 +44,26 @@ class SetupTests(unittest.TestCase):
                                '--sha256', digest or hashlib.sha256(self.bundle.read_bytes()).hexdigest(),
                                *args], capture_output=True, text=True)
 
+    def test_genesis_requires_explicit_choice_and_no_snapshot(self):
+        self.assertNotEqual(0, self.install('--from-genesis').returncode)
+        del self.files['bootstrap/blockchain.script'], self.files['bootstrap/blockchain.properties']
+        self.assertNotEqual(0, self.install().returncode)
+        self.assertNotEqual(0, self.install('--from-genesis', '--bootstrap', self.bundle,
+                                           '--bootstrap-sha256', 'a' * 64).returncode)
+        self.assertNotEqual(0, self.install('--from-genesis').returncode)
+        profile = json.loads(self.files['settings.json'])
+        for seeds in ([], [''], ['example.org:99999'], ['example.org']):
+            self.files['settings.json'] = json.dumps(dict(profile, fixedNetwork=seeds))
+            self.assertNotEqual(0, self.install('--from-genesis').returncode)
+        self.files['settings.json'] = json.dumps(dict(profile, fixedNetwork=['192.0.2.1:63392']))
+        result = self.install('--from-genesis')
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue((self.node / '.sync-from-genesis').is_file())
+        self.assertFalse((self.node / 'db-devnet').exists())
+        settings = json.loads((self.node / 'settings.json').read_text())
+        self.assertTrue(settings['testnetApiLoopbackOnly'])
+        self.assertFalse(settings['testnetAcceptInboundPeers'])
+
     def test_installs_once(self):
         result = self.install()
         self.assertEqual(0, result.returncode, result.stderr)
