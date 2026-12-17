@@ -6,6 +6,7 @@ import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
 import java.util.concurrent.Executors;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -13,6 +14,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.qortal.crosschain.monero.MoneroWalletRpc.Operation;
+import org.qortal.crypto.Crypto;
 
 /**
  * Test-only loopback adapter. Run inside the verifier's isolated network namespace.
@@ -26,6 +28,8 @@ public final class MoneroRegtestBridge {
 	private final int port;
 	private String token;
 	private boolean loseReply = true;
+	private String sweepDigest;
+	private boolean retried;
 	private String firstRelay;
 
 	MoneroRegtestBridge(int port) {
@@ -89,11 +93,16 @@ public final class MoneroRegtestBridge {
 					String signed = JSON.readTree(body).get("tx_as_hex").textValue();
 					if (firstRelay == null)
 						firstRelay = signed;
-					else if (loseReply || !signed.equals(firstRelay)) {
+					else if (retried && sweepDigest != null && sweepDigest.equals(
+							HexFormat.of().formatHex(Crypto.digest(HexFormat.of().parseHex(signed))))) {
+						sweepDigest = null;
+						System.out.println("MATCHED_SWEEP");
+					} else if (loseReply || !signed.equals(firstRelay)) {
 						System.out.println("REJECTED_REPLAY");
 						exchange.sendResponseHeaders(409, -1);
 						return;
 					} else {
+						retried = true;
 						System.out.println("IDENTICAL_RETRY");
 					}
 				}
@@ -140,7 +149,15 @@ public final class MoneroRegtestBridge {
 					bridge.loseReply = false;
 					System.out.println("RECOVERED");
 				});
-				input.readLine();
+				// The driver may authorize one exact signed sweep after recovery.
+				String sweep = input.readLine();
+				if (sweep != null && sweep.matches("sweep [0-9a-f]{64}")) {
+					executor.execute(() -> {
+						bridge.sweepDigest = sweep.substring(6);
+						System.out.println("SWEEP_PINNED");
+					});
+					input.readLine();
+				}
 			}
 		} finally {
 			server.stop(0);

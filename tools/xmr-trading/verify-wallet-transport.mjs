@@ -206,7 +206,12 @@ try {
   assert(BigInt(status.unlockedBalanceAtomic) > 1000000000000n);
   console.log('Hub scanned private regtest funds through the Core adapter');
 
-  const payment = { recipient: receiver.address, amountAtomic: '100000000001', maxFeeAtomic: '10000000000' };
+  const scenario = process.env.XMR_SWAP_SCENARIO;
+  if (scenario) assert(authenticated, 'Swap exercises require XMR_VERIFY_CORE_TRANSPORT=1');
+  const swap = scenario ? await (await import('./regtest-swap.mjs')).startSwap({
+    scenario, core, hub, classpath, dir,
+  }) : undefined;
+  const payment = { recipient: swap?.address ?? receiver.address, amountAtomic: '100000000001', maxFeeAtomic: '10000000000' };
   const draft = await command('prepare', payment);
   assert.equal(draft.amountAtomic, payment.amountAtomic);
   assert(!('metadata' in draft || 'privateSpendKey' in draft));
@@ -243,17 +248,21 @@ try {
   for (const op of ['INFO', 'BLOCKS', 'OUTPUTS', 'RELAY', 'TRANSACTIONS']) assert(operations.has(op), op);
   const monero = require(sdk);
   if (authenticated) require(path.join(dir, 'monero-core-transport.js')).installCoreTransport(monero, session());
-  const wallet = await monero.createWalletFull({ networkType: monero.MoneroNetworkType.MAINNET,
-    regtest: true, privateSpendKey: receiver.privateSpendKey, restoreHeight: 0, proxyToWorker: false });
-  try {
-    await wallet.setDaemonConnection(endpoint, false);
-    await wallet.sync();
-    assert.equal(String(await wallet.getBalance()), payment.amountAtomic);
-  } finally {
-    await wallet.close();
+  if (swap) {
+    await swap.settle({ monero, endpoint, draft, payment, receiver, sender, bridge, events, waitFor, mine });
+  } else {
+    const wallet = await monero.createWalletFull({ networkType: monero.MoneroNetworkType.MAINNET,
+      regtest: true, privateSpendKey: receiver.privateSpendKey, restoreHeight: 0, proxyToWorker: false });
+    try {
+      await wallet.setDaemonConnection(endpoint, false);
+      await wallet.sync();
+      assert.equal(String(await wallet.getBalance()), payment.amountAtomic);
+    } finally {
+      await wallet.close();
+    }
+    console.log('Recovered the original payment after worker restart. Exact recipient balance:', payment.amountAtomic);
   }
   await waitFor(() => true);
-  console.log('Recovered the original payment after worker restart. Exact recipient balance:', payment.amountAtomic);
   console.log('Verified operations:', [...operations].sort().join(', '));
 } finally {
   if (worker) await worker.terminate();
