@@ -29,7 +29,7 @@ final class MoneroWalletRpc {
 			.build()).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
 	enum Operation {
-		INFO, VERSION, FORK, FEES, BACKLOG, HEADERS, BLOCKS, DISTRIBUTION, OUTPUTS, POOL, TRANSACTIONS, RELAY;
+		INFO, VERSION, FORK, FEES, BACKLOG, HEADERS, BLOCKS, HASHES, DISTRIBUTION, OUTPUTS, POOL, TRANSACTIONS, RELAY;
 
 		boolean isReadOnly() {
 			return this != RELAY;
@@ -44,6 +44,8 @@ final class MoneroWalletRpc {
 
 		require("POST".equals(method) && body.length > 0 && body.length <= MAX_REQUEST);
 		return switch (target) {
+			// wallet2 fast-forwards through hashes before a nonzero restore height.
+			case "/gethashes.bin" -> binary(body, Operation.HASHES);
 			case "/getblocks.bin" -> binary(body, Operation.BLOCKS);
 			case "/get_output_distribution.bin" -> binary(body, Operation.DISTRIBUTION);
 			case "/get_outs.bin" -> binary(body, Operation.OUTPUTS);

@@ -59,6 +59,10 @@ public class MoneroWalletRpcTests {
 	public void limitsBinaryRoutesAndPreservesBytes() {
 		byte[] payload = HexFormat.of().parseHex("01110101010102010100ff8081");
 		byte[] original = payload.clone();
+		assertEquals(Operation.HASHES, MoneroWalletRpc.classify("POST", "/gethashes.bin", payload));
+		assertThrows(IllegalArgumentException.class, () -> MoneroWalletRpc.classify("GET", "/gethashes.bin", payload));
+		assertThrows(IllegalArgumentException.class, () -> MoneroWalletRpc.classify("POST", "/gethashes", payload));
+		reject("/gethashes.bin", "{}");
 		assertEquals(Operation.BLOCKS, MoneroWalletRpc.classify("POST", "/getblocks.bin", payload));
 		assertEquals(Operation.OUTPUTS, MoneroWalletRpc.classify("POST", "/get_outs.bin", payload));
 		assertEquals(Operation.DISTRIBUTION, MoneroWalletRpc.classify("POST", "/get_output_distribution.bin", payload));
@@ -67,6 +71,7 @@ public class MoneroWalletRpcTests {
 		reject("/getblocks.bin", "{}");
 		byte[] huge = new byte[MoneroWalletRpc.MAX_REQUEST + 1];
 		System.arraycopy(payload, 0, huge, 0, payload.length);
+		assertThrows(IllegalArgumentException.class, () -> MoneroWalletRpc.classify("POST", "/gethashes.bin", huge));
 		assertThrows(IllegalArgumentException.class, () -> MoneroWalletRpc.classify("POST", "/getblocks.bin", huge));
 	}
 

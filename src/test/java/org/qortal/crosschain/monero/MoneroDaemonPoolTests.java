@@ -133,6 +133,17 @@ public class MoneroDaemonPoolTests {
 	}
 
 	@Test
+	public void restoreHashesAreBinaryReadsThatCanFailOver() throws Exception {
+		Daemon first = new Daemon(), second = new Daemon();
+		first.html = true;
+		var result = pool(first, second).request("0", "POST", "/gethashes.bin", BLOCKS);
+		assertTrue(result.binary());
+		assertArrayEquals(BLOCKS, result.bytes());
+		assertEquals(1, first.calls.get());
+		assertEquals(1, second.calls.get());
+	}
+
+	@Test
 	public void rejectsInvalidOperatorConfiguration() {
 		for (List<Integer> ports : List.of(List.<Integer>of(), List.of(80), List.of(65536), List.of(38081, 38081),
 				List.of(38081, 38082, 38083, 38084, 38085)))
