@@ -4,6 +4,7 @@ import org.junit.*;
 import org.qortal.account.Account;
 import org.qortal.account.PrivateKeyAccount;
 import org.qortal.asset.Asset;
+import org.qortal.block.BlockChain;
 import org.qortal.crypto.Crypto;
 import org.qortal.data.transaction.BaseTransactionData;
 import org.qortal.data.transaction.MessageTransactionData;
@@ -138,30 +139,67 @@ public class MoneroOfferTests extends Common {
 		assertEquals(0L, escrow.getConfirmedBalance(Asset.QORT));
 	}
 
+	private void assertSellerRefund() throws Exception {
+		var terminal = repo.getATRepository().getLatestATState(escrow.getAddress());
+		long returned = paidToAddress(repo, escrow.getAddress(), seller.getAddress(), terminal.getHeight());
+		long fees = 0;
+		var ats = repo.getATRepository();
+		for (int height = ats.getATCreationBlockHeight(escrow.getAddress()); height <= terminal.getHeight(); ++height) {
+			var round = ats.getATStateAtHeight(escrow.getAddress(), height);
+			if (round != null) fees += round.getFees();
+		}
+		assertTrue(returned > 0 && fees > 0);
+		assertEquals(price + 10_000_000L, returned + fees);
+		if (BlockChain.getInstance().getCiyamAtSettings().feePerStep == 1L)
+			assertTrue("Trading testnet reserve covers execution", returned >= price);
+		assertEquals(0L, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(), terminal.getHeight()));
+		assertEquals(0L, escrow.getConfirmedBalance(Asset.QORT));
+	}
+
 	@Test
 	public void cancelBeforeMatch() throws Exception {
 		send(seller, new byte[1]);
 		assertEquals(CANCELLED, read(state()).mode());
-		assertEquals(0L, escrow.getConfirmedBalance(Asset.QORT));
+		assertSellerRefund();
 	}
 
 	@Test
 	public void unattendedUnmatchedExpiry() throws Exception {
 		while (repo.getBlockRepository().getBlockchainHeight() < 26) BlockUtils.mintBlock(repo);
 		assertEquals(CANCELLED, read(state()).mode());
-		assertEquals(0L, escrow.getConfirmedBalance(Asset.QORT));
+		assertSellerRefund();
 	}
 
 	@Test
 	public void authorizedRefundNeedsDeadlineAndWitness() throws Exception {
+		authorizedRefund(24);
+	}
+
+	@Test
+	public void tradingTestnetReserveCoversFullLifetimeRefund() throws Exception {
+		// The default unit-test chain charges 10,000 atomic units per step. Trading testnet charges one.
+		var settings = BlockChain.getInstance().getCiyamAtSettings();
+		long originalFee = settings.feePerStep;
+		try {
+			settings.feePerStep = 1L;
+			int deadline = repo.getBlockRepository().getBlockchainHeight() + 480;
+			var program = offer(seller.getAddress(), price, 50_000_000_000L, deadline);
+			escrow = AtUtils.doDeployAT(repo, seller, program, price + 10_000_000L).getATAccount();
+			authorizedRefund(deadline);
+		} finally {
+			settings.feePerStep = originalFee;
+		}
+	}
+
+	private void authorizedRefund(int deadline) throws Exception {
 		send(seller, selection);
 		send(seller, Crypto.digest(refund));
 		send(seller, refund);
 		assertEquals(READY, read(state()).mode());
-		while (repo.getBlockRepository().getBlockchainHeight() < 24) BlockUtils.mintBlock(repo);
+		while (repo.getBlockRepository().getBlockchainHeight() < deadline) BlockUtils.mintBlock(repo);
 		send(seller, refund);
 		assertEquals(REFUNDED, read(state()).mode());
 		assertArrayEquals(refund, read(state()).witness());
-		assertEquals(0L, escrow.getConfirmedBalance(Asset.QORT));
+		assertSellerRefund();
 	}
 }
