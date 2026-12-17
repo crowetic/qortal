@@ -41,7 +41,7 @@ def sign(admin, reference, payload):
 
 
 def exercise(root, jar, cleanup, apis, keys, processes, common_block):
-    from __main__ import ROOT, network, request, require, run, terminate, wait_for
+    from __main__ import HOSTS, ROOT, network, request, require, run, terminate, wait_for
     pid, key = apis[0]
     wait_for('stable bootstrap height', 120, lambda: (common_block() or 0) >= 5)
     request(pid, '/admin/stop', key)
@@ -52,7 +52,11 @@ def exercise(root, jar, cleanup, apis, keys, processes, common_block):
     with zipfile.ZipFile(bundle, 'w') as archive:
         archive.write(jar, 'qortal.jar')
         archive.write(ROOT / 'tools/qort', 'qort')
-        for name in ('devchain.json', 'settings.json', 'rngit/config', 'log4j2.properties'):
+        # Reinstall the old seed as a fixed-only client of the other node.
+        settings = json.loads((original / 'settings.json').read_text())
+        settings.update(fixedNetwork=[HOSTS[1] + ':63392'], testnetAcceptInboundPeers=False)
+        archive.writestr('settings.json', json.dumps(settings))
+        for name in ('devchain.json', 'rngit/config', 'log4j2.properties'):
             archive.write(original / name, name)
         for suffix in ('data', 'properties', 'script', 'backup', 'lobs'):
             path = original / 'db-devnet' / ('blockchain.' + suffix)
