@@ -9,6 +9,7 @@ import org.qortal.block.Block;
 import org.qortal.block.BlockChain;
 import org.qortal.data.group.GroupData;
 import org.qortal.data.transaction.CreateGroupTransactionData;
+import org.qortal.data.transaction.GroupInviteTransactionData;
 import org.qortal.data.transaction.JoinGroupTransactionData;
 import org.qortal.data.transaction.LeaveGroupTransactionData;
 import org.qortal.data.transaction.UpdateGroupTransactionData;
@@ -48,11 +49,6 @@ public class JoinFeeTests extends Common {
 	/** Mint one block with the dedicated reward-share minter. */
 	private static Block mintBlock(Repository repository) throws DataException {
 		return BlockUtils.mintBlock(repository);
-	}
-
-	private static void mintBlocks(Repository repository, int count) throws DataException {
-		for (int i = 0; i < count; i++)
-			mintBlock(repository);
 	}
 
 	/** Advance to at/after the join fee trigger height. */
@@ -158,7 +154,6 @@ public class JoinFeeTests extends Common {
 	@Test
 	public void testJoinGroupWithJoinFeeBeforeFeatureTrigger() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
 			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
 			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
 
@@ -183,7 +178,6 @@ public class JoinFeeTests extends Common {
 	@Test
 	public void testJoinGroupWithJoinFeeAfterFeatureTrigger() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
 			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
 			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
 
@@ -209,7 +203,6 @@ public class JoinFeeTests extends Common {
 	@Test
 	public void testJoinGroupWithInsufficientBalanceAfterFeatureTrigger() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
 			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
 			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
 
@@ -230,7 +223,6 @@ public class JoinFeeTests extends Common {
 	@Test
 	public void testGroupInviteWithJoinFeeBeforeFeatureTrigger() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
 			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
 			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
 
@@ -239,7 +231,7 @@ public class JoinFeeTests extends Common {
 			TransactionUtils.signAndMint(repository, create, chloe);
 			int groupId = repository.getGroupRepository().fromGroupName("test-group-invite-before").getGroupId();
 
-			org.qortal.data.transaction.GroupInviteTransactionData invite = new org.qortal.data.transaction.GroupInviteTransactionData(
+			GroupInviteTransactionData invite = new GroupInviteTransactionData(
 					TestTransaction.generateBase(chloe), groupId, bob.getAddress(), 1440);
 			ValidationResult result = TransactionUtils.signAndImport(repository, invite, chloe);
 			assertEquals("Invite should be valid before the trigger", ValidationResult.OK, result);
@@ -263,7 +255,6 @@ public class JoinFeeTests extends Common {
 	@Test
 	public void testGroupInviteWithJoinFeeAfterFeatureTrigger() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
 			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
 			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
 
@@ -272,7 +263,7 @@ public class JoinFeeTests extends Common {
 			TransactionUtils.signAndMint(repository, create, chloe);
 			int groupId = repository.getGroupRepository().fromGroupName("test-group-invite-after").getGroupId();
 
-			org.qortal.data.transaction.GroupInviteTransactionData invite = new org.qortal.data.transaction.GroupInviteTransactionData(
+			GroupInviteTransactionData invite = new GroupInviteTransactionData(
 					TestTransaction.generateBase(chloe), groupId, bob.getAddress(), 1440);
 			ValidationResult result = TransactionUtils.signAndImport(repository, invite, chloe);
 			assertEquals("Invite should be valid after the trigger", ValidationResult.OK, result);
@@ -357,7 +348,6 @@ public class JoinFeeTests extends Common {
 	@Test
 	public void testBackwardCompatibilityWithExistingGroups() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
 			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
 			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
 
@@ -383,15 +373,15 @@ public class JoinFeeTests extends Common {
 		}
 	}
 
-	// 15
 	/**
-		* Leaving a paid group must not return the join fee.
-		* <p>
-		* The fee exists to make repeated joins costly, so a refund on leave would defeat it. The
-		* reversal of the fee happens only in Group.unjoin(), which is the orphaning counterpart of
-		* Group.join() and is reachable only from JoinGroupTransaction.orphan() during a chain
-		* reorganisation - never from the user-facing LEAVE_GROUP path.
-		*/
+	 * Leaving a paid group must not return the join fee.
+	 * <p>
+	 * The fee exists to make repeated joins costly, so a refund on leave would defeat it. The
+	 * reversal of the fee happens only in Group.unjoin(), which is the orphaning counterpart of
+	 * Group.join() and is reachable only from JoinGroupTransaction.orphan() during a chain
+	 * reorganisation - never from the user-facing LEAVE_GROUP path.
+	 */
+	// 15
 	@Test
 	public void testLeaveGroupDoesNotRefundJoinFee() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {

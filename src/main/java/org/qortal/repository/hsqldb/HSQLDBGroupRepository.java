@@ -310,7 +310,7 @@ public class HSQLDBGroupRepository implements GroupRepository {
 		StringBuilder sql = new StringBuilder(512);
 
 		sql.append("SELECT group_id, owner, group_name, description, created_when, updated_when, reference, is_open, "
-				+ "approval_threshold, min_block_delay, max_block_delay, creation_group_id, reduced_group_name, admin, join_fee FROM Groups "
+				+ "approval_threshold, min_block_delay, max_block_delay, creation_group_id, reduced_group_name, join_fee, admin FROM Groups "
 				+ "JOIN GroupMembers USING (group_id) "
 				+ "LEFT OUTER JOIN GroupAdmins ON GroupAdmins.group_id = GroupMembers.group_id AND GroupAdmins.admin = GroupMembers.address "
 				+ "WHERE address = ? ORDER BY group_name");
@@ -348,9 +348,9 @@ public class HSQLDBGroupRepository implements GroupRepository {
 
 				int creationGroupId = resultSet.getInt(12);
 				String reducedGroupName = resultSet.getString(13);
-				long joinFee = resultSet.getLong(15);
+				long joinFee = resultSet.getLong(14);
 
-				resultSet.getString(14); // 'admin'
+				resultSet.getString(15); // 'admin'
 				boolean isAdmin = !resultSet.wasNull();
 
 				GroupData groupData = new GroupData(groupId, owner, groupName, description, created, updated, isOpen,
