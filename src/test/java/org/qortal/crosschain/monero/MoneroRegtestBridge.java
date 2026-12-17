@@ -88,6 +88,7 @@ public final class MoneroRegtestBridge {
 					exchange.sendResponseHeaders(503, -1);
 					return;
 				}
+				boolean sweep = false;
 				if (!op.isReadOnly()) {
 					verifyChain();
 					String signed = JSON.readTree(body).get("tx_as_hex").textValue();
@@ -95,6 +96,7 @@ public final class MoneroRegtestBridge {
 						firstRelay = signed;
 					else if (retried && sweepDigest != null && sweepDigest.equals(
 							HexFormat.of().formatHex(Crypto.digest(HexFormat.of().parseHex(signed))))) {
+						sweep = true;
 						sweepDigest = null;
 						System.out.println("MATCHED_SWEEP");
 					} else if (loseReply || !signed.equals(firstRelay)) {
@@ -108,10 +110,10 @@ public final class MoneroRegtestBridge {
 				}
 				Reply result = call(route, body);
 				MoneroDaemonPool.validateRead(route, result.bytes(), "fakechain");
-				if (!op.isReadOnly() && loseReply) {
+				if (!op.isReadOnly() && (loseReply || sweep)) {
 					if (!"OK".equals(JSON.readTree(result.bytes()).path("status").asText()))
 						throw new IOException("Relay was not accepted");
-					System.out.println("ACCEPTED_REPLY_WITHHELD");
+					System.out.println(sweep ? "SWEEP_REPLY_WITHHELD" : "ACCEPTED_REPLY_WITHHELD");
 					exchange.sendResponseHeaders(503, -1);
 					return;
 				}

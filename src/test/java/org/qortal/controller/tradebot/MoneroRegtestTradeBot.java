@@ -42,13 +42,13 @@ final class MoneroRegtestTradeBot {
 		this.role = role;
 	}
 
-	void register(byte[] share, byte[] joint, long qort, long xmr, int deadline) throws DataException {
+	void register(byte[] commitment, byte[] joint, long qort, long xmr, int deadline) throws DataException {
 		if (repository.getCrossChainRepository().getTradeBotData(account.getPrivateKey()) != null)
 			throw new IllegalStateException("Duplicate test actor");
 		// The fixture uses a fresh in-memory repository and synthetic test keys.
 		var row = new TradeBotData(account.getPrivateKey(), NAME, "", 0, account.getAddress(), at,
 				System.currentTimeMillis(), qort, account.getPublicKey(), Crypto.hash160(account.getPublicKey()),
-				account.getAddress(), share, Crypto.digest(share), "XMR", joint, Crypto.hash160(joint),
+				account.getAddress(), null, commitment, "XMR", joint, Crypto.hash160(joint),
 				xmr, null, null, deadline, joint);
 		save(row, Phase.WAIT_DEPOSIT);
 	}
@@ -138,19 +138,30 @@ final class MoneroRegtestTradeBot {
 		return MoneroRegtestAt.read(state.getStateData()).witness();
 	}
 
+	// READY includes a public txid. Claim/refund requests identify the
+	// commitment only. No unpublished Monero witness belongs in a bot row.
+	record Intent(Phase phase, byte[] value) {
+		byte[] open(byte[] witness) {
+			if ((phase != Phase.CLAIM_SENT && phase != Phase.REFUND_SENT) || witness.length != 32
+					|| !Arrays.equals(Crypto.digest(witness), value))
+				throw new IllegalArgumentException("Mismatched witness");
+			return witness;
+		}
+	}
+
 	// Persist intent before returning any message. A restart or an orphan must
 	// never trigger a second disclosure or a switch to the other payout.
-	byte[] progress(Deposit observation) throws DataException {
+	Intent progress(Deposit observation) throws DataException {
 		return progress(observation, false);
 	}
 
-	byte[] cancelBeforeFunding() throws DataException {
+	Intent cancelBeforeFunding() throws DataException {
 		if (role != Role.SELLER || phase() != Phase.WAIT_DEPOSIT)
 			return null;
 		return progress(null, true);
 	}
 
-	private byte[] progress(Deposit observation, boolean cancel) throws DataException {
+	private Intent progress(Deposit observation, boolean cancel) throws DataException {
 		var row = load();
 		Phase phase = Phase.values()[row.getStateValue()];
 		if (phase == Phase.HOLD)
@@ -206,7 +217,7 @@ final class MoneroRegtestTradeBot {
 		if (expired || (cancel && lock.mode() == LOCKED)) {
 			if (role == Role.SELLER) {
 				save(row, Phase.REFUND_SENT);
-				return row.getSecret();
+				return new Intent(Phase.REFUND_SENT, row.getHashOfSecret());
 			}
 			return null;
 		}
@@ -223,7 +234,7 @@ final class MoneroRegtestTradeBot {
 		if (role == Role.SELLER && lock.mode() == LOCKED && phase != Phase.READY_SENT
 				&& height + MESSAGE_BLOCKS + QORT_DEPTH - 1 < row.getLockTimeA()) {
 			save(row, Phase.READY_SENT);
-			return txid;
+			return new Intent(Phase.READY_SENT, txid);
 		}
 		if (role == Role.BUYER && lock.mode() == READY && height + 2 < row.getLockTimeA()) {
 			// An active AT may write the same mode in every block. Check
@@ -235,7 +246,7 @@ final class MoneroRegtestTradeBot {
 			if (ready.mode() != READY || !Arrays.equals(ready.txid(), txid))
 				return null;
 			save(row, Phase.CLAIM_SENT);
-			return row.getSecret();
+			return new Intent(Phase.CLAIM_SENT, row.getHashOfSecret());
 		}
 		return null;
 	}

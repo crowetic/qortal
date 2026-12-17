@@ -4,6 +4,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.qortal.asset.Asset;
+import org.qortal.crypto.Crypto;
 import org.qortal.repository.Repository;
 import org.qortal.repository.RepositoryManager;
 import org.qortal.test.common.BlockUtils;
@@ -28,7 +29,7 @@ public class MoneroRegtestTradeBotTests extends Common {
 	public void open() throws Exception {
 		Common.useDefaultSettings();
 		repo = RepositoryManager.getRepository();
-		swap = new MoneroRegtestSwap(repo, BUY, SELL, JOINT);
+		swap = new MoneroRegtestSwap(repo, Crypto.digest(BUY), Crypto.digest(SELL), JOINT);
 	}
 
 	@After
@@ -38,9 +39,39 @@ public class MoneroRegtestTradeBotTests extends Common {
 	}
 
 	@Test
+	public void onlyCommittedWalletWitnessCanCompleteRequest() throws Exception {
+		swap.ready(FUNDED);
+		Intent request = swap.actor(Role.BUYER).progress(FUNDED);
+		assertEquals(Phase.CLAIM_SENT, request.phase());
+		assertArrayEquals(Crypto.digest(BUY), request.value());
+		assertThrows(IllegalArgumentException.class, () -> request.open(SELL));
+		assertThrows(IllegalArgumentException.class, () -> request.open(new byte[31]));
+		assertArrayEquals(BUY, request.open(BUY));
+		assertNull(swap.actor(Role.BUYER).progress(FUNDED));
+		for (Role role : Role.values())
+			assertNull(swap.actor(role).load().getSecret());
+	}
+
+	@Test
+	public void differentScansCannotAuthorizeAnUnrelatedDeposit() throws Exception {
+		swap.actor(Role.BUYER).pinDraft(FUNDED.txid());
+		var different = new Deposit("52".repeat(32), JOINT, XMR, 10, true);
+		assertThrows(IllegalStateException.class, () -> swap.ready(FUNDED, different));
+		assertEquals(LOCKED, swap.state().mode());
+		assertEquals(Phase.WAIT_DEPOSIT, swap.actor(Role.SELLER).phase());
+		// Also test a dishonest seller bypassing the controller check.
+		var ready = swap.actor(Role.SELLER).progress(different);
+		assertThrows(IllegalArgumentException.class, () -> ready.open(SELL));
+		swap.submit(swap.seller, ready.value());
+		BlockUtils.mintBlocks(repo, QORT_DEPTH);
+		assertNull(swap.actor(Role.BUYER).progress(FUNDED));
+		assertEquals(Phase.HOLD, swap.actor(Role.BUYER).phase());
+	}
+
+	@Test
 	public void claimAndOrphan() throws Exception {
 		swap.ready(FUNDED);
-		swap.finish(FUNDED, false);
+		swap.finish(FUNDED, false, BUY);
 		assertArrayEquals(BUY, swap.state().witness());
 		orphan();
 	}
@@ -48,7 +79,7 @@ public class MoneroRegtestTradeBotTests extends Common {
 	@Test
 	public void refundAndOrphan() throws Exception {
 		swap.ready(FUNDED);
-		swap.finish(FUNDED, true);
+		swap.finish(FUNDED, true, SELL);
 		assertArrayEquals(SELL, swap.state().witness());
 		orphan();
 	}
@@ -94,7 +125,7 @@ public class MoneroRegtestTradeBotTests extends Common {
 
 	@Test
 	public void emptyLockReturnsToSellerAfterDeadline() throws Exception {
-		swap.finish(null, true);
+		swap.finish(null, true, SELL);
 		assertArrayEquals(SELL, swap.state().witness());
 	}
 
@@ -131,9 +162,9 @@ public class MoneroRegtestTradeBotTests extends Common {
 		BlockUtils.mintBlock(repo);
 		assertEquals(LOCKED, swap.state().mode());
 		var cancellation = swap.actor(Role.SELLER).cancelBeforeFunding();
-		assertArrayEquals(SELL, cancellation);
+		assertArrayEquals(Crypto.digest(SELL), cancellation.value());
 		assertNull(swap.actor(Role.SELLER).cancelBeforeFunding());
-		swap.submit(swap.seller, cancellation);
+		swap.submit(swap.seller, cancellation.open(SELL));
 		long before = swap.seller.getConfirmedBalance(Asset.QORT);
 		long locked = swap.at.getConfirmedBalance(Asset.QORT);
 		BlockUtils.mintBlock(repo);
@@ -172,7 +203,7 @@ public class MoneroRegtestTradeBotTests extends Common {
 		assertFalse(swap.actor(Role.BUYER).canFund());
 		assertNull(swap.actor(Role.BUYER).progress(shallow));
 		assertEquals(Phase.DEPOSIT_PENDING, swap.actor(Role.BUYER).phase());
-		swap.submit(swap.seller, swap.actor(Role.SELLER).cancelBeforeFunding());
+		swap.submit(swap.seller, swap.actor(Role.SELLER).cancelBeforeFunding().open(SELL));
 		BlockUtils.mintBlock(repo);
 		assertNull(swap.actor(Role.BUYER).progress(shallow));
 		BlockUtils.mintBlocks(repo, QORT_DEPTH - 1);
@@ -184,7 +215,7 @@ public class MoneroRegtestTradeBotTests extends Common {
 	@Test
 	public void lossOfMoneroDepthPreventsSweep() throws Exception {
 		swap.ready(FUNDED);
-		swap.finish(FUNDED, false);
+		swap.finish(FUNDED, false, BUY);
 		BlockUtils.mintBlocks(repo, QORT_DEPTH - 1);
 		assertNull(swap.actor(Role.SELLER).confirmedWitness(new Deposit(FUNDED.txid(), JOINT, XMR, 9, true)));
 		assertEquals(Phase.HOLD, swap.actor(Role.SELLER).phase());

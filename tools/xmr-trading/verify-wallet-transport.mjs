@@ -209,7 +209,7 @@ try {
   const scenario = process.env.XMR_SWAP_SCENARIO;
   if (scenario) assert(authenticated, 'Swap exercises require XMR_VERIFY_CORE_TRANSPORT=1');
   const swap = scenario ? await (await import('./regtest-swap.mjs')).startSwap({
-    scenario, core, hub, classpath, dir,
+    scenario, core, hub, classpath, dir, session, buyerReturn: sender.address, sellerReceive: receiver.address,
   }) : undefined;
   const payment = { recipient: swap?.address ?? receiver.address, amountAtomic: '100000000001', maxFeeAtomic: '10000000000' };
   const draft = await command('prepare', payment);

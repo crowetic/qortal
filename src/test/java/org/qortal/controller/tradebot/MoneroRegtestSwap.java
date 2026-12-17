@@ -30,16 +30,20 @@ public final class MoneroRegtestSwap {
 	final Repository repo;
 	final PrivateKeyAccount seller, buyer;
 	final Account at;
+	final byte[] programDigest;
 
-	MoneroRegtestSwap(Repository repo, byte[] buyerShare, byte[] sellerShare, byte[] joint) throws Exception {
+	MoneroRegtestSwap(Repository repo, byte[] claimHash, byte[] refundHash, byte[] joint) throws Exception {
 		this.repo = repo;
 		seller = Common.getTestAccount(repo, "bob");
 		buyer = Common.getTestAccount(repo, "chloe");
 		var program = MoneroRegtestAt.create(seller.getAddress(), buyer.getAddress(),
-				Crypto.digest(buyerShare), Crypto.digest(sellerShare), joint, QORT, XMR, DEADLINE);
+				claimHash, refundHash, joint, QORT, XMR, DEADLINE);
+		programDigest = Crypto.digest(program);
 		at = AtUtils.doDeployAT(repo, seller, program, QORT * 2).getATAccount();
-		actor(Role.SELLER).register(sellerShare, joint, QORT, XMR, DEADLINE);
-		actor(Role.BUYER).register(buyerShare, joint, QORT, XMR, DEADLINE);
+		actor(Role.SELLER).register(refundHash, joint, QORT, XMR, DEADLINE);
+		actor(Role.BUYER).register(claimHash, joint, QORT, XMR, DEADLINE);
+		for (Role role : Role.values())
+			assertNull(actor(role).load().getSecret());
 		assertFalse(actor(Role.BUYER).canFund());
 		BlockUtils.mintBlock(repo);
 		assertFalse(actor(Role.BUYER).canFund());
@@ -70,12 +74,19 @@ public final class MoneroRegtestSwap {
 	}
 
 	void ready(Deposit deposit) throws Exception {
+		ready(deposit, deposit);
+	}
+
+	void ready(Deposit deposit, Deposit sellerView) throws Exception {
+		if (!deposit.txid().equals(sellerView.txid()))
+			throw new IllegalStateException("Scanners disagree about funding");
 		if (actor(Role.BUYER).phase() == Phase.WAIT_DEPOSIT)
 			actor(Role.BUYER).pinDraft(deposit.txid());
 		assertNull(actor(Role.BUYER).progress(deposit));
-		var message = actor(Role.SELLER).progress(deposit);
-		assertNull(actor(Role.SELLER).progress(deposit));
-		submit(seller, message);
+		var message = actor(Role.SELLER).progress(sellerView);
+		assertNull(actor(Role.SELLER).progress(sellerView));
+		assertEquals(Phase.READY_SENT, message.phase());
+		submit(seller, message.value());
 		BlockUtils.mintBlock(repo);
 		assertEquals(READY, state().mode());
 		assertEquals(deposit.txid(), HexFormat.of().formatHex(state().txid()));
@@ -90,14 +101,21 @@ public final class MoneroRegtestSwap {
 			BlockUtils.mintBlocks(repo, DEADLINE - 1 - repo.getBlockRepository().getBlockchainHeight());
 	}
 
-	void finish(Deposit deposit, boolean refund) throws Exception {
+	void finish(Deposit deposit, boolean refund, byte[] witness) throws Exception {
 		awaitDecision(refund);
-		disclose(deposit, refund);
+		disclose(deposit, refund, () -> witness);
 	}
 
-	private void disclose(Deposit deposit, boolean refund) throws Exception {
+	@FunctionalInterface
+	interface WitnessSource {
+		byte[] release() throws Exception;
+	}
+
+	private void disclose(Deposit deposit, boolean refund, WitnessSource source) throws Exception {
 		Role role = refund ? Role.SELLER : Role.BUYER;
-		byte[] witness = actor(role).progress(deposit);
+		Intent intent = actor(role).progress(deposit);
+		assertEquals(refund ? Phase.REFUND_SENT : Phase.CLAIM_SENT, intent.phase());
+		byte[] witness = intent.open(source.release());
 		assertNull(actor(role).progress(deposit));
 		submit(refund ? seller : buyer, witness);
 		long before = buyer.getConfirmedBalance(Asset.QORT);
@@ -113,13 +131,13 @@ public final class MoneroRegtestSwap {
 		assertEquals(before + (refund ? 0 : QORT), buyer.getConfirmedBalance(Asset.QORT));
 		assertEquals(beforeSeller + escrow - fees - (refund ? 0 : QORT), seller.getConfirmedBalance(Asset.QORT));
 		for (Role r : Role.values()) {
-			assertNull(actor(r).progress(deposit));
+			assertNull(actor(r).progress(null));
 			assertEquals(refund ? Phase.REFUNDED_QORT : Phase.PAID_QORT, actor(r).phase());
 		}
 	}
 
 	// Only the local exercise coordinates both roles. No RPC, external account
-	// or wallet key is used here. The test controller supplies synthetic shares.
+	// or primary wallet key is used here. Only one witness is ever opened.
 	public static void main(String[] args) {
 		// The standalone test process owns Core's background executors.
 		try {
@@ -142,23 +160,28 @@ public final class MoneroRegtestSwap {
 			throw new IllegalArgumentException("Run via the isolated regtest driver");
 		var input = new BufferedReader(new InputStreamReader(System.in));
 		var hex = HexFormat.of();
-		byte[] buyer = hex.parseHex(input.readLine()), seller = hex.parseHex(input.readLine());
+		byte[] claimHash = hex.parseHex(input.readLine()), refundHash = hex.parseHex(input.readLine());
 		byte[] joint = hex.parseHex(input.readLine());
-		if (buyer.length != 32 || seller.length != 32 || joint.length != 32)
+		if (claimHash.length != 32 || refundHash.length != 32 || joint.length != 32)
 			throw new IllegalArgumentException("Invalid fixture");
 		Common.useDefaultSettings();
 		try (var repo = RepositoryManager.getRepository()) {
-			var swap = new MoneroRegtestSwap(repo, buyer, seller, joint);
+			var swap = new MoneroRegtestSwap(repo, claimHash, refundHash, joint);
 			assertTrue(swap.actor(Role.BUYER).canFund());
-			System.out.println("SWAP LOCKED " + QORT + " " + XMR);
+			System.out.println("SWAP LOCKED " + QORT + " " + XMR + " " + DEADLINE + " "
+					+ swap.at.getAddress() + " " + hex.formatHex(swap.programDigest));
 			swap.actor(Role.BUYER).pinDraft(input.readLine());
 			System.out.println("SWAP PINNED");
-			swap.ready(observe(input, hex));
+			swap.ready(observe(input, hex), observe(input, hex));
 			boolean refund = args[0].equals("refund");
 			swap.awaitDecision(refund);
 			System.out.println("SWAP BEFORE_DISCLOSURE");
 			var deposit = observe(input, hex);
-			swap.disclose(deposit, refund);
+			swap.disclose(deposit, refund, () -> {
+				System.out.println("SWAP REQUEST " + (refund ? "seller" : "buyer") + " "
+						+ repo.getBlockRepository().getBlockchainHeight());
+				return hex.parseHex(input.readLine());
+			});
 			var recipient = swap.actor(args[0].equals("refund") ? Role.BUYER : Role.SELLER);
 			for (int depth = 1; depth < QORT_DEPTH; depth++) {
 				assertNull(recipient.confirmedWitness(deposit));
@@ -167,7 +190,8 @@ public final class MoneroRegtestSwap {
 			System.out.println("SWAP RECHECK");
 			byte[] witness = recipient.confirmedWitness(observe(input, hex));
 			assertNotNull(witness);
-			System.out.println("SWAP RESULT " + swap.state().mode() + " " + hex.formatHex(witness));
+			System.out.println("SWAP RESULT " + swap.state().mode() + " " + hex.formatHex(witness)
+					+ " " + QORT_DEPTH);
 		} finally {
 			Common.closeRepository();
 		}

@@ -35,7 +35,7 @@ final class MoneroRegtestAt {
 		b.get((seller ? REFUND_HASH : CLAIM_HASH) * 8, hash);
 		b.get(JOINT * 8, joint);
 		return Arrays.equals(address, Arrays.copyOf(Base58.decode(row.getTradeNativeAddress()), 32))
-				&& Arrays.equals(hash, Crypto.digest(row.getSecret()))
+				&& Arrays.equals(hash, row.getHashOfSecret())
 				&& Arrays.equals(joint, row.getReceivingAccountInfo())
 				&& b.getLong(QORT * 8) == row.getQortAmount()
 				&& b.getLong(XMR * 8) == row.getForeignAmount()
