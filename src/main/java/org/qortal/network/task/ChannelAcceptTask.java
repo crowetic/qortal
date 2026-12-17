@@ -75,7 +75,9 @@ public class ChannelAcceptTask implements Task {
         // Only check fixed network for NETWORK
         if(networkType == Peer.NETWORK) {
             List<String> fixedNetwork = Settings.getInstance().getFixedNetwork();
-            if (fixedNetwork != null && !fixedNetwork.isEmpty() && network.ipNotInFixedList(address, fixedNetwork)) {
+            if (fixedNetwork != null && !fixedNetwork.isEmpty()
+                    && !Settings.getInstance().acceptsTestnetInboundPeers()
+                    && network.ipNotInFixedList(address, fixedNetwork)) {
                 try {
                     LOGGER.debug("Connection discarded from peer {} as not in the fixed network list", address);
                     socketChannel.close();
@@ -102,7 +104,6 @@ public class ChannelAcceptTask implements Task {
 
             switch (this.networkType) {
                 case Peer.NETWORK:
-                    network.addConnectedPeer(newPeer);
                     network.addConnectedPeer(newPeer);
                     break;
                 case Peer.NETWORKDATA:

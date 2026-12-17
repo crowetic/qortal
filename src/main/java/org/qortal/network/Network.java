@@ -1371,7 +1371,9 @@ public class Network {
 
             // only IPPeer know about Handshake.COMPLETED
             //var iOHP = getImmutableHandshakedPeers().stream()
+            boolean seed = Settings.getInstance().acceptsTestnetInboundPeers();
             var iOHP = getImmutableHandshakedIPPeers().stream()
+                    .filter(peer -> !seed || isFixedPeer(peer.getPeerData().getAddress()))
                     .filter(peer -> peer.getHandshakeStatus() == Handshake.COMPLETED)
                     .collect(Collectors.toList());
             if (iOHP.size() >= minOutboundPeers) {
@@ -1575,8 +1577,12 @@ public class Network {
                 // Only enforce after grace period to avoid killing transient connections
                 Peer peer = peers.get(0);
                 
-                // Don't enforce direction on fixed peers - they need stable connections
-                if (isFixedPeer(peer.getPeerData().getAddress())) {
+                // A fixed-network seed cannot dial a visiting testnet client back.
+                // This exemption only applies to single connections, never duplicates.
+                if (isFixedPeer(peer.getPeerData().getAddress())
+                        || (!peer.isOutbound() && Settings.getInstance().acceptsTestnetInboundPeers()
+                            && Settings.getInstance().getFixedNetwork() != null
+                            && !Settings.getInstance().getFixedNetwork().isEmpty())) {
                     continue;
                 }
                 

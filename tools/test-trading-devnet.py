@@ -151,8 +151,12 @@ def smoke(root, cleanup, jar, java):
         settings = json.loads((generated / f'settings-node-{i}.json').read_text())
         require(settings['isTestNet'] and not settings['bootstrap'], 'Unexpected network settings')
         settings.update(bindAddress='0.0.0.0', testNtpOffset=0, autoUpdateEnabled=False,
-                        apiRestricted=False, minOutboundPeers=1, allowConnectionsWithOlderPeerVersions=True)
+                        testnetApiLoopbackOnly=True, apiRestricted=False, minOutboundPeers=1, allowConnectionsWithOlderPeerVersions=True)
         if i == 1:
+            # Seed never dials node 2, so this requires an incoming connection
+            # from outside its fixed list. Node 2 remains a fixed-only client.
+            settings['fixedNetwork'] = ['192.0.2.1:63392']
+            settings['testnetAcceptInboundPeers'] = True
             settings['moneroStagenetDaemonPorts'] = [38081]
             credential = node / 'monero-stagenet.key'
             credential.touch(mode=0o600)
@@ -171,6 +175,13 @@ def smoke(root, cleanup, jar, java):
     for i, pid in enumerate(pids, 1):
         info = wait_for(f'node {i} API', 45, lambda: json.loads(request(pid, '/admin/info')))
         require(info['isTestNet'] and info['moneroNetwork'] == 'stagenet', 'Unexpected network identity')
+        genesis_block = json.loads(request(pid, '/blocks/byheight/1'))
+        require(info['testnetGenesisSignature'] == genesis_block['signature'], 'Wrong genesis identity')
+        with network(pid):
+            listeners = run('ss', '-Hlnt', 'sport = :63391')
+            addresses = {line.split()[3] for line in listeners.splitlines()}
+            require(bool(addresses) and addresses <= {'127.0.0.1:63391', '[::ffff:127.0.0.1]:63391'},
+                    f'Unexpected administration API listeners {addresses}')
         key = request(pid, '/admin/apikey/generate', body='').strip('"')
         require(re.fullmatch(r'[A-Za-z0-9]+', key), 'Missing API key')
         check_transport(pid, token, key, i == 1)
@@ -180,15 +191,22 @@ def smoke(root, cleanup, jar, java):
         balance = decimal.Decimal(request(pid, '/addresses/balance/' + keys['faucet']['address']))
         require(balance == 1_000_000, 'Wrong genesis balance')
 
+    connections = {}
+
     def tcp_ready():
         for (pid, key), remote in zip(apis, reversed(HOSTS)):
             peers = json.loads(request(pid, '/peers', key))
-            if not any(peer.get('handshakeStatus') == 'COMPLETED'
-                       and peer.get('address', '').startswith(remote + ':') for peer in peers):
+            match = next((peer for peer in peers if peer.get('handshakeStatus') == 'COMPLETED'
+                          and peer.get('address', '').startswith(remote + ':')
+                          and peer.get('direction') == ('INBOUND' if pid == pids[0] else 'OUTBOUND')), None)
+            if not match or not match.get('connectionId'):
+                return False
+            if connections.setdefault(pid, match['connectionId']) != match['connectionId']:
                 return False
         return True
 
     wait_for('TCP handshakes', 35, tcp_ready)
+    connected = time.monotonic()
     require(time.time() < genesis, 'Missed the genesis window')
     print('Both nodes ready with the expected faucet balance and TCP peers before genesis', flush=True)
 
@@ -211,6 +229,12 @@ def smoke(root, cleanup, jar, java):
         return True
 
     wait_for('Reticulum BASE and DATA links', 45, mesh)
+    if os.getenv('QORTAL_TEST_SEED') == '1':
+        # The first direction check can run 210s after startup.
+        while time.monotonic() - connected < 235:
+            require(tcp_ready(), 'Lost incoming testnet peer during pruning')
+            time.sleep(2)
+        require(tcp_ready() and common_block(), 'Client diverged after pruning')
     if os.getenv('QORTAL_TEST_UPDATE') == '1':
         from testnet_update_smoke import exercise
         exercise(root, jar, cleanup, apis, keys, processes, common_block)

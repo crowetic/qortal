@@ -153,6 +153,8 @@ public class ApiService {
 		try {
 			ensureProvidersAdded();
 
+			String apiHost = Settings.getInstance().usesTestnetLoopbackApi()
+					? "127.0.0.1" : Network.getInstance().getBindAddress();
 			String keystorePathname = Settings.getInstance().getSslKeystorePathname();
 			String keystorePassword = Settings.getInstance().getSslKeystorePassword();
 
@@ -234,13 +236,13 @@ public class ApiService {
 						optionalSsl, ssl, alpn, h2, http1);
 
 				sslConnector.setPort(Settings.getInstance().getApiPort());
-				sslConnector.setHost(Network.getInstance().getBindAddress());
+				sslConnector.setHost(apiHost);
 
 				this.server.addConnector(sslConnector);
 
 			} else {
 				// Non-SSL Mode
-				InetAddress bindAddr = InetAddress.getByName(Network.getInstance().getBindAddress());
+				InetAddress bindAddr = InetAddress.getByName(apiHost);
 				InetSocketAddress endpoint = new InetSocketAddress(bindAddr, Settings.getInstance().getApiPort());
 				this.server = new Server(endpoint);
 			}

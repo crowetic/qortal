@@ -12,6 +12,8 @@ public class NodeInfo {
 	public long buildTimestamp;
 	public String nodeId;
 	public boolean isTestNet;
+	/** Base58 configured genesis signature, present on test chains only. */
+	public String testnetGenesisSignature;
 	/** Effective wallet network; independent of Qortal consensus/network selection. */
 	public String moneroNetwork;
 	public String type;

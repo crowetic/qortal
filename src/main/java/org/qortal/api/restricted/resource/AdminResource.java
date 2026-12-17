@@ -303,6 +303,8 @@ public class AdminResource {
 		nodeInfo.buildTimestamp = Controller.getInstance().getBuildTimestamp();
 		nodeInfo.nodeId = Network.getInstance().getOurNodeId();
 		nodeInfo.isTestNet = Settings.getInstance().isTestNet();
+		if (nodeInfo.isTestNet && BlockChain.getInstance().isTestChain())
+			nodeInfo.testnetGenesisSignature = Base58.encode(org.qortal.block.GenesisBlock.getConfiguredSignature());
 		nodeInfo.moneroNetwork = Settings.getInstance().getMoneroNetwork().name().toLowerCase(java.util.Locale.ROOT);
 		nodeInfo.type = getNodeType();
 

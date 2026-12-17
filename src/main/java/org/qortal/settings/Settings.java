@@ -340,6 +340,10 @@ public class Settings {
 	/** Repository connection pool size. Needs to be a bit bigger than maxNetworkThreadPoolSize */
 	private int repositoryConnectionPoolSize = 1920;
 	private List<String> fixedNetwork;
+	// Opt in separately on testnet seeds. Dial only fixed peers, while allowing
+	// other nodes to initiate an ordinary authenticated protocol handshake.
+	private boolean testnetAcceptInboundPeers = false;
+	private boolean testnetApiLoopbackOnly = false;
 
 	// Export/import
 	private String exportPath = "qortal-backup";
@@ -1479,6 +1483,14 @@ public class Settings {
 
 	public boolean getShowCheckpointNotification() {
 		return this.showCheckpointNotification;
+	}
+
+	public boolean acceptsTestnetInboundPeers() {
+		return testnetAcceptInboundPeers && isTestNet && BlockChain.getInstance().isTestChain() && !isLite();
+	}
+
+	public boolean usesTestnetLoopbackApi() {
+		return testnetApiLoopbackOnly && isTestNet && BlockChain.getInstance().isTestChain();
 	}
 
 	public List<String> getFixedNetwork() {

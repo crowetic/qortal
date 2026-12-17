@@ -109,6 +109,11 @@ public class GenesisBlock extends Block {
 
 	// More information
 
+	/** Configured genesis identifier for clients that distinguish test chains. */
+	public static byte[] getConfiguredSignature() {
+		return genesisBlockData.getSignature().clone();
+	}
+
 	public static boolean isGenesisBlock(BlockData blockData) {
 		if (blockData.getHeight() != 1)
 			return false;
