@@ -25,6 +25,8 @@ import static org.ciyam.at.OpCode.*;
  * publish the refund witness. This is not a mainnet ACCT registration.
  */
 public final class MoneroTestnetAt {
+	// Version 3 separates buyer selection from the point where a deposit may be at risk.
+	public static final int RESERVED = 6, EXPIRED = 7;
 	public static final int OFFERING = 4, CANCELLED = 5, SELECT_SIZE = 1328;
 	public static final int LOCKED = 0, READY = 1, PAID = 2, REFUNDED = 3;
 	private static final int SELLER = 0, BUYER = 4, CLAIM_HASH = 8, REFUND_HASH = 12, JOINT = 16;
@@ -98,23 +100,31 @@ public final class MoneroTestnetAt {
 				|| claim.length != 32 || refund.length != 32 || joint.length != 32 || Arrays.equals(claim, refund)
 				|| qort <= 0 || xmr <= 0 || deadline < 4)
 			throw new IllegalArgumentException("Invalid matched trade");
-		return assemble(seller, buyer, claim, refund, joint, qort, xmr, deadline);
+		return assemble(seller, buyer, claim, refund, joint, qort, xmr, deadline, false);
 	}
 
 	public static byte[] offer(String seller, long qort, long xmr, int deadline) throws Exception {
+		return offer(seller, qort, xmr, deadline, true);
+	}
+
+	static byte[] offer(String seller, long qort, long xmr, int deadline, boolean reserve) throws Exception {
 		if (!Crypto.isValidAddress(seller) || !seller.startsWith("Q") || deadline < 4
 				|| qort < 1 || qort > 100_000_000L || xmr <= 10_000_000_000L || xmr > 1_000_000_000_000L)
 			throw new IllegalArgumentException("Invalid XMR offer");
-		return assemble(seller, null, new byte[32], new byte[32], new byte[32], qort, xmr, deadline);
+		return assemble(seller, null, new byte[32], new byte[32], new byte[32], qort, xmr, deadline, reserve);
 	}
 
-	public record Terms(long qort, long xmr, int deadline) {}
+	public record Terms(long qort, long xmr, int deadline, int market) {}
 
 	public static Terms offerTerms(byte[] creation, String seller) {
 		try {
 			var b = ByteBuffer.wrap(creation).slice(creation.length - (TEMP + 1) * 8, (TEMP + 1) * 8);
-			var t = new Terms(b.getLong(QORT * 8), b.getLong(XMR * 8), (int)(b.getLong(DEADLINE * 8) >>> 32) + 1);
-			return Arrays.equals(creation, offer(seller, t.qort, t.xmr, t.deadline)) ? t : null;
+			long qort = b.getLong(QORT * 8), xmr = b.getLong(XMR * 8);
+			int deadline = (int)(b.getLong(DEADLINE * 8) >>> 32) + 1;
+			for (int market = 3; market >= 2; --market)
+				if (Arrays.equals(creation, offer(seller, qort, xmr, deadline, market == 3)))
+					return new Terms(qort, xmr, deadline, market);
+			return null;
 		} catch (Exception invalid) {
 			return null;
 		}
@@ -125,7 +135,7 @@ public final class MoneroTestnetAt {
 	}
 
 	private static byte[] assemble(String seller, String buyer, byte[] claim, byte[] refund, byte[] joint,
-			long qort, long xmr, int deadline) throws Exception {
+			long qort, long xmr, int deadline, boolean reserve) throws Exception {
 		ByteBuffer data = ByteBuffer.allocate(8 * (TEMP + 1));
 		data.position(SELLER * 8).put(Arrays.copyOf(Base58.decode(seller), 32));
 		if (buyer != null)
@@ -139,18 +149,18 @@ public final class MoneroTestnetAt {
 				.putLong(API.ATTransactionType.MESSAGE.value).putLong(32)
 				.putLong(SENDER).putLong(DATA).putLong(CLAIM_HASH).putLong(REFUND_HASH).putLong(BUYER);
 
-		return MachineState.toCreationBytes((short) 2, program(buyer == null), data.array(), (short) 0, (short) 0, 0L);
+		return MachineState.toCreationBytes((short) 2, program(buyer == null, reserve), data.array(), (short) 0, (short) 0, 0L);
 	}
 
 	public static byte[] offerCodeHash() {
 		try {
-			return Crypto.digest(program(true));
+			return Crypto.digest(program(true, true));
 		} catch (Exception e) {
 			throw new IllegalStateException(e);
 		}
 	}
 
-	private static byte[] program(boolean open) throws Exception {
+	private static byte[] program(boolean open, boolean reserve) throws Exception {
 		ByteBuffer code = ByteBuffer.allocate(1024);
 		Integer check = null, before = null, ready = null, authorize = null;
 		int claimStart = 0;
@@ -159,7 +169,9 @@ public final class MoneroTestnetAt {
 			code.clear();
 			code.put(EXT_FUN_RET.compile(GET_CREATION_TIMESTAMP, CURSOR));
 			if (open)
-				offerLoop(code);
+				offerLoop(code, reserve);
+			if (reserve)
+				reservationLoop(code);
 			code.put(SET_PCS.compile());
 			int next = code.position();
 			code.put(EXT_FUN_DAT.compile(PUT_TX_AFTER_TIMESTAMP_INTO_A, CURSOR));
@@ -179,8 +191,10 @@ public final class MoneroTestnetAt {
 			code.put(EXT_FUN_RET.compile(GET_BLOCK_TIMESTAMP, NOW));
 			code.put(BLT_DAT.compile(NOW, DEADLINE, calcOffset(code, before)));
 
-			// Refund requires the seller's actual witness. No timer can create it.
-			matchSender(code, SELLER, rejectRefund);
+			// After expiry a V3 refund witness can be relayed, including after an
+			// orphaned refund. FIN always pays the creator regardless of submitter.
+			if (!reserve)
+				matchSender(code, SELLER, rejectRefund);
 			checkHash(code, REFUND_PTR, rejectRefund);
 			code.put(SET_VAL.compile(MODE, (long) REFUNDED));
 			code.put(FIN_IMD.compile());
@@ -217,8 +231,8 @@ public final class MoneroTestnetAt {
 	}
 
 	// No buyer funds exist in OFFERING. Expiry returns escrow even if the
-	// seller is offline. After selection only the witnessed refund is valid.
-	private static void offerLoop(ByteBuffer code) throws Exception {
+	// seller is offline. After activation only the witnessed refund is valid.
+	private static void offerLoop(ByteBuffer code, boolean reserve) throws Exception {
 		int start = code.position();
 		Integer active = null, seen = null, skip = null, bind = null, cancel = null, sizeCheck = null;
 		for (int pass = 0; pass < 2; ++pass) {
@@ -260,6 +274,52 @@ public final class MoneroTestnetAt {
 				code.put(SET_VAL.compile(NOW, (long) BUYER + 4L * i));
 				code.put(EXT_FUN_DAT.compile(GET_B_IND, NOW));
 			}
+			code.put(SET_VAL.compile(MODE, (long) (reserve ? RESERVED : LOCKED)));
+		}
+	}
+
+	/**
+	 * Before the seller explicitly arms this AT, neither party has permission to
+	 * deposit. Expire without publishing either spend share, even with both wallets down.
+	 * Never apply this rule after arming: a missing receipt is not evidence of no deposit.
+	 */
+	private static void reservationLoop(ByteBuffer code) throws Exception {
+		int start = code.position();
+		Integer active = null, seen = null, skip = null, arm = 0;
+		for (int pass = 0; pass < 2; ++pass) {
+			code.position(start);
+			code.put(SET_PCS.compile());
+			int tick = code.position();
+			code.put(EXT_FUN_RET.compile(GET_BLOCK_TIMESTAMP, NOW));
+			code.put(BLT_DAT.compile(NOW, DEADLINE, calcOffset(code, active)));
+			code.put(SET_VAL.compile(MODE, (long) EXPIRED));
+			code.put(FIN_IMD.compile());
+			active = code.position();
+			code.put(EXT_FUN_DAT.compile(PUT_TX_AFTER_TIMESTAMP_INTO_A, CURSOR));
+			code.put(EXT_FUN_RET.compile(CHECK_A_IS_ZERO, TEMP));
+			code.put(BZR_DAT.compile(TEMP, calcOffset(code, seen)));
+			code.put(STP_IMD.compile());
+			seen = code.position();
+			code.put(EXT_FUN_RET.compile(GET_TIMESTAMP_FROM_TX_IN_A, CURSOR));
+			code.put(EXT_FUN_RET.compile(GET_TYPE_FROM_TX_IN_A, TEMP));
+			code.put(BNE_DAT.compile(TEMP, TYPE, calcOffset(code, tick)));
+			code.put(EXT_FUN_RET.compile(QortalFunctionCode.GET_MESSAGE_LENGTH_FROM_TX_IN_A.value, TEMP));
+			// The 33-byte envelope is distinct from the 32-byte authorization.
+			// Byte zero is reserved. Only the signed sender and 32-byte commitment are authoritative.
+			code.put(SET_VAL.compile(NOW, 33L));
+			code.put(BNE_DAT.compile(TEMP, NOW, calcOffset(code, tick)));
+			code.put(EXT_FUN.compile(PUT_ADDRESS_FROM_TX_IN_A_INTO_B));
+			code.put(EXT_FUN_DAT.compile(GET_B_IND, SENDER_PTR));
+			matchSender(code, SELLER, skip);
+			// Require the exact joint-address commitment, never a bid, deposit notice or witness.
+			code.put(EXT_FUN_DAT.compile(QortalFunctionCode.PUT_PARTIAL_MESSAGE_FROM_TX_IN_A_INTO_B.value, TYPE));
+			code.put(EXT_FUN_DAT.compile(GET_B_IND, DATA_PTR));
+			for (int i = 0; i < 4; i++)
+				code.put(BNE_DAT.compile(DATA + i, JOINT + i, calcOffset(code, skip)));
+			code.put(JMP_ADR.compile(arm));
+			skip = code.position();
+			code.put(JMP_ADR.compile(tick));
+			arm = code.position();
 			code.put(SET_VAL.compile(MODE, (long) LOCKED));
 		}
 	}

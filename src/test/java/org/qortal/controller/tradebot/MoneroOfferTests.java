@@ -22,12 +22,14 @@ import org.qortal.utils.Base58;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HexFormat;
 
 import static org.junit.Assert.*;
 import static org.qortal.controller.tradebot.MoneroTestnetAt.*;
 
 public class MoneroOfferTests extends Common {
 	private Repository repo;
+	private Long originalFee;
 	private PrivateKeyAccount seller, buyer;
 	private Account escrow;
 	private final byte[] claim = new byte[32], refund = Crypto.digest(new byte[32]);
@@ -37,6 +39,10 @@ public class MoneroOfferTests extends Common {
 	@Before
 	public void open() throws Exception {
 		Common.useDefaultSettings();
+		// Match the trading chain. The default fixture charges 10,000 times as much per step.
+		var settings = BlockChain.getInstance().getCiyamAtSettings();
+		originalFee = settings.feePerStep;
+		settings.feePerStep = 1L;
 		repo = RepositoryManager.getRepository();
 		seller = Common.getTestAccount(repo, "bob");
 		buyer = Common.getTestAccount(repo, "chloe");
@@ -51,6 +57,7 @@ public class MoneroOfferTests extends Common {
 
 	@After
 	public void close() throws Exception {
+		if (originalFee != null) BlockChain.getInstance().getCiyamAtSettings().feePerStep = originalFee;
 		if (repo != null) repo.close();
 	}
 
@@ -74,7 +81,18 @@ public class MoneroOfferTests extends Common {
 	}
 
 	@Test
+	public void creationBytesMatchBothHubVersions() throws Exception {
+		var hex = HexFormat.of();
+		String account = "QM4MsxTXGNgX6qCFkyWbLT6NmZQAoSJjdi";
+		assertEquals("94228d769505e3ab12f9a5311296636a4a0b0c72cf524b660c9f6b26709bf187",
+				hex.formatHex(Crypto.digest(offer(account, 10_000_000L, 50_000_000_000L, 241, false))));
+		assertEquals("b3591b1242ee17baef7ce9c38aa7317b133f4b75d3f4c0937040f1d5e199884d",
+				hex.formatHex(Crypto.digest(offer(account, 10_000_000L, 50_000_000_000L, 241))));
+	}
+
+	@Test
 	public void orderBookTracksConfirmedSelectionAndPayout() throws Exception {
+		assertEquals(3, MoneroOrderBook.page(repo, 0).getInt("market"));
 		var program = offer(seller.getAddress(), price, 50_000_000_000L, 300);
 		escrow = AtUtils.doDeployAT(repo, seller, program, price + 10_000_000L).getATAccount();
 		assertEquals(0, MoneroOrderBook.page(repo, 0).getJSONArray("orders").length());
@@ -89,6 +107,7 @@ public class MoneroOfferTests extends Common {
 		assertEquals(0, MoneroOrderBook.page(repo, 0).getJSONArray("orders").length());
 		assertFalse(details().getBoolean("confirmed"));
 		assertEquals("X", details().getString("description"));
+		arm();
 		send(buyer, ByteBuffer.allocate(33).put((byte) 2).put(refund).array());
 		BlockUtils.mintBlock(repo);
 		assertTrue(details().getBoolean("confirmed"));
@@ -113,7 +132,7 @@ public class MoneroOfferTests extends Common {
 		BlockUtils.mintBlock(repo);
 		BlockUtils.mintBlock(repo);
 		send(seller, selection);
-		assertEquals(LOCKED, read(state()).mode());
+		assertEquals(RESERVED, read(state()).mode());
 		assertEquals(0, MoneroOrderBook.page(repo, 0).getJSONArray("orders").length());
 		BlockUtils.orphanLastBlock(repo);
 		BlockUtils.orphanLastBlock(repo);
@@ -128,6 +147,7 @@ public class MoneroOfferTests extends Common {
 		send(buyer, new byte[1]);
 		assertEquals(OFFERING, read(state()).mode());
 		send(seller, selection);
+		arm();
 		assertEquals(LOCKED, read(state()).mode());
 		assertArrayEquals(Arrays.copyOf(selection, 128), binding(state()));
 		send(seller, new byte[1]);
@@ -137,6 +157,72 @@ public class MoneroOfferTests extends Common {
 		send(buyer, claim);
 		assertEquals(PAID, read(state()).mode());
 		assertEquals(0L, escrow.getConfirmedBalance(Asset.QORT));
+	}
+
+	private byte[] activation() {
+		return ByteBuffer.allocate(33).put((byte) 3).put(selection, 96, 32).array();
+	}
+
+	@Test
+	public void duplicateActivationIsNotAnAuthorization() throws Exception {
+		send(seller, selection);
+		send(seller, Arrays.copyOfRange(selection, 96, 128));
+		send(seller, new byte[33]);
+		arm();
+		send(seller, activation());
+		assertEquals(LOCKED, read(state()).mode());
+		assertArrayEquals(new byte[32], read(state()).txid());
+	}
+
+	private void arm() throws Exception {
+		assertEquals(RESERVED, read(state()).mode());
+		send(seller, activation());
+		assertEquals(LOCKED, read(state()).mode());
+	}
+
+	@Test
+	public void unattendedReservationReturnsEscrowWithoutSecrets() throws Exception {
+		send(seller, selection);
+		assertEquals(3, details().getInt("market"));
+		send(buyer, activation());
+		send(buyer, new byte[32]);
+		send(buyer, ByteBuffer.allocate(33).put((byte) 2).put(refund).array());
+		send(seller, Crypto.digest(refund));
+		assertEquals(RESERVED, read(state()).mode());
+		while (repo.getBlockRepository().getBlockchainHeight() < 26) BlockUtils.mintBlock(repo);
+		assertEquals(EXPIRED, read(state()).mode());
+		assertTrue(details().getBoolean("confirmed"));
+		assertArrayEquals(new byte[32], read(state()).witness());
+		assertSellerRefund();
+	}
+
+	@Test
+	public void orphanedActivationRestoresUnfundedReservation() throws Exception {
+		send(seller, selection);
+		arm();
+		BlockUtils.orphanLastBlock(repo);
+		BlockUtils.orphanLastBlock(repo);
+		assertEquals(RESERVED, read(state()).mode());
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		while (repo.getBlockRepository().getBlockchainHeight() < 26) BlockUtils.mintBlock(repo);
+		assertEquals(EXPIRED, read(state()).mode());
+		assertSellerRefund();
+	}
+
+	@Test
+	public void oldOrdersRemainReadableWithoutChangingTheirRefundRule() throws Exception {
+		var old = offer(seller.getAddress(), price, 50_000_000_000L, 24, false);
+		escrow = AtUtils.doDeployAT(repo, seller, old, price + 10_000_000L).getATAccount();
+		send(buyer, "q".repeat(600).getBytes(StandardCharsets.US_ASCII));
+		send(seller, selection);
+		assertEquals(2, details().getInt("market"));
+		while (repo.getBlockRepository().getBlockchainHeight() < 26) BlockUtils.mintBlock(repo);
+		assertEquals(LOCKED, read(state()).mode());
+		send(buyer, refund);
+		assertEquals(LOCKED, read(state()).mode());
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
 	}
 
 	private void assertSellerRefund() throws Exception {
@@ -177,22 +263,42 @@ public class MoneroOfferTests extends Common {
 
 	@Test
 	public void tradingTestnetReserveCoversFullLifetimeRefund() throws Exception {
-		// The default unit-test chain charges 10,000 atomic units per step. Trading testnet charges one.
-		var settings = BlockChain.getInstance().getCiyamAtSettings();
-		long originalFee = settings.feePerStep;
-		try {
-			settings.feePerStep = 1L;
-			int deadline = repo.getBlockRepository().getBlockchainHeight() + 480;
-			var program = offer(seller.getAddress(), price, 50_000_000_000L, deadline);
-			escrow = AtUtils.doDeployAT(repo, seller, program, price + 10_000_000L).getATAccount();
-			authorizedRefund(deadline);
-		} finally {
-			settings.feePerStep = originalFee;
-		}
+		int deadline = repo.getBlockRepository().getBlockchainHeight() + 480;
+		var program = offer(seller.getAddress(), price, 50_000_000_000L, deadline);
+		escrow = AtUtils.doDeployAT(repo, seller, program, price + 10_000_000L).getATAccount();
+		authorizedRefund(deadline);
+	}
+
+	@Test
+	public void highFeeRefundStillAccountsForAllFunds() throws Exception {
+		BlockChain.getInstance().getCiyamAtSettings().feePerStep = originalFee;
+		authorizedRefund(24);
+	}
+
+	@Test
+	public void buyerCanRelayAnOrphanedRefundOnlyAfterExpiry() throws Exception {
+		send(seller, selection);
+		arm();
+		send(buyer, refund);
+		assertEquals(LOCKED, read(state()).mode());
+		while (repo.getBlockRepository().getBlockchainHeight() < 24) BlockUtils.mintBlock(repo);
+		send(buyer, claim);
+		assertEquals(LOCKED, read(state()).mode());
+		send(seller, refund);
+		byte[] revealed = read(state()).witness();
+		assertEquals(REFUNDED, read(state()).mode());
+		BlockUtils.orphanLastBlock(repo);
+		BlockUtils.orphanLastBlock(repo);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		assertEquals(LOCKED, read(state()).mode());
+		send(buyer, revealed);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
 	}
 
 	private void authorizedRefund(int deadline) throws Exception {
 		send(seller, selection);
+		arm();
 		send(seller, Crypto.digest(refund));
 		send(seller, refund);
 		assertEquals(READY, read(state()).mode());

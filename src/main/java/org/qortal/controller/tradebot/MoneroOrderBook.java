@@ -36,7 +36,7 @@ public final class MoneroOrderBook {
 			if (order != null)
 				orders.put(order);
 		}
-		return new JSONObject().put("orders", orders).put("next", candidates.size() == PAGE ? offset + PAGE : JSONObject.NULL);
+		return new JSONObject().put("market", 3).put("orders", orders).put("next", candidates.size() == PAGE ? offset + PAGE : JSONObject.NULL);
 	}
 
 	public static JSONObject describe(Repository repo, DeployAtTransactionData tx, boolean detail) throws DataException {
@@ -60,7 +60,7 @@ public final class MoneroOrderBook {
 		if (!detail && (mode != OFFERING || !confirmed || at.getIsFinished()
 				|| terms.deadline() - tip <= 150 || balance < terms.qort() + 1_000_000L))
 			return null;
-		var result = new JSONObject().put("market", 2).put("signature", Base58.encode(tx.getSignature()))
+		var result = new JSONObject().put("market", terms.market()).put("signature", Base58.encode(tx.getSignature()))
 				.put("seller", seller).put("at", address).put("height", tip).put("deadline", terms.deadline())
 				.put("qort", BigDecimal.valueOf(terms.qort(), 8).stripTrailingZeros().toPlainString())
 				.put("xmr", BigDecimal.valueOf(terms.xmr(), 12).stripTrailingZeros().toPlainString())
