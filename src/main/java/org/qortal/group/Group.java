@@ -733,6 +733,10 @@ public class Group {
 	public void join(JoinGroupTransactionData joinGroupTransactionData) throws DataException {
 		Account joiner = new PublicKeyAccount(this.repository, joinGroupTransactionData.getJoinerPublicKey());
 
+		// Charge up-front, including for pending join requests on closed groups, so the
+		// invite that later converts a request to membership cannot bypass the fee.
+		this.transferJoinFee(joiner, joinGroupTransactionData);
+
 		// Any pending invite?
 		GroupInviteData groupInviteData = this.getInvite(joiner.getAddress());
 
@@ -760,22 +764,6 @@ public class Group {
 			joinGroupTransactionData.setInviteReference(null);
 		}
 
-		// Handle join fee if feature trigger is active.
-		// Use current height + 1 since this transaction will be in the next block.
-		int currentHeight = this.repository.getBlockRepository().getBlockchainHeight();
-		int nextHeight = currentHeight + 1;
-		if (nextHeight >= BlockChain.getInstance().getGroupFeeHeight()) {
-			long joinFee = this.groupData.getJoinFee();
-			if (joinFee > 0) {
-				Account groupOwner = new Account(this.repository, this.groupData.getOwner());
-				joiner.setConfirmedBalance(Asset.QORT, joiner.getConfirmedBalance(Asset.QORT) - joinFee);
-				groupOwner.setConfirmedBalance(Asset.QORT, groupOwner.getConfirmedBalance(Asset.QORT) + joinFee);
-				// Record the fee actually paid so orphaning can reverse the exact amount.
-				// joinFee is not part of the JOIN_GROUP wire format, so this does not affect signatures.
-				joinGroupTransactionData.setJoinFee(joinFee);
-			}
-		}
-
 		// Actually add new member to group
 		this.addMember(joiner.getAddress(), joinGroupTransactionData);
 
@@ -787,24 +775,49 @@ public class Group {
 		}
 	}
 
+	/** Charges the group's join fee from the joiner to the owner, once the feature trigger is active. */
+	private void transferJoinFee(Account joiner, JoinGroupTransactionData joinGroupTransactionData) throws DataException {
+		// Use current height + 1 since this transaction will be in the next block.
+		int nextHeight = this.repository.getBlockRepository().getBlockchainHeight() + 1;
+		if (nextHeight < BlockChain.getInstance().getGroupFeeHeight())
+			return;
+
+		long joinFee = this.groupData.getJoinFee();
+		if (joinFee <= 0)
+			return;
+
+		Account groupOwner = new Account(this.repository, this.groupData.getOwner());
+		joiner.setConfirmedBalance(Asset.QORT, joiner.getConfirmedBalance(Asset.QORT) - joinFee);
+		groupOwner.setConfirmedBalance(Asset.QORT, groupOwner.getConfirmedBalance(Asset.QORT) + joinFee);
+		// Record the fee actually paid so orphaning can reverse the exact amount.
+		// joinFee is not part of the JOIN_GROUP wire format, so this does not affect signatures.
+		joinGroupTransactionData.setJoinFee(joinFee);
+	}
+
+	/** Reverses the fee recorded on the join transaction, during orphaning. */
+	private void reverseJoinFee(Account joiner, JoinGroupTransactionData joinGroupTransactionData) throws DataException {
+		long joinFee = joinGroupTransactionData.getJoinFee();
+		if (joinFee <= 0)
+			return;
+
+		Account groupOwner = new Account(this.repository, this.groupData.getOwner());
+		joiner.setConfirmedBalance(Asset.QORT, joiner.getConfirmedBalance(Asset.QORT) + joinFee);
+		groupOwner.setConfirmedBalance(Asset.QORT, groupOwner.getConfirmedBalance(Asset.QORT) - joinFee);
+	}
+
 	public void unjoin(JoinGroupTransactionData joinGroupTransactionData) throws DataException {
 		Account joiner = new PublicKeyAccount(this.repository, joinGroupTransactionData.getJoinerPublicKey());
 
 		byte[] inviteReference = joinGroupTransactionData.getInviteReference();
+
+		// Reverse the fee for both the join-request-only and membership paths.
+		this.reverseJoinFee(joiner, joinGroupTransactionData);
 
 		// Was this a join-request only?
 		if (inviteReference == null && !groupData.isOpen()) {
 			// Delete join request
 			this.deleteJoinRequest(joiner.getAddress());
 		} else {
-			// Reverse the exact fee that was paid when this membership was created.
-			long joinFee = joinGroupTransactionData.getJoinFee();
-			if (joinFee > 0) {
-				Account groupOwner = new Account(this.repository, this.groupData.getOwner());
-				joiner.setConfirmedBalance(Asset.QORT, joiner.getConfirmedBalance(Asset.QORT) + joinFee);
-				groupOwner.setConfirmedBalance(Asset.QORT, groupOwner.getConfirmedBalance(Asset.QORT) - joinFee);
-			}
-
 			// Any invite to rebuild?
 			if (inviteReference != null) {
 				// Rebuild invite using cache reference to invite transaction
