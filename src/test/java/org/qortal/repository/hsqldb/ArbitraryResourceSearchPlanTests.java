@@ -102,7 +102,7 @@ public class ArbitraryResourceSearchPlanTests extends Common {
                         + "VALUES(100,'alpha','default',0,10),(200,'beta','default',0,20),(100,'gamma','default',0,30)");
             }
             HSQLDBDatabaseUpdates.updateDatabase(connection);
-            assertEquals(58, HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+            assertEquals(59, HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
             SortedMap<Integer, String> columns = new TreeMap<>();
             try (ResultSet indexes = connection.getMetaData().getIndexInfo(null, "PUBLIC", "ARBITRARYRESOURCESCACHE", false, false)) {
                 while (indexes.next()) {
@@ -118,7 +118,7 @@ public class ArbitraryResourceSearchPlanTests extends Common {
             }
             // Reopening/updating a migrated schema must not attempt to recreate the index.
             HSQLDBDatabaseUpdates.updateDatabase(connection);
-            assertEquals(58, HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+            assertEquals(59, HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
             try (Statement statement = connection.createStatement()) { statement.execute("SHUTDOWN"); }
         }
     }

@@ -116,7 +116,9 @@
 		"adminQueryFixHeight": 0,
 		"multipleNamesPerAccountHeight": 0,
 		"mintedBlocksAdjustmentRemovalHeight": 0,
-		"adminCanKickBan": 0
+		"adminCanKickBan": 0,
+		"groupFeeHeight": 0,
+		"groupFeeTimestamp": 0
 	},
 	"genesisInfo": {
 		"version": 4,

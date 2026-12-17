@@ -120,7 +120,9 @@
 		"atValidateHeight": 9999999999999,
 		"onlineAccountsSignatureV2Height": 9999999999999,
 		"assetOrderBoundsHeight": 10,
-		"adminCanKickBan": 20
+		"adminCanKickBan": 20,
+		"groupFeeHeight": 10,
+		"groupFeeTimestamp": 0
 	},
 	"genesisInfo": {
 		"version": 4,

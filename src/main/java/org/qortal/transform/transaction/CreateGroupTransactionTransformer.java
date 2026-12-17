@@ -6,6 +6,7 @@ import com.google.common.primitives.Longs;
 import org.qortal.data.transaction.BaseTransactionData;
 import org.qortal.data.transaction.CreateGroupTransactionData;
 import org.qortal.data.transaction.TransactionData;
+import org.qortal.block.BlockChain;
 import org.qortal.group.Group;
 import org.qortal.group.Group.ApprovalThreshold;
 import org.qortal.transaction.Transaction.TransactionType;
@@ -24,6 +25,7 @@ public class CreateGroupTransactionTransformer extends TransactionTransformer {
 	private static final int IS_OPEN_LENGTH = BOOLEAN_LENGTH;
 	private static final int APPROVAL_THRESHOLD_LENGTH = BYTE_LENGTH;
 	private static final int BLOCK_DELAY_LENGTH = INT_LENGTH;
+	private static final int JOIN_FEE_LENGTH = LONG_LENGTH;
 
 	private static final int EXTRAS_LENGTH = NAME_SIZE_LENGTH + DESCRIPTION_SIZE_LENGTH + IS_OPEN_LENGTH
 			+ APPROVAL_THRESHOLD_LENGTH + BLOCK_DELAY_LENGTH + BLOCK_DELAY_LENGTH;
@@ -45,6 +47,7 @@ public class CreateGroupTransactionTransformer extends TransactionTransformer {
 		layout.add("group transaction approval threshold", TransformationType.BYTE);
 		layout.add("minimum block delay for transaction approvals", TransformationType.INT);
 		layout.add("maximum block delay for transaction approvals", TransformationType.INT);
+		layout.add("group join fee", TransformationType.AMOUNT);
 		layout.add("fee", TransformationType.AMOUNT);
 		layout.add("signature", TransformationType.SIGNATURE);
 	}
@@ -71,6 +74,12 @@ public class CreateGroupTransactionTransformer extends TransactionTransformer {
 
 		int maxBlockDelay = byteBuffer.getInt();
 
+		// The join fee field is only part of the wire format at/after the feature trigger,
+		// leaving historical transactions in their original byte layout.
+		long joinFee = 0L;
+		if (timestamp >= BlockChain.getInstance().getGroupFeeTimestamp())
+			joinFee = byteBuffer.getLong();
+
 		long fee = byteBuffer.getLong();
 
 		byte[] signature = new byte[SIGNATURE_LENGTH];
@@ -78,14 +87,19 @@ public class CreateGroupTransactionTransformer extends TransactionTransformer {
 
 		BaseTransactionData baseTransactionData = new BaseTransactionData(timestamp, txGroupId, reference, creatorPublicKey, fee, signature);
 
-		return new CreateGroupTransactionData(baseTransactionData, groupName, description, isOpen, approvalThreshold, minBlockDelay, maxBlockDelay);
+		return new CreateGroupTransactionData(baseTransactionData, groupName, description, isOpen, approvalThreshold, minBlockDelay, maxBlockDelay, joinFee);
 	}
 
 	public static int getDataLength(TransactionData transactionData) throws TransformationException {
 		CreateGroupTransactionData createGroupTransactionData = (CreateGroupTransactionData) transactionData;
 
-		return getBaseLength(transactionData) + EXTRAS_LENGTH + Utf8.encodedLength(createGroupTransactionData.getGroupName())
+		int length = getBaseLength(transactionData) + EXTRAS_LENGTH + Utf8.encodedLength(createGroupTransactionData.getGroupName())
 				+ Utf8.encodedLength(createGroupTransactionData.getDescription());
+
+		if (transactionData.getTimestamp() >= BlockChain.getInstance().getGroupFeeTimestamp())
+			length += JOIN_FEE_LENGTH;
+
+		return length;
 	}
 
 	public static byte[] toBytes(TransactionData transactionData) throws TransformationException {
@@ -107,6 +121,9 @@ public class CreateGroupTransactionTransformer extends TransactionTransformer {
 			bytes.write(Ints.toByteArray(createGroupTransactionData.getMinimumBlockDelay()));
 
 			bytes.write(Ints.toByteArray(createGroupTransactionData.getMaximumBlockDelay()));
+
+			if (createGroupTransactionData.getTimestamp() >= BlockChain.getInstance().getGroupFeeTimestamp())
+				bytes.write(Longs.toByteArray(createGroupTransactionData.getJoinFee()));
 
 			bytes.write(Longs.toByteArray(createGroupTransactionData.getFee()));
 

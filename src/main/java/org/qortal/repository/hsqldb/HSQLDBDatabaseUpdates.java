@@ -1216,6 +1216,17 @@ public class HSQLDBDatabaseUpdates {
 
 					break;
 
+				case 58:
+					// Group join fee: stored on the group and recorded on the transactions that set
+					// or pay it. The update transaction's column is named new_join_fee to match the
+					// other new_* columns on that table. IF NOT EXISTS keeps the DDL re-runnable
+					// after a partial migration.
+					stmt.execute("ALTER TABLE `GROUPS` ADD COLUMN IF NOT EXISTS join_fee QortalAmount NOT NULL DEFAULT 0");
+					stmt.execute("ALTER TABLE CreateGroupTransactions ADD COLUMN IF NOT EXISTS join_fee QortalAmount NOT NULL DEFAULT 0");
+					stmt.execute("ALTER TABLE UpdateGroupTransactions ADD COLUMN IF NOT EXISTS new_join_fee QortalAmount NOT NULL DEFAULT 0");
+					stmt.execute("ALTER TABLE JoinGroupTransactions ADD COLUMN IF NOT EXISTS join_fee QortalAmount NOT NULL DEFAULT 0");
+					break;
+
 				default:
 					// nothing to do
 					return false;

@@ -98,7 +98,9 @@ public class BlockChain {
 		mintedBlocksAdjustmentRemovalHeight,
 		atValidateHeight,
 		onlineAccountsSignatureV2Height,
-		assetOrderBoundsHeight
+		assetOrderBoundsHeight,
+		groupFeeHeight,
+		groupFeeTimestamp
 	}
 
     // V5.5 Default List of Historic Triggers
@@ -366,6 +368,13 @@ public class BlockChain {
 		// failing validation with a missing-feature-trigger error. Must fit in an int because
 		// getAdminCanKickBanHeight() reads it with intValue().
 		defaultFeatureTriggerHeight.put(FeatureTrigger.adminCanKickBan, (long) Integer.MAX_VALUE);
+		// Same reasoning for the join fee: absent from configs means the fee is never charged.
+		// Must fit an int because getGroupFeeHeight() reads it with intValue().
+		defaultFeatureTriggerHeight.put(FeatureTrigger.groupFeeHeight, (long) Integer.MAX_VALUE);
+		// Wire-format gate for the join fee field, which is only serialized on transactions
+		// created at or after this timestamp. Defaulting to Long.MAX_VALUE keeps historical
+		// transactions in their original byte layout so their signatures still verify.
+		defaultFeatureTriggerHeight.put(FeatureTrigger.groupFeeTimestamp, Long.MAX_VALUE);
 
 		try  {
 			// Attempt to unmarshal JSON stream to BlockChain config
@@ -731,6 +740,14 @@ public class BlockChain {
 
 	public long getAssetOrderBoundsHeight() {
 		return this.featureTriggers.get(FeatureTrigger.assetOrderBoundsHeight.name()).longValue();
+	}
+
+	public int getGroupFeeHeight() {
+		return this.featureTriggers.get(FeatureTrigger.groupFeeHeight.name()).intValue();
+	}
+
+	public long getGroupFeeTimestamp() {
+		return this.featureTriggers.get(FeatureTrigger.groupFeeTimestamp.name()).longValue();
 	}
 
 	// More complex getters for aspects that change by height or timestamp

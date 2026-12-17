@@ -298,7 +298,7 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 				try (java.sql.ResultSet row = statement.executeQuery("SELECT funding_fee, funding_output_index FROM TradeBotStates")) {
 					assertTrue(row.next()); assertNull(row.getObject(1)); assertEquals(0, row.getInt(2));
 				}
-				assertEquals(58, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+				assertEquals(59, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
 				statement.execute("SHUTDOWN");
 			}
 		}
@@ -315,7 +315,7 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 			statement.execute("INSERT INTO TradeBotStates VALUES (X'01')");
 
 			org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.updateDatabase(connection);
-			assertEquals(58, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+			assertEquals(59, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
 			try (java.sql.ResultSet row = statement.executeQuery("SELECT trade_private_key, funding_fee, funding_output_index FROM TradeBotStates")) {
 				assertTrue(row.next()); assertArrayEquals(new byte[] { 1 }, row.getBytes(1));
 				assertNull(row.getObject(2)); assertEquals(0, row.getInt(3)); assertFalse(row.next());
@@ -344,7 +344,7 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 			statement.execute("CREATE TABLE TradeBotStates (funding_fee BIGINT DEFAULT NULL)");
 			statement.execute("INSERT INTO TradeBotStates VALUES (20000)");
 			org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.updateDatabase(connection);
-			assertEquals(58, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+			assertEquals(59, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
 			try (java.sql.ResultSet row = statement.executeQuery("SELECT funding_fee, funding_output_index FROM TradeBotStates")) {
 				assertTrue(row.next()); assertEquals(20000L, row.getLong(1)); assertEquals(0, row.getInt(2));
 			}
@@ -360,7 +360,7 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 			statement.execute("CREATE TABLE TradeBotStates (funding_output_index INT DEFAULT 0 NOT NULL)");
 			statement.execute("INSERT INTO TradeBotStates VALUES (2)");
 			org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.updateDatabase(connection);
-			assertEquals(58, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+			assertEquals(59, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
 			try (java.sql.ResultSet row = statement.executeQuery("SELECT funding_fee, funding_output_index FROM TradeBotStates")) {
 				assertTrue(row.next()); assertNull(row.getObject(1)); assertEquals(2, row.getInt(2));
 			}
