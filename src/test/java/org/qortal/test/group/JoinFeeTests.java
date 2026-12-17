@@ -10,6 +10,7 @@ import org.qortal.block.BlockChain;
 import org.qortal.data.group.GroupData;
 import org.qortal.data.transaction.CreateGroupTransactionData;
 import org.qortal.data.transaction.JoinGroupTransactionData;
+import org.qortal.data.transaction.LeaveGroupTransactionData;
 import org.qortal.data.transaction.UpdateGroupTransactionData;
 import org.qortal.group.Group.ApprovalThreshold;
 import org.qortal.repository.DataException;
@@ -379,6 +380,49 @@ public class JoinFeeTests extends Common {
 			assertTrue("Joiner should be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
 			assertEquals("Joiner should only pay the transaction fee", joinerBefore - join.getFee(), bob.getConfirmedBalance(Asset.QORT));
 			assertEquals("Owner should receive no fee for a zero-fee group", ownerBefore, chloe.getConfirmedBalance(Asset.QORT));
+		}
+	}
+
+	// 15
+	/**
+		* Leaving a paid group must not return the join fee.
+		* <p>
+		* The fee exists to make repeated joins costly, so a refund on leave would defeat it. The
+		* reversal of the fee happens only in Group.unjoin(), which is the orphaning counterpart of
+		* Group.join() and is reachable only from JoinGroupTransaction.orphan() during a chain
+		* reorganisation - never from the user-facing LEAVE_GROUP path.
+		*/
+	@Test
+	public void testLeaveGroupDoesNotRefundJoinFee() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+
+			reachGroupFeeHeight(repository);
+			int groupId = createGroup(repository, chloe, "test-group-leave-no-refund", 500L);
+
+			// Bob joins and pays the join fee.
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId);
+			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Join should be valid after the trigger", ValidationResult.OK, result);
+			mintBlock(repository);
+			assertTrue("Joiner should be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+
+			// Snapshot balances immediately before leaving.
+			long ownerBefore = chloe.getConfirmedBalance(Asset.QORT);
+			long leaverBefore = bob.getConfirmedBalance(Asset.QORT);
+
+			// Bob leaves the group.
+			LeaveGroupTransactionData leave = new LeaveGroupTransactionData(TestTransaction.generateBase(bob), groupId);
+			result = TransactionUtils.signAndImport(repository, leave, bob);
+			assertEquals("Leave should be valid", ValidationResult.OK, result);
+			mintBlock(repository);
+
+			assertFalse("Leaver should no longer be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+			assertEquals("Leaving must not refund the join fee",
+					leaverBefore - leave.getFee(), bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Owner must keep the join fee",
+					ownerBefore, chloe.getConfirmedBalance(Asset.QORT));
 		}
 	}
 }
