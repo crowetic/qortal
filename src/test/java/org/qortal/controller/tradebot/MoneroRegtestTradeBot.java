@@ -10,7 +10,7 @@ import org.qortal.repository.Repository;
 import java.util.Arrays;
 import java.util.HexFormat;
 
-import static org.qortal.controller.tradebot.MoneroRegtestAt.*;
+import static org.qortal.controller.tradebot.MoneroTestnetAt.*;
 
 /**
  * Two isolated test actors. Each poll reloads a TradeBotStates row. The caller
@@ -86,8 +86,8 @@ final class MoneroRegtestTradeBot {
 				&& height + MESSAGE_BLOCKS + QORT_DEPTH - 1 < row.getLockTimeA()
 				&& contract != null && !contract.getIsFinished() && !contract.getHadFatalError()
 				&& !contract.getIsFrozen() && state != null && state.getStateData() != null
-				&& MoneroRegtestAt.matches(state.getStateData(), row, false)
-				&& MoneroRegtestAt.read(state.getStateData()).mode() == LOCKED;
+				&& MoneroTestnetAt.matches(state.getStateData(), row, false)
+				&& MoneroTestnetAt.read(state.getStateData()).mode() == LOCKED;
 	}
 
 	// Record the exact wallet draft before relay, even when its response
@@ -135,7 +135,7 @@ final class MoneroRegtestTradeBot {
 		var state = repository.getATRepository().getLatestATState(at);
 		if (repository.getBlockRepository().getBlockchainHeight() - state.getHeight() + 1 < QORT_DEPTH)
 			return null;
-		return MoneroRegtestAt.read(state.getStateData()).witness();
+		return MoneroTestnetAt.read(state.getStateData()).witness();
 	}
 
 	// READY includes a public txid. Claim/refund requests identify the
@@ -169,11 +169,11 @@ final class MoneroRegtestTradeBot {
 		var state = repository.getATRepository().getLatestATState(at);
 		var contract = repository.getATRepository().fromATAddress(at);
 		if (state == null || contract == null || contract.getHadFatalError() || contract.getIsFrozen()
-				|| !MoneroRegtestAt.matches(state.getStateData(), row, role == Role.SELLER)) {
+				|| !MoneroTestnetAt.matches(state.getStateData(), row, role == Role.SELLER)) {
 			save(row, Phase.HOLD);
 			return null;
 		}
-		var lock = MoneroRegtestAt.read(state.getStateData());
+		var lock = MoneroTestnetAt.read(state.getStateData());
 		if (contract.getIsFinished() != (lock.mode() == PAID || lock.mode() == REFUNDED)) {
 			save(row, Phase.HOLD);
 			return null;
@@ -242,7 +242,7 @@ final class MoneroRegtestTradeBot {
 			var prior = repository.getATRepository().getATStateAtHeight(at, height - QORT_DEPTH + 1);
 			if (prior == null || prior.getStateData() == null)
 				return null;
-			var ready = MoneroRegtestAt.read(prior.getStateData());
+			var ready = MoneroTestnetAt.read(prior.getStateData());
 			if (ready.mode() != READY || !Arrays.equals(ready.txid(), txid))
 				return null;
 			save(row, Phase.CLAIM_SENT);

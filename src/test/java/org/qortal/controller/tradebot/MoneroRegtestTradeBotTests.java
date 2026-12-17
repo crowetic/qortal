@@ -13,7 +13,7 @@ import org.qortal.test.common.Common;
 import java.util.HexFormat;
 
 import static org.junit.Assert.*;
-import static org.qortal.controller.tradebot.MoneroRegtestAt.*;
+import static org.qortal.controller.tradebot.MoneroTestnetAt.*;
 import static org.qortal.controller.tradebot.MoneroRegtestSwap.*;
 import static org.qortal.controller.tradebot.MoneroRegtestTradeBot.*;
 
@@ -36,6 +36,21 @@ public class MoneroRegtestTradeBotTests extends Common {
 	public void close() throws Exception {
 		if (repo != null)
 			repo.close();
+	}
+
+	@Test
+	public void recognizesOnlyCanonicalCreationBoundToActualSeller() throws Exception {
+		var program = MoneroTestnetAt.create(swap.seller.getAddress(), swap.buyer.getAddress(),
+				Crypto.digest(BUY), Crypto.digest(SELL), JOINT, QORT, XMR, DEADLINE);
+		assertTrue(MoneroTestnetAt.isProgram(program, swap.seller.getAddress()));
+		assertFalse(MoneroTestnetAt.isProgram(program, swap.buyer.getAddress()));
+		assertFalse(MoneroTestnetAt.isProgram(new byte[100], swap.seller.getAddress()));
+		assertEquals(830, program.length);
+		for (int offset : new int[] { 0, 20, 300, 461, 462, 829 }) {
+			program[offset] ^= 1;
+			assertFalse(MoneroTestnetAt.isProgram(program, swap.seller.getAddress()));
+			program[offset] ^= 1;
+		}
 	}
 
 	@Test

@@ -21,6 +21,13 @@ import org.qortal.crosschain.LitecoinACCTv3;
 import org.qortal.crosschain.PirateChainACCTv3;
 import org.qortal.crosschain.RavencoinACCTv3;
 import org.qortal.data.at.ATData;
+import org.qortal.block.BlockChain;
+import org.qortal.controller.tradebot.MoneroTestnetAt;
+import org.qortal.account.Account;
+import org.qortal.asset.Asset;
+import org.qortal.crypto.Crypto;
+import org.json.JSONObject;
+import java.util.HexFormat;
 import org.qortal.data.at.ATDataDisplayDetail;
 import org.qortal.data.at.ATStateData;
 import org.qortal.data.transaction.DeployAtTransactionData;
@@ -28,6 +35,7 @@ import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
 import org.qortal.repository.RepositoryManager;
 import org.qortal.settings.Settings;
+import org.qortal.transaction.DeployAtTransaction;
 import org.qortal.transaction.Transaction;
 import org.qortal.transaction.Transaction.ValidationResult;
 import org.qortal.transform.TransformationException;
@@ -53,6 +61,68 @@ public class AtResource {
 
 	@Context
 	HttpServletRequest request;
+
+	/** Public chain evidence only. Never accept a private wallet key or spend share here. */
+	@GET
+	@Path("/xmr/{signature}")
+	@Produces(MediaType.APPLICATION_JSON)
+	@Operation(summary = "Inspect a confirmed matched XMR deployment on the open trading test chain")
+	public String xmrTestnetState(@PathParam("signature") String signature) {
+		if (!Settings.getInstance().isTestNet() || !BlockChain.getInstance().isTestChain()
+				|| BlockChain.getInstance().getAtValidateHeight() != Integer.MAX_VALUE)
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+		byte[] id;
+		try {
+			if (signature == null || signature.length() < 64 || signature.length() > 88)
+				throw new NumberFormatException();
+			id = Base58.decode(signature);
+			if (id.length != 64)
+				throw new NumberFormatException();
+		} catch (NumberFormatException e) {
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_SIGNATURE);
+		}
+		try (Repository repo = RepositoryManager.getRepository()) {
+			if (!(repo.getTransactionRepository().fromSignature(id) instanceof DeployAtTransactionData deploy)
+					|| deploy.getBlockHeight() == null || deploy.getBlockHeight() < 1 || deploy.getAssetId() != 0)
+				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.TRANSACTION_UNKNOWN);
+			String seller = Crypto.toAddress(deploy.getCreatorPublicKey());
+			if (!MoneroTestnetAt.isProgram(deploy.getCreationBytes(), seller))
+				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+			DeployAtTransaction.ensureATAddress(deploy);
+			String address = deploy.getAtAddress();
+			ATData at = repo.getATRepository().fromATAddress(address);
+			ATStateData state = repo.getATRepository().getLatestATState(address);
+			if (at == null || state == null || state.getStateData() == null || at.getHadFatalError() || at.getIsFrozen())
+				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+			var evidence = MoneroTestnetAt.read(state.getStateData());
+			int height = repo.getBlockRepository().getBlockchainHeight();
+			boolean confirmed = switch (evidence.mode()) {
+				case MoneroTestnetAt.LOCKED -> height - deploy.getBlockHeight() >= 2;
+				case MoneroTestnetAt.READY -> {
+					var prior = repo.getATRepository().getATStateAtHeight(address, height - 2);
+					if (prior == null || prior.getStateData() == null)
+						yield false;
+					var then = MoneroTestnetAt.read(prior.getStateData());
+					yield then.mode() == evidence.mode() && java.util.Arrays.equals(then.txid(), evidence.txid());
+				}
+				case MoneroTestnetAt.PAID, MoneroTestnetAt.REFUNDED -> at.getIsFinished() && height - state.getHeight() >= 2;
+				default -> false;
+			};
+			var hex = HexFormat.of();
+			long paid = at.getIsFinished()
+					? MoneroTestnetAt.paidToBuyer(repo, address, deploy.getCreationBytes(), state.getHeight()) : 0L;
+			long balance = new Account(repo, address).getConfirmedBalance(Asset.QORT);
+			return new JSONObject().put("at", address).put("seller", seller)
+					.put("paid", Long.toString(paid)).put("balance", Long.toString(balance))
+					.put("description", deploy.getDescription()).put("amount", Long.toString(deploy.getAmount()))
+					.put("creation", hex.formatHex(deploy.getCreationBytes())).put("mode", evidence.mode())
+					.put("txid", hex.formatHex(evidence.txid())).put("witness", hex.formatHex(evidence.witness()))
+					.put("finished", at.getIsFinished()).put("deployed", deploy.getBlockHeight())
+					.put("updated", state.getHeight()).put("height", height).put("confirmed", confirmed).toString();
+		} catch (DataException e) {
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
+		}
+	}
 
 	@GET
 	@Path("/byfunction/{codehash}")

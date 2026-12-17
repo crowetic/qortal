@@ -7,6 +7,10 @@ import org.qortal.at.QortalFunctionCode;
 import org.qortal.crypto.Crypto;
 import org.qortal.data.crosschain.TradeBotData;
 import org.qortal.utils.Base58;
+import org.qortal.asset.Asset;
+import org.qortal.data.transaction.ATTransactionData;
+import org.qortal.repository.DataException;
+import org.qortal.repository.Repository;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
@@ -15,18 +19,19 @@ import static org.ciyam.at.FunctionCode.*;
 import static org.ciyam.at.OpCode.*;
 
 /**
- * A matched pair, never a public offer. Test classpath only. These hash locks
- * do not prove that the committed shares open a Monero output. Publication
- * can leak a share before its QORT transfer becomes irreversible.
+ * Matched QORT/XMR AT for the open trading test chain. Neither the VM nor this
+ * decoder verifies a Monero deposit. The seller authorizes its exact txid,
+ * then the buyer may reveal the claim witness. The seller must remain able to
+ * publish the refund witness. This is not a mainnet ACCT registration.
  */
-final class MoneroRegtestAt {
-	static final int LOCKED = 0, READY = 1, PAID = 2, REFUNDED = 3;
+public final class MoneroTestnetAt {
+	public static final int LOCKED = 0, READY = 1, PAID = 2, REFUNDED = 3;
 	private static final int SELLER = 0, BUYER = 4, CLAIM_HASH = 8, REFUND_HASH = 12, JOINT = 16;
 	private static final int QORT = 20, XMR = 21, DEADLINE = 22, TYPE = 23, SIZE = 24;
 	private static final int SENDER_PTR = 25, DATA_PTR = 26, CLAIM_PTR = 27, REFUND_PTR = 28, BUYER_PTR = 29;
 	private static final int SENDER = 30, DATA = 34, TXID = 38, MODE = 42, CURSOR = 43, NOW = 44, TEMP = 45;
 
-	record State(int mode, byte[] txid, byte[] witness) {}
+	public record State(int mode, byte[] txid, byte[] witness) {}
 
 	static boolean matches(byte[] state, TradeBotData row, boolean seller) {
 		ByteBuffer b = ByteBuffer.wrap(state).slice(MachineState.HEADER_LENGTH, (TEMP + 1) * 8);
@@ -42,7 +47,7 @@ final class MoneroRegtestAt {
 				&& b.getLong(DEADLINE * 8) == Timestamp.toLong(row.getLockTimeA() - 1, 0);
 	}
 
-	static State read(byte[] state) {
+	public static State read(byte[] state) {
 		ByteBuffer b = ByteBuffer.wrap(state).slice(MachineState.HEADER_LENGTH, (TEMP + 1) * 8);
 		int mode = Math.toIntExact(b.getLong(MODE * 8));
 		byte[] txid = new byte[32], witness = new byte[32];
@@ -52,7 +57,39 @@ final class MoneroRegtestAt {
 		return new State(mode, txid, witness);
 	}
 
-	static byte[] create(String seller, String buyer, byte[] claim, byte[] refund, byte[] joint,
+	/** Confirm actual QORT movement independently of the contract's mode flag. */
+	public static long paidToBuyer(Repository repo, String address, byte[] creation, int height) throws DataException {
+		var block = repo.getBlockRepository().fromHeight(height);
+		if (block == null)
+			return 0L;
+		int start = creation.length - (TEMP + 1) * 8 + BUYER * 8;
+		String buyer = Base58.encode(Arrays.copyOfRange(creation, start, start + 25));
+		long total = 0L;
+		for (var transaction : repo.getBlockRepository().getTransactionsFromSignature(block.getSignature()))
+			if (transaction instanceof ATTransactionData payment && address.equals(payment.getATAddress())
+					&& buyer.equals(payment.getRecipient()) && payment.getAmount() != null
+					&& payment.getAssetId() != null && payment.getAssetId() == Asset.QORT)
+				total = Math.addExact(total, payment.getAmount());
+		return total;
+	}
+
+	/** Verify the entire creation program before interpreting any live state. */
+	public static boolean isProgram(byte[] bytes, String creator) {
+		if (bytes == null || bytes.length < (TEMP + 1) * 8)
+			return false;
+		try {
+			ByteBuffer b = ByteBuffer.wrap(bytes, bytes.length - (TEMP + 1) * 8, (TEMP + 1) * 8).slice();
+			byte[] buyer = new byte[25], claim = new byte[32], refund = new byte[32], joint = new byte[32];
+			b.get(BUYER * 8, buyer).get(CLAIM_HASH * 8, claim).get(REFUND_HASH * 8, refund).get(JOINT * 8, joint);
+			int deadline = (int) (b.getLong(DEADLINE * 8) >>> 32) + 1;
+			return Arrays.equals(bytes, create(creator, Base58.encode(buyer), claim, refund, joint,
+					b.getLong(QORT * 8), b.getLong(XMR * 8), deadline));
+		} catch (Exception e) {
+			return false;
+		}
+	}
+
+	public static byte[] create(String seller, String buyer, byte[] claim, byte[] refund, byte[] joint,
 			long qort, long xmr, int deadline) throws Exception {
 		if (seller.equals(buyer) || !Crypto.isValidAddress(seller) || !Crypto.isValidAddress(buyer)
 				|| claim.length != 32 || refund.length != 32 || joint.length != 32 || Arrays.equals(claim, refund)

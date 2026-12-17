@@ -20,7 +20,7 @@ import java.io.InputStreamReader;
 import java.util.HexFormat;
 
 import static org.junit.Assert.*;
-import static org.qortal.controller.tradebot.MoneroRegtestAt.*;
+import static org.qortal.controller.tradebot.MoneroTestnetAt.*;
 import static org.qortal.controller.tradebot.MoneroRegtestTradeBot.*;
 
 /** Disposable counterpart to tools/xmr-trading/verify-wallet-transport.mjs. */
@@ -30,13 +30,13 @@ public final class MoneroRegtestSwap {
 	final Repository repo;
 	final PrivateKeyAccount seller, buyer;
 	final Account at;
-	final byte[] programDigest;
+	final byte[] programDigest, program;
 
 	MoneroRegtestSwap(Repository repo, byte[] claimHash, byte[] refundHash, byte[] joint) throws Exception {
 		this.repo = repo;
 		seller = Common.getTestAccount(repo, "bob");
 		buyer = Common.getTestAccount(repo, "chloe");
-		var program = MoneroRegtestAt.create(seller.getAddress(), buyer.getAddress(),
+		program = MoneroTestnetAt.create(seller.getAddress(), buyer.getAddress(),
 				claimHash, refundHash, joint, QORT, XMR, DEADLINE);
 		programDigest = Crypto.digest(program);
 		at = AtUtils.doDeployAT(repo, seller, program, QORT * 2).getATAccount();
@@ -60,7 +60,7 @@ public final class MoneroRegtestSwap {
 
 	State state() throws Exception {
 		var data = repo.getATRepository().getLatestATState(at.getAddress());
-		return MoneroRegtestAt.read(data.getStateData());
+		return MoneroTestnetAt.read(data.getStateData());
 	}
 
 	void submit(PrivateKeyAccount sender, byte[] payload) throws Exception {
@@ -128,6 +128,7 @@ public final class MoneroRegtestSwap {
 		assertArrayEquals(witness, state().witness());
 		assertTrue(repo.getATRepository().fromATAddress(at.getAddress()).getIsFinished());
 		assertEquals(0, at.getConfirmedBalance(Asset.QORT));
+		assertEquals(refund ? 0L : QORT, MoneroTestnetAt.paidToBuyer(repo, at.getAddress(), program, height));
 		assertEquals(before + (refund ? 0 : QORT), buyer.getConfirmedBalance(Asset.QORT));
 		assertEquals(beforeSeller + escrow - fees - (refund ? 0 : QORT), seller.getConfirmedBalance(Asset.QORT));
 		for (Role r : Role.values()) {
