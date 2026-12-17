@@ -1,11 +1,14 @@
 package org.qortal.controller.tradebot;
 
+import org.ciyam.at.MachineState;
 import org.junit.*;
 import org.qortal.account.Account;
 import org.qortal.account.PrivateKeyAccount;
 import org.qortal.asset.Asset;
 import org.qortal.block.BlockChain;
 import org.qortal.crypto.Crypto;
+import org.qortal.crypto.Qortal25519Extras;
+import org.qortal.data.transaction.ATTransactionData;
 import org.qortal.data.transaction.BaseTransactionData;
 import org.qortal.data.transaction.MessageTransactionData;
 import org.qortal.group.Group;
@@ -19,15 +22,23 @@ import org.qortal.test.common.TransactionUtils;
 import org.qortal.transaction.MessageTransaction;
 import org.qortal.utils.Base58;
 
+import javax.crypto.AEADBadTagException;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
 
 import static org.junit.Assert.*;
 import static org.qortal.controller.tradebot.MoneroTestnetAt.*;
 
 public class MoneroOfferTests extends Common {
+	private static final int DEADLINE = 24;
 	private Repository repo;
 	private Long originalFee;
 	private PrivateKeyAccount seller, buyer;
@@ -46,7 +57,7 @@ public class MoneroOfferTests extends Common {
 		repo = RepositoryManager.getRepository();
 		seller = Common.getTestAccount(repo, "bob");
 		buyer = Common.getTestAccount(repo, "chloe");
-		var program = offer(seller.getAddress(), price, 50_000_000_000L, 24);
+		var program = offer(seller.getAddress(), price, 50_000_000_000L, DEADLINE);
 		assertNotNull(offerTerms(program, seller.getAddress()));
 		assertNull(offerTerms(program, buyer.getAddress()));
 		escrow = AtUtils.doDeployAT(repo, seller, program, price + 10_000_000L).getATAccount();
@@ -211,7 +222,7 @@ public class MoneroOfferTests extends Common {
 
 	@Test
 	public void oldOrdersRemainReadableWithoutChangingTheirRefundRule() throws Exception {
-		var old = offer(seller.getAddress(), price, 50_000_000_000L, 24, false);
+		var old = offer(seller.getAddress(), price, 50_000_000_000L, DEADLINE, false);
 		escrow = AtUtils.doDeployAT(repo, seller, old, price + 10_000_000L).getATAccount();
 		send(buyer, "q".repeat(600).getBytes(StandardCharsets.US_ASCII));
 		send(seller, selection);
@@ -258,7 +269,7 @@ public class MoneroOfferTests extends Common {
 
 	@Test
 	public void authorizedRefundNeedsDeadlineAndWitness() throws Exception {
-		authorizedRefund(24);
+		authorizedRefund(DEADLINE);
 	}
 
 	@Test
@@ -272,7 +283,7 @@ public class MoneroOfferTests extends Common {
 	@Test
 	public void highFeeRefundStillAccountsForAllFunds() throws Exception {
 		BlockChain.getInstance().getCiyamAtSettings().feePerStep = originalFee;
-		authorizedRefund(24);
+		authorizedRefund(DEADLINE);
 	}
 
 	@Test
@@ -281,7 +292,7 @@ public class MoneroOfferTests extends Common {
 		arm();
 		send(buyer, refund);
 		assertEquals(LOCKED, read(state()).mode());
-		while (repo.getBlockRepository().getBlockchainHeight() < 24) BlockUtils.mintBlock(repo);
+		while (repo.getBlockRepository().getBlockchainHeight() < DEADLINE) BlockUtils.mintBlock(repo);
 		send(buyer, claim);
 		assertEquals(LOCKED, read(state()).mode());
 		send(seller, refund);
@@ -294,6 +305,194 @@ public class MoneroOfferTests extends Common {
 		send(buyer, revealed);
 		assertEquals(REFUNDED, read(state()).mode());
 		assertSellerRefund();
+	}
+
+	// Model Hub's disposable spend shares. The fixture uses a synthetic address
+	// commitment and does not create a Monero deposit or a signed XMR spend.
+	private byte[] bindTestShares() throws Exception {
+		new SecureRandom().nextBytes(refund);
+		return bindTestShares(refund);
+	}
+
+	private byte[] bindTestShares(byte[] sellerSpendSeed) throws Exception {
+		new SecureRandom().nextBytes(claim);
+		byte[] joint = Qortal25519Extras.aggregatePublicKeys(
+				List.of(Crypto.toPublicKey(claim), Crypto.toPublicKey(sellerSpendSeed)));
+		assertNotNull(joint);
+		ByteBuffer.wrap(selection).position(32).put(Crypto.digest(claim)).put(Crypto.digest(refund))
+				.put(Crypto.digest(joint));
+		send(seller, selection);
+		arm();
+		return joint;
+	}
+
+	private Account deployRelay(byte[] message, byte[]... attachments) throws Exception {
+		return AtUtils.doDeployAT(repo, seller, MoneroRefundRelay.create(escrow.getAddress(), DEADLINE, message, attachments),
+				10_000_000L).getATAccount();
+	}
+
+	private byte[] publicData(Account relay) throws Exception {
+		byte[] snapshot = repo.getATRepository().getLatestATState(relay.getAddress()).getStateData();
+		return MachineState.extractDataBytes(snapshot);
+	}
+
+	private void checkRelay(Account relay, byte[] expected) throws Exception {
+		assertTrue(repo.getBlockRepository().getBlockchainHeight() < DEADLINE);
+		while (repo.getBlockRepository().getBlockchainHeight() < DEADLINE) {
+			assertFalse(repo.getATRepository().fromATAddress(relay.getAddress()).getIsFinished());
+			BlockUtils.mintBlock(repo);
+			var block = repo.getBlockRepository().getLastBlock();
+			var messages = repo.getBlockRepository().getTransactionsFromSignature(block.getSignature()).stream()
+					.filter(ATTransactionData.class::isInstance).map(ATTransactionData.class::cast)
+					.filter(tx -> relay.getAddress().equals(tx.getATAddress()) && tx.getMessage() != null).toList();
+			if (block.getHeight() < DEADLINE) {
+				assertTrue(messages.isEmpty());
+			} else {
+				assertEquals(1, messages.size());
+				assertEquals(escrow.getAddress(), messages.getFirst().getRecipient());
+				assertArrayEquals(expected, messages.getFirst().getMessage());
+			}
+		}
+		assertTrue(repo.getATRepository().fromATAddress(relay.getAddress()).getIsFinished());
+		BlockUtils.mintBlock(repo);
+	}
+
+	@Test
+	public void timedRelayDelaysMessageButExposesSpendShareImmediately() throws Exception {
+		byte[] joint = bindTestShares();
+		Account relay = deployRelay(refund);
+		assertEquals(LOCKED, read(state()).mode());
+		byte[] observed = Arrays.copyOf(publicData(relay), 32);
+		assertArrayEquals(refund, observed);
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(claim, observed));
+		checkRelay(relay, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertArrayEquals(observed, read(state()).witness());
+		assertSellerRefund();
+	}
+
+	@Test
+	public void timedCommitmentAloneLeavesActivatedEscrowLocked() throws Exception {
+		bindTestShares();
+		byte[] commitment = Crypto.digest(refund);
+		Account relay = deployRelay(commitment);
+		checkRelay(relay, commitment);
+		assertEquals(LOCKED, read(state()).mode());
+		assertTrue(escrow.getConfirmedBalance(Asset.QORT) >= price);
+		assertFalse(repo.getATRepository().fromATAddress(escrow.getAddress()).getIsFinished());
+	}
+
+	@Test
+	public void accountEncryptionRestrictsReadersButBothRecipientsCanOpenBeforeRelease() throws Exception {
+		byte[] joint = bindTestShares();
+		// Each party independently wraps its own disposable seed for the other.
+		byte[] forBuyer = seal(buyer.getPublicKey(), refund);
+		byte[] forSeller = seal(seller.getPublicKey(), claim);
+		byte[] commitment = Crypto.digest(refund);
+		Account relay = deployRelay(commitment, forBuyer, forSeller);
+
+		// Use only the publicly readable AT data and each reader's local keys.
+		var data = ByteBuffer.wrap(publicData(relay)).position(MoneroRefundRelay.ATTACHMENT_OFFSET);
+		byte[] first = new byte[forBuyer.length], second = new byte[forSeller.length];
+		data.get(first).get(second);
+		var outsider = Common.getTestAccount(repo, "alice");
+		assertThrows(AEADBadTagException.class, () -> unseal(outsider, first));
+		assertThrows(AEADBadTagException.class, () -> unseal(outsider, second));
+		assertThrows(AEADBadTagException.class, () -> unseal(seller, first));
+		assertThrows(AEADBadTagException.class, () -> unseal(buyer, second));
+		assertEquals(LOCKED, read(state()).mode());
+		assertFalse(repo.getATRepository().fromATAddress(relay.getAddress()).getIsFinished());
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(claim, unseal(buyer, first)));
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(refund, unseal(seller, second)));
+		checkRelay(relay, commitment);
+		assertEquals(LOCKED, read(state()).mode());
+	}
+
+	@Test
+	public void accountPlusRefundSecretStillRequiresAnOnlinePublisher() throws Exception {
+		// Experimental semantics. V3 checks the hash of an independent release
+		// token here. Current Hub expects the witness itself to be the spend seed.
+		byte[] sellerSeed = new byte[32];
+		new SecureRandom().nextBytes(sellerSeed);
+		new SecureRandom().nextBytes(refund);
+		byte[] joint = bindTestShares(sellerSeed);
+		byte[] commitment = Crypto.digest(refund);
+		byte[] encrypted = seal(buyer.getPublicKey(), sellerSeed, refund);
+		Account relay = deployRelay(commitment, encrypted);
+		byte[] copy = Arrays.copyOfRange(publicData(relay), MoneroRefundRelay.ATTACHMENT_OFFSET,
+				MoneroRefundRelay.ATTACHMENT_OFFSET + encrypted.length);
+		assertThrows(AEADBadTagException.class, () -> unseal(buyer, copy));
+		checkRelay(relay, commitment);
+		assertEquals(LOCKED, read(state()).mode());
+		assertThrows(AEADBadTagException.class, () -> unseal(buyer, copy, commitment));
+
+		// The missing input becomes useful as soon as the seller discloses it.
+		// Waiting for confirmation is voluntary for the recipient.
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		byte[] released = read(state()).witness();
+		var outsider = Common.getTestAccount(repo, "alice");
+		assertThrows(AEADBadTagException.class, () -> unseal(outsider, copy, released));
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(claim, unseal(buyer, copy, released)));
+		assertSellerRefund();
+	}
+
+	// Test fixture only. Each envelope contains a fresh public key, a 12-byte
+	// nonce, ciphertext and tag, then four bytes of AT word alignment.
+	private byte[] seal(byte[] recipient, byte[] seed, byte... token) throws Exception {
+		byte[] ephemeral = new byte[32], nonce = new byte[12];
+		var random = new SecureRandom();
+		random.nextBytes(ephemeral);
+		random.nextBytes(nonce);
+		byte[] shared = Crypto.getSharedSecret(ephemeral, recipient);
+		byte[] encrypted = cipher(Cipher.ENCRYPT_MODE, shared, nonce, token).doFinal(seed);
+		return ByteBuffer.allocate(96).put(Crypto.toPublicKey(ephemeral)).put(nonce).put(encrypted).array();
+	}
+
+	private byte[] unseal(PrivateKeyAccount reader, byte[] envelope, byte... token) throws Exception {
+		byte[] sender = new byte[32], nonce = new byte[12], ciphertext = new byte[48];
+		ByteBuffer.wrap(envelope).get(sender).get(nonce).get(ciphertext);
+		return cipher(Cipher.DECRYPT_MODE, reader.getSharedSecret(sender), nonce, token).doFinal(ciphertext);
+	}
+
+	private Cipher cipher(int mode, byte[] shared, byte[] nonce, byte[] token) throws Exception {
+		var cipher = Cipher.getInstance("AES/GCM/NoPadding");
+		byte[] key = Crypto.digest(ByteBuffer.allocate(shared.length + token.length).put(shared).put(token).array());
+		cipher.init(mode, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
+		cipher.updateAAD(Base58.decode(escrow.getAddress()));
+		return cipher;
+	}
+
+	@Test
+	public void orphanedPayoutCannotRevokeDisclosedClaimShare() throws Exception {
+		byte[] joint = bindTestShares();
+		send(seller, Crypto.digest(refund)); // Synthetic funding authorization
+		assertEquals(READY, read(state()).mode());
+		send(buyer, claim);
+		assertEquals(PAID, read(state()).mode());
+		byte[] observed = read(state()).witness();
+		assertEquals(price, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(),
+				repo.getBlockRepository().getBlockchainHeight()));
+		BlockUtils.orphanBlocks(repo, 2);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		assertEquals(READY, read(state()).mode());
+		while (repo.getBlockRepository().getBlockchainHeight() < DEADLINE) BlockUtils.mintBlock(repo);
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(refund, observed));
+	}
+
+	private static class TestSpend extends Qortal25519Extras {
+		// Same scalar addition as Hub unlock(). Only use synthetic seeds.
+		static byte[] publicFromSeeds(byte[] first, byte[] second) {
+			var a = new BigInteger(1, org.bouncycastle.util.Arrays.reverse(toX25519PrivateKey(first)));
+			var b = new BigInteger(1, org.bouncycastle.util.Arrays.reverse(toX25519PrivateKey(second)));
+			byte[] sum = org.bouncycastle.util.Arrays.reverse(a.add(b).toByteArray());
+			byte[] point = new byte[32];
+			scalarMultBaseEncoded(reduceScalar(Arrays.copyOf(sum, 64)), point, 0);
+			return point;
+		}
 	}
 
 	private void authorizedRefund(int deadline) throws Exception {
