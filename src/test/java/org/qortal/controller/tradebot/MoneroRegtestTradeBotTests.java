@@ -154,7 +154,57 @@ public class MoneroRegtestTradeBotTests extends Common {
 		assertEquals(READY, swap.state().mode());
 	}
 
+	@Test
+	public void fundingDepthIsRecheckedAndLastMinuteFundingIsBlocked() throws Exception {
+		BlockUtils.orphanLastBlock(repo);
+		assertFalse(swap.actor(Role.BUYER).canFund());
+		BlockUtils.mintBlock(repo);
+		assertTrue(swap.actor(Role.BUYER).canFund());
+		BlockUtils.mintBlocks(repo, DEADLINE - 6 - repo.getBlockRepository().getBlockchainHeight());
+		assertFalse(swap.actor(Role.BUYER).canFund());
+		assertNull(swap.actor(Role.SELLER).progress(FUNDED));
+	}
+
+	@Test
+	public void cancellationDuringRelayWaitsForPinnedDepositToMature() throws Exception {
+		swap.actor(Role.BUYER).pinDraft(FUNDED.txid());
+		var shallow = new Deposit(FUNDED.txid(), JOINT, XMR, 1, false);
+		assertFalse(swap.actor(Role.BUYER).canFund());
+		assertNull(swap.actor(Role.BUYER).progress(shallow));
+		assertEquals(Phase.DEPOSIT_PENDING, swap.actor(Role.BUYER).phase());
+		swap.submit(swap.seller, swap.actor(Role.SELLER).cancelBeforeFunding());
+		BlockUtils.mintBlock(repo);
+		assertNull(swap.actor(Role.BUYER).progress(shallow));
+		BlockUtils.mintBlocks(repo, QORT_DEPTH - 1);
+		assertNull(swap.actor(Role.BUYER).confirmedWitness(null));
+		assertNull(swap.actor(Role.BUYER).confirmedWitness(shallow));
+		assertArrayEquals(SELL, swap.actor(Role.BUYER).confirmedWitness(FUNDED));
+	}
+
+	@Test
+	public void lossOfMoneroDepthPreventsSweep() throws Exception {
+		swap.ready(FUNDED);
+		swap.finish(FUNDED, false);
+		BlockUtils.mintBlocks(repo, QORT_DEPTH - 1);
+		assertNull(swap.actor(Role.SELLER).confirmedWitness(new Deposit(FUNDED.txid(), JOINT, XMR, 9, true)));
+		assertEquals(Phase.HOLD, swap.actor(Role.SELLER).phase());
+		assertNull(swap.actor(Role.SELLER).confirmedWitness(FUNDED));
+	}
+
 	private void orphan() throws Exception {
+		boolean paid = swap.state().mode() == PAID;
+		var recipient = paid ? Role.SELLER : Role.BUYER;
+		var other = paid ? Role.BUYER : Role.SELLER;
+		for (int depth = 1; depth < QORT_DEPTH; depth++) {
+			assertNull(swap.actor(recipient).confirmedWitness(FUNDED));
+			BlockUtils.mintBlock(repo);
+		}
+		assertArrayEquals(paid ? BUY : SELL, swap.actor(recipient).confirmedWitness(FUNDED));
+		assertNull(swap.actor(other).confirmedWitness(FUNDED));
+		for (int i = 1; i < QORT_DEPTH; i++) {
+			BlockUtils.orphanLastBlock(repo);
+			assertNull(swap.actor(recipient).confirmedWitness(FUNDED));
+		}
 		BlockUtils.orphanLastBlock(repo);
 		assertEquals(READY, swap.state().mode());
 		assertTrue(swap.at.getConfirmedBalance(Asset.QORT) > QORT);

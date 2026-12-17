@@ -55,6 +55,11 @@ export async function startSwap({ scenario, core, hub, classpath, dir }) {
   assert.deepEqual(locked, ['SWAP', 'LOCKED', '100000000', '100000000001']);
   console.log('Matched QORT AT locked 1 QORT plus reserve. Both tradebot rows persisted');
 
+  async function pinDraft(txid) {
+    java.stdin.write(txid + '\n');
+    assert.deepEqual(await read(), ['SWAP', 'PINNED']);
+  }
+
   async function settle({ monero, endpoint, draft, payment, receiver, sender, bridge, events, waitFor, mine }) {
     const amount = BigInt(payment.amountAtomic);
     const config = { networkType: monero.MoneroNetworkType.MAINNET, regtest: true,
@@ -72,7 +77,7 @@ export async function startSwap({ scenario, core, hub, classpath, dir }) {
 
     // No spend key during deposit detection. Bind by exact txid, stealth
     // output scan, amount, maturity and the intended shared address.
-    const depth = await scan({ primaryAddress: address, privateViewKey }, async wallet => {
+    const observe = () => scan({ primaryAddress: address, privateViewKey }, async wallet => {
       assert.equal(await wallet.getPrimaryAddress(), address);
       assert.equal(await wallet.isViewOnly(), true);
       const tx = await wallet.getTx(draft.txId);
@@ -82,8 +87,16 @@ export async function startSwap({ scenario, core, hub, classpath, dir }) {
       assert(tx.getNumConfirmations() >= 10);
       return tx.getNumConfirmations();
     });
-    console.log('View-only scan confirmed the exact joint deposit, depth', depth);
-    java.stdin.end([draft.txId, hash(address), String(amount), String(depth), 'true'].join('\n') + '\n');
+    const observation = async () => {
+      const depth = await observe();
+      console.log('View-only scan confirmed the exact joint deposit, depth', depth);
+      return [draft.txId, hash(address), String(amount), String(depth), 'true'].join('\n') + '\n';
+    };
+    java.stdin.write(await observation());
+    assert.deepEqual(await read(), ['SWAP', 'BEFORE_DISCLOSURE']);
+    java.stdin.write(await observation());
+    assert.deepEqual(await read(), ['SWAP', 'RECHECK']);
+    java.stdin.end(await observation());
     const [, result, mode, witness] = await read();
     assert.equal(result, 'RESULT');
     assert.equal(mode, scenario === 'claim' ? '2' : '3');
@@ -126,5 +139,5 @@ export async function startSwap({ scenario, core, hub, classpath, dir }) {
       'sweep fee', String(sweep.fee));
   }
 
-  return { address, settle };
+  return { address, pinDraft, settle };
 }

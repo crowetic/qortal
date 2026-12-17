@@ -26,7 +26,7 @@ import static org.qortal.controller.tradebot.MoneroRegtestTradeBot.*;
 /** Disposable counterpart to tools/xmr-trading/verify-wallet-transport.mjs. */
 public final class MoneroRegtestSwap {
 	static final long QORT = 100_000_000L, XMR = 100_000_000_001L;
-	static final int DEADLINE = 16;
+	static final int DEADLINE = 24;
 	final Repository repo;
 	final PrivateKeyAccount seller, buyer;
 	final Account at;
@@ -40,7 +40,12 @@ public final class MoneroRegtestSwap {
 		at = AtUtils.doDeployAT(repo, seller, program, QORT * 2).getATAccount();
 		actor(Role.SELLER).register(sellerShare, joint, QORT, XMR, DEADLINE);
 		actor(Role.BUYER).register(buyerShare, joint, QORT, XMR, DEADLINE);
-		BlockUtils.mintBlocks(repo, 2);
+		assertFalse(actor(Role.BUYER).canFund());
+		BlockUtils.mintBlock(repo);
+		assertFalse(actor(Role.BUYER).canFund());
+		BlockUtils.mintBlock(repo);
+		assertTrue(actor(Role.BUYER).canFund());
+		assertFalse(actor(Role.SELLER).canFund());
 		assertEquals(LOCKED, state().mode());
 		assertTrue(at.getConfirmedBalance(Asset.QORT) > QORT);
 	}
@@ -65,6 +70,8 @@ public final class MoneroRegtestSwap {
 	}
 
 	void ready(Deposit deposit) throws Exception {
+		if (actor(Role.BUYER).phase() == Phase.WAIT_DEPOSIT)
+			actor(Role.BUYER).pinDraft(deposit.txid());
 		assertNull(actor(Role.BUYER).progress(deposit));
 		var message = actor(Role.SELLER).progress(deposit);
 		assertNull(actor(Role.SELLER).progress(deposit));
@@ -72,12 +79,24 @@ public final class MoneroRegtestSwap {
 		BlockUtils.mintBlock(repo);
 		assertEquals(READY, state().mode());
 		assertEquals(deposit.txid(), HexFormat.of().formatHex(state().txid()));
+		for (int depth = 1; depth < QORT_DEPTH; depth++) {
+			assertNull(actor(Role.BUYER).progress(deposit));
+			BlockUtils.mintBlock(repo);
+		}
+	}
+
+	private void awaitDecision(boolean refund) throws Exception {
+		if (refund)
+			BlockUtils.mintBlocks(repo, DEADLINE - 1 - repo.getBlockRepository().getBlockchainHeight());
 	}
 
 	void finish(Deposit deposit, boolean refund) throws Exception {
+		awaitDecision(refund);
+		disclose(deposit, refund);
+	}
+
+	private void disclose(Deposit deposit, boolean refund) throws Exception {
 		Role role = refund ? Role.SELLER : Role.BUYER;
-		if (refund)
-			BlockUtils.mintBlocks(repo, DEADLINE - 1 - repo.getBlockRepository().getBlockchainHeight());
 		byte[] witness = actor(role).progress(deposit);
 		assertNull(actor(role).progress(deposit));
 		submit(refund ? seller : buyer, witness);
@@ -112,6 +131,11 @@ public final class MoneroRegtestSwap {
 		System.exit(0);
 	}
 
+	private static Deposit observe(BufferedReader input, HexFormat hex) throws java.io.IOException {
+		return new Deposit(input.readLine(), hex.parseHex(input.readLine()), Long.parseLong(input.readLine()),
+				Integer.parseInt(input.readLine()), Boolean.parseBoolean(input.readLine()));
+	}
+
 	private static void run(String[] args) throws Exception {
 		if (!"1".equals(System.getenv("QORTAL_ISOLATED_SWAP")) || args.length != 1
 				|| !(args[0].equals("claim") || args[0].equals("refund")))
@@ -125,13 +149,25 @@ public final class MoneroRegtestSwap {
 		Common.useDefaultSettings();
 		try (var repo = RepositoryManager.getRepository()) {
 			var swap = new MoneroRegtestSwap(repo, buyer, seller, joint);
+			assertTrue(swap.actor(Role.BUYER).canFund());
 			System.out.println("SWAP LOCKED " + QORT + " " + XMR);
-			var deposit = new Deposit(input.readLine(), hex.parseHex(input.readLine()),
-					Long.parseLong(input.readLine()), Integer.parseInt(input.readLine()), Boolean.parseBoolean(input.readLine()));
-			swap.ready(deposit);
-			swap.finish(deposit, args[0].equals("refund"));
-			BlockUtils.mintBlocks(repo, 2);
-			System.out.println("SWAP RESULT " + swap.state().mode() + " " + hex.formatHex(swap.state().witness()));
+			swap.actor(Role.BUYER).pinDraft(input.readLine());
+			System.out.println("SWAP PINNED");
+			swap.ready(observe(input, hex));
+			boolean refund = args[0].equals("refund");
+			swap.awaitDecision(refund);
+			System.out.println("SWAP BEFORE_DISCLOSURE");
+			var deposit = observe(input, hex);
+			swap.disclose(deposit, refund);
+			var recipient = swap.actor(args[0].equals("refund") ? Role.BUYER : Role.SELLER);
+			for (int depth = 1; depth < QORT_DEPTH; depth++) {
+				assertNull(recipient.confirmedWitness(deposit));
+				BlockUtils.mintBlock(repo);
+			}
+			System.out.println("SWAP RECHECK");
+			byte[] witness = recipient.confirmedWitness(observe(input, hex));
+			assertNotNull(witness);
+			System.out.println("SWAP RESULT " + swap.state().mode() + " " + hex.formatHex(witness));
 		} finally {
 			Common.closeRepository();
 		}

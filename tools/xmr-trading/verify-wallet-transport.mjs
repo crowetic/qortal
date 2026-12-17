@@ -215,6 +215,7 @@ try {
   const draft = await command('prepare', payment);
   assert.equal(draft.amountAtomic, payment.amountAtomic);
   assert(!('metadata' in draft || 'privateSpendKey' in draft));
+  if (swap) await swap.pinDraft(draft.txId);
   await assert.rejects(command('relay', { id: draft.id }), /relay:pending/);
   await waitFor(() => events.includes('ACCEPTED_REPLY_WITHHELD') && events.includes('LOOKUP_WITHHELD'), 3000);
   assert.equal(events.filter(e => e === 'REQUEST RELAY').length, 1);

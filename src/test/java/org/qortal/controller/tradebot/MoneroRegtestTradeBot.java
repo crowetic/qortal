@@ -19,10 +19,14 @@ import static org.qortal.controller.tradebot.MoneroRegtestAt.*;
  */
 final class MoneroRegtestTradeBot {
 	enum Role { SELLER, BUYER }
-	enum Phase { WAIT_DEPOSIT, WAIT_READY, READY_SENT, CLAIM_SENT, REFUND_SENT, PAID_QORT, REFUNDED_QORT, HOLD }
+	enum Phase { WAIT_DEPOSIT, DEPOSIT_PENDING, WAIT_READY, READY_SENT, CLAIM_SENT, REFUND_SENT, PAID_QORT, REFUNDED_QORT, HOLD }
 
 	record Deposit(String txid, byte[] joint, long amount, int confirmations, boolean unlocked) {}
 
+	// Simulation parameters, not a finality guarantee or live trade policy.
+	static final int QORT_DEPTH = 3;
+	static final int XMR_DEPTH = 10;
+	private static final int MESSAGE_BLOCKS = 4; // Include and execute READY, then CLAIM.
 	private static final String NAME = "MoneroRegtest";
 	private final Repository repository;
 	private final PrivateKeyAccount account;
@@ -69,6 +73,71 @@ final class MoneroRegtestTradeBot {
 		return Phase.values()[load().getStateValue()];
 	}
 
+	// Check the actual inclusion height, including after a restart or short fork.
+	boolean canFund() throws DataException {
+		if (role != Role.BUYER || phase() != Phase.WAIT_DEPOSIT)
+			return false;
+		var row = load();
+		var contract = repository.getATRepository().fromATAddress(at);
+		var state = repository.getATRepository().getLatestATState(at);
+		Integer created = repository.getATRepository().getATCreationBlockHeight(at);
+		int height = repository.getBlockRepository().getBlockchainHeight();
+		return created != null && height - created + 1 >= QORT_DEPTH
+				&& height + MESSAGE_BLOCKS + QORT_DEPTH - 1 < row.getLockTimeA()
+				&& contract != null && !contract.getIsFinished() && !contract.getHadFatalError()
+				&& !contract.getIsFrozen() && state != null && state.getStateData() != null
+				&& MoneroRegtestAt.matches(state.getStateData(), row, false)
+				&& MoneroRegtestAt.read(state.getStateData()).mode() == LOCKED;
+	}
+
+	// Record the exact wallet draft before relay, even when its response
+	// will be lost. Do not authorize another funding attempt after restart.
+	void pinDraft(String txid) throws DataException {
+		if (!canFund() || txid == null || !txid.matches("[0-9a-f]{64}") || txid.equals("0".repeat(64)))
+			throw new IllegalStateException("Unsafe funding intent");
+		var row = load();
+		row.setFundingTxid(txid);
+		save(row, Phase.DEPOSIT_PENDING);
+	}
+
+	private boolean matchesDeposit(Deposit observation, TradeBotData row) {
+		return observation != null && observation.txid() != null
+				&& observation.txid().matches("[0-9a-f]{64}") && !observation.txid().equals("0".repeat(64))
+				&& Arrays.equals(observation.joint(), row.getReceivingAccountInfo())
+				&& observation.amount() == row.getForeignAmount();
+	}
+
+	private boolean validDeposit(Deposit observation, TradeBotData row) {
+		return matchesDeposit(observation, row) && observation.confirmations() >= XMR_DEPTH
+				&& observation.unlocked();
+	}
+
+	// Only the actor owed the joint output may proceed. This delays our own
+	// sweep. It cannot hide a witness already broadcast by the counterparty.
+	byte[] confirmedWitness(Deposit observation) throws DataException {
+		var row = load();
+		Phase expected = role == Role.SELLER ? Phase.PAID_QORT : Phase.REFUNDED_QORT;
+		if (phase() != expected)
+			return null;
+		progress(observation);
+		if (phase() != expected)
+			return null;
+		// A seller cancellation can race the buyer's relay. The pinned
+		// transaction may still be immature when the refund is confirmed.
+		if (expected == Phase.REFUNDED_QORT && (observation == null ||
+				(matchesDeposit(observation, row) && observation.txid().equals(row.getFundingTxid())
+						&& !validDeposit(observation, row))))
+			return null;
+		if (!validDeposit(observation, row) || !observation.txid().equals(row.getFundingTxid())) {
+			save(row, Phase.HOLD);
+			return null;
+		}
+		var state = repository.getATRepository().getLatestATState(at);
+		if (repository.getBlockRepository().getBlockchainHeight() - state.getHeight() + 1 < QORT_DEPTH)
+			return null;
+		return MoneroRegtestAt.read(state.getStateData()).witness();
+	}
+
 	// Persist intent before returning any message. A restart or an orphan must
 	// never trigger a second disclosure or a switch to the other payout.
 	byte[] progress(Deposit observation) throws DataException {
@@ -100,11 +169,7 @@ final class MoneroRegtestTradeBot {
 		}
 		int height = repository.getBlockRepository().getBlockchainHeight();
 		boolean expired = height + 1 >= row.getLockTimeA();
-		boolean funded = observation != null && observation.txid() != null
-				&& observation.txid().matches("[0-9a-f]{64}") && !observation.txid().equals("0".repeat(64))
-				&& Arrays.equals(observation.joint(), row.getReceivingAccountInfo())
-				&& observation.amount() == row.getForeignAmount() && observation.confirmations() >= 10
-				&& observation.unlocked();
+		boolean funded = validDeposit(observation, row);
 		// Check the original funding reference even after expiry and on a
 		// same-mode replacement of a previously accepted payout.
 		if ((lock.mode() == READY || lock.mode() == PAID) && row.getFundingTxid() != null
@@ -126,6 +191,9 @@ final class MoneroRegtestTradeBot {
 		}
 		if (phase == Phase.CLAIM_SENT || phase == Phase.REFUND_SENT)
 			return null;
+		if (phase == Phase.DEPOSIT_PENDING && (observation == null ||
+				(matchesDeposit(observation, row) && observation.txid().equals(row.getFundingTxid()) && !funded)))
+			return null;
 		if (row.getFundingTxid() != null && (!funded || !row.getFundingTxid().equals(observation.txid()))) {
 			save(row, Phase.HOLD);
 			return null;
@@ -144,18 +212,28 @@ final class MoneroRegtestTradeBot {
 		}
 		if (!funded)
 			return null;
-		if (phase == Phase.WAIT_DEPOSIT) {
+		if (role == Role.BUYER && phase == Phase.WAIT_DEPOSIT)
+			return null;
+		if (phase == Phase.WAIT_DEPOSIT || phase == Phase.DEPOSIT_PENDING) {
 			row.setFundingTxid(observation.txid());
 			save(row, Phase.WAIT_READY);
 		}
 		byte[] txid = HexFormat.of().parseHex(observation.txid());
 		// Reserve one block to include each message and one to execute it.
 		if (role == Role.SELLER && lock.mode() == LOCKED && phase != Phase.READY_SENT
-				&& height + 4 < row.getLockTimeA()) {
+				&& height + MESSAGE_BLOCKS + QORT_DEPTH - 1 < row.getLockTimeA()) {
 			save(row, Phase.READY_SENT);
 			return txid;
 		}
 		if (role == Role.BUYER && lock.mode() == READY && height + 2 < row.getLockTimeA()) {
+			// An active AT may write the same mode in every block. Check
+			// the prior canonical state, not just the latest write height.
+			var prior = repository.getATRepository().getATStateAtHeight(at, height - QORT_DEPTH + 1);
+			if (prior == null || prior.getStateData() == null)
+				return null;
+			var ready = MoneroRegtestAt.read(prior.getStateData());
+			if (ready.mode() != READY || !Arrays.equals(ready.txid(), txid))
+				return null;
 			save(row, Phase.CLAIM_SENT);
 			return row.getSecret();
 		}
