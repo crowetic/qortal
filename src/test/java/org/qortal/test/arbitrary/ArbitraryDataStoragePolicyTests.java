@@ -25,6 +25,7 @@ import org.qortal.transaction.RegisterNameTransaction;
 import org.qortal.utils.Base58;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
@@ -50,6 +51,69 @@ public class ArbitraryDataStoragePolicyTests extends Common {
         this.deleteDataDirectories();
         this.deleteListsDirectory();
         ArbitraryDataStorageManager.getInstance().shutdown();
+    }
+
+    private void loadRules(String rules) throws IOException {
+        Path file = Files.createTempFile("follow-rules", ".json");
+        try {
+            String defaults = Files.readString(Path.of("src/test/resources", Common.testSettingsFilename));
+            Files.writeString(file, defaults.replaceFirst("[{]", "{\"followRules\":" + rules + ","));
+            Settings.fileInstance(file.toString());
+        } finally {
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void testFollowRules() throws Exception {
+        loadRules("""
+                [{"name":"rULEtEST","sizeUnderBytes":1000,"services":["ARBITRARY_DATA","IMAGE"]},
+                 {"name":"other","services":["IMAGE"]},
+                 {"name":"small","sizeUnderBytes":10}]
+                """);
+        Settings settings = Settings.getInstance();
+        assertFalse(settings.getFollowRule("other").allows(Service.ARBITRARY_DATA, 1));
+        assertTrue(settings.getFollowRule("other").allows(Service.IMAGE, 5000));
+        assertTrue(settings.getFollowRule("small").allows(Service.IMAGE, 9));
+        assertFalse(settings.getFollowRule("small").allows(Service.IMAGE, 0));
+        assertNull(settings.getFollowRule("unrestricted"));
+
+        try (Repository repository = RepositoryManager.getRepository()) {
+            ArbitraryDataStorageManager manager = ArbitraryDataStorageManager.getInstance();
+            ArbitraryTransactionData tx = createTxnWithName(repository, Common.getTestAccount(repository, "alice"), "RuleTest");
+            FieldUtils.writeField(tx, "size", 999, true);
+            assertFalse(manager.shouldPreFetchData(repository, tx).isPass());
+            assertTrue(ResourceListManager.getInstance().addToList("followedNames", "RuleTest", false));
+            for (String policy : new String[]{"FOLLOWED", "FOLLOWED_OR_VIEWED"}) {
+                FieldUtils.writeField(settings, "storagePolicy", policy, true);
+                FieldUtils.writeField(tx, "size", 999, true);
+                assertTrue(manager.shouldPreFetchData(repository, tx).isPass());
+                FieldUtils.writeField(tx, "size", 1000, true);
+                assertFalse(manager.shouldPreFetchData(repository, tx).isPass());
+                assertTrue(manager.canStoreData(tx));
+                FieldUtils.writeField(tx, "size", 1001, true);
+                assertFalse(manager.shouldPreFetchData(repository, tx).isPass());
+            }
+            FieldUtils.writeField(settings, "storagePolicy", "ALL", true);
+            assertTrue(manager.shouldPreFetchData(repository, tx).isPass());
+        } finally {
+            ResourceListManager.getInstance().removeFromList("followedNames", "RuleTest", false);
+        }
+    }
+
+    @Test
+    public void rejectInvalidRules() throws IOException {
+        for (String rules : new String[]{
+                "[{\"name\":\"a\",\"sizeUnderBytes\":0}]",
+                "[{\"name\":\"a\",\"services\":[\"UNKNOWN_SERVICE\"]}]",
+                "[{\"name\":\"a\",\"sizeUnderBytes\":1},{\"name\":\"A\",\"sizeUnderBytes\":2}]"}) {
+            try {
+                loadRules(rules);
+                fail("Invalid rule accepted");
+            } catch (RuntimeException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains("followRules"));
+            }
+        }
     }
 
     @Test

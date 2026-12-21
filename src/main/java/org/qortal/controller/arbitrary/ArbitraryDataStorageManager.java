@@ -236,7 +236,15 @@ public class ArbitraryDataStorageManager extends Thread {
         switch (Settings.getInstance().getStoragePolicy()) {
             case FOLLOWED:
             case FOLLOWED_OR_VIEWED:
-                return new ArbitraryDataExamination(ListUtils.isFollowingName(name), Settings.getInstance().getStoragePolicy().name());
+                // Restrict automatic downloads only. canStoreData also controls cleanup and serving.
+                if (!ListUtils.isFollowingName(name))
+                    return new ArbitraryDataExamination(false, "name not followed");
+
+                Settings.FollowRule rule = Settings.getInstance().getFollowRule(name);
+                if (rule != null && !rule.allows(arbitraryTransactionData.getService(), arbitraryTransactionData.getSize()))
+                    return new ArbitraryDataExamination(false, "excluded by follow rule");
+
+                return new ArbitraryDataExamination(true, Settings.getInstance().getStoragePolicy().name());
                 
             case ALL:
                 return new ArbitraryDataExamination(true, Settings.getInstance().getStoragePolicy().name());
