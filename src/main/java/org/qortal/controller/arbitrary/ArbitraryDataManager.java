@@ -229,26 +229,28 @@ public class ArbitraryDataManager extends Thread {
 		final int limit = 100;
 		int offset = 0;
 
+		MirroringPlan plan = null;
+		var mirroring = Settings.getInstance().getMirroringManager();
 		List<ArbitraryTransactionDataHashWrapper> allArbitraryTransactionsInDescendingOrder;
 
-		try (final Repository repository = RepositoryManager.getRepository()) {
-
-			if( name == null ) {
-				// Lightweight fetch — only (signature, service, name, identifier) loaded per row
-				allArbitraryTransactionsInDescendingOrder
-						= repository.getArbitraryRepository()
-						.getArbitraryTransactionSignaturesLite();
-			}
-			else {
-				// Bounded by name — convert full objects to lite wrappers
-			allArbitraryTransactionsInDescendingOrder
-					= repository.getArbitraryRepository()
-					.getLatestArbitraryTransactionsByName(name)
-					.stream()
-					.map(tx -> new ArbitraryTransactionDataHashWrapper(
-							tx.getSignature(), tx.getService().value, tx.getName(), tx.getIdentifier(),
-							tx.getMetadataHash(), tx.getTimestamp()))
-					.collect(Collectors.toList());
+		try {
+			if (name == null) {
+				try (final Repository repository = RepositoryManager.getRepository()) {
+					allArbitraryTransactionsInDescendingOrder = repository.getArbitraryRepository()
+							.getArbitraryTransactionSignaturesLite();
+				}
+			} else {
+				List<ArbitraryTransactionData> history;
+				try (final Repository repository = RepositoryManager.getRepository()) {
+					history = repository.getArbitraryRepository().getLatestArbitraryTransactionsByName(name);
+				}
+				plan = mirroring.budgetPlan(name, history);
+				var candidates = history.stream();
+				if (plan != null)
+					candidates = candidates.filter(plan::selected);
+				allArbitraryTransactionsInDescendingOrder = candidates
+						.map(tx -> new ArbitraryTransactionDataHashWrapper(tx.getSignature(), tx.getService().value,
+								tx.getName(), tx.getIdentifier(), tx.getMetadataHash(), tx.getTimestamp())).toList();
 			}
 		} catch( Exception e) {
 			LOGGER.error(e.getMessage(), e);
@@ -258,7 +260,7 @@ public class ArbitraryDataManager extends Thread {
 		// collect processed transactions in a set to ensure outdated data transactions do not get fetched
 		Set<ArbitraryTransactionDataHashWrapper> processedTransactions = new HashSet<>();
 
-		while (!isStopping) {
+		while (!isStopping && !mirroring.stale(name, plan)) {
 			Thread.sleep(1000L);
 
 			// Any arbitrary transactions we want to fetch data for?
@@ -359,6 +361,8 @@ public class ArbitraryDataManager extends Thread {
 					continue;
 				}
 
+			if (name != null && !mirroring.reserve(arbitraryTransactionData, plan))
+				continue;
 			pendingEvents.add(
 				new DataMonitorEvent(
 					System.currentTimeMillis(),
@@ -371,8 +375,6 @@ public class ArbitraryDataManager extends Thread {
 				)
 			);
 
-			// Ask our connected peers if they have files for this signature
-			// This process automatically then fetches the files themselves if a peer is found
 			fetchData(arbitraryTransactionData);
 
 			pendingEvents.add(

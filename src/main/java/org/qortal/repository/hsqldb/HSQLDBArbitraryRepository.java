@@ -482,7 +482,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				"name, identifier, update_method, secret, compression FROM ArbitraryTransactions " +
 				"JOIN Transactions USING (signature) " +
 				"WHERE name = ? " +
-				"ORDER BY ArbitraryTransactions.created_when DESC";
+				"ORDER BY ArbitraryTransactions.created_when DESC, signature DESC";
 		List<ArbitraryTransactionData> arbitraryTransactionData = new ArrayList<>();
 
 		try (ResultSet resultSet = this.repository.checkedExecute(sql, name)) {
@@ -538,8 +538,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 		} catch (SQLException e) {
 			throw new DataException("Unable to fetch arbitrary transactions from repository", e);
 		} catch (Exception e) {
-			LOGGER.error(e.getMessage(), e);
-			return new ArrayList<>(0);
+			throw new DataException("Cannot read mirroring history", e);
 		}
 	}
 

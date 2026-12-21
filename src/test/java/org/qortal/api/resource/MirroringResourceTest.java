@@ -12,7 +12,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.qortal.api.ApiException;
+import org.qortal.arbitrary.ArbitraryDataFile;
 import org.qortal.arbitrary.misc.Service;
+import org.qortal.data.transaction.ArbitraryTransactionData;
+import org.qortal.data.transaction.BaseTransactionData;
+import org.qortal.repository.RepositoryManager;
+import org.qortal.transaction.Transaction;
+import org.qortal.utils.Base58;
 import org.qortal.controller.arbitrary.ArbitraryDataStorageManager.StoragePolicy;
 import org.qortal.controller.arbitrary.MirroringManager;
 import org.qortal.controller.arbitrary.MirroringPolicy;
@@ -53,7 +59,7 @@ class MirroringResourceTest extends org.qortal.test.common.Common {
     void setup() throws Exception {
         settings = root.resolve("settings.json");
         Files.writeString(settings, new ObjectMapper().writeValueAsString(Map.of(
-                "listsPath", root.resolve("lists").toString(), "localAuthBypassEnabled", true,
+                "dataPath", root.resolve("data").toString(), "listsPath", root.resolve("lists").toString(), "localAuthBypassEnabled", true,
                 "storagePolicy", "MIRRORED", "blockchainConfig", "src/test/resources/test-chain-v2.json",
                 "followRules", List.of(Map.of("name", "Legacy", "sizeUnderBytes", 10)))));
         Settings.fileInstance(settings.toString());
@@ -73,18 +79,57 @@ class MirroringResourceTest extends org.qortal.test.common.Common {
         return new ObjectMapper().readValue(resource.effective(name), MirroringPolicy.Rule.class);
     }
 
+    private void seedPreview() throws Exception {
+        try (var repository = RepositoryManager.getRepository()) {
+            for (int i = 1; i <= 3; i++) {
+                byte[] signature = new byte[64];
+                signature[0] = (byte) i;
+                var base = new BaseTransactionData(System.currentTimeMillis() - i * 1000L, 0,
+                        new byte[64], new byte[32], 0L, Transaction.ApprovalStatus.NOT_REQUIRED,
+                        null, null, signature);
+                byte[] data = new byte[30];
+                byte[] hash = org.qortal.crypto.Crypto.digest(data);
+                var tx = new ArbitraryTransactionData(base, 5, Service.IMAGE.value, 0, data.length,
+                        "Alice", "art-" + i, ArbitraryTransactionData.Method.PUT, null,
+                        ArbitraryTransactionData.Compression.NONE, hash,
+                        ArbitraryTransactionData.DataType.DATA_HASH, null, List.of());
+                repository.getTransactionRepository().save(tx);
+                if (i == 1)
+                    Files.write(ArbitraryDataFile.getOutputFilePath(Base58.encode(hash), signature, true), data);
+            }
+            repository.saveChanges();
+        }
+    }
+
     @Test
     void httpRoundTrip() throws Exception {
+        setRepository(true);
         Server server = new Server(new InetSocketAddress("127.0.0.1", 0));
         ServletContextHandler handler = new ServletContextHandler();
         handler.setContextPath("/");
         handler.addServlet(new ServletHolder(new ServletContainer(new ResourceConfig(MirroringResource.class))), "/*");
         server.setHandler(handler);
         try (HttpClient client = HttpClient.newHttpClient()) {
+            seedPreview();
             server.start();
             int port = ((ServerConnector) server.getConnectors()[0]).getLocalPort();
             URI base = URI.create("http://127.0.0.1:" + port + "/mirroring");
             var response = HttpResponse.BodyHandlers.ofString();
+            var preview = base.resolve("/mirroring/preview?name=Alice");
+            String original = resource.policy();
+            String candidate = POLICY.replace("\"maxAgeDays\":2", "\"maxAgeDays\":2,\"budgetBytes\":60");
+            var proposed = HttpRequest.newBuilder(preview).header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(candidate)).build();
+            var previewResult = client.send(proposed, response);
+            assertEquals(200, previewResult.statusCode(), previewResult.body());
+            var estimate = new ObjectMapper().readTree(previewResult.body());
+            assertEquals(50, estimate.get("effective").get("sizeUnderBytes").asInt());
+            assertEquals(30, estimate.get("estimate").get("localBytes").asLong());
+            assertEquals(30, estimate.get("estimate").get("additionalBytes").asLong());
+            assertEquals(1, estimate.get("estimate").get("skipped").get("budget exhausted").asInt());
+            assertFalse(estimate.get("member").asBoolean());
+            assertEquals(original, resource.policy());
+            assertEquals(200, client.send(HttpRequest.newBuilder(preview).build(), response).statusCode());
             var save = HttpRequest.newBuilder(base).header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(POLICY)).build();
             var result = client.send(save, response);
@@ -100,6 +145,7 @@ class MirroringResourceTest extends org.qortal.test.common.Common {
             assertEquals("false", client.send(alice.DELETE().build(), response).body());
         } finally {
             server.stop();
+            RepositoryManager.closeRepositoryFactory();
         }
     }
 
@@ -159,7 +205,7 @@ class MirroringResourceTest extends org.qortal.test.common.Common {
         String before = resource.policy();
         for (String bad : List.of("null", "{}", POLICY + " {}", POLICY.replace("RECENT", "missing"),
                 POLICY.replace("maxAgeDays", "typo"), POLICY.replace("IMAGE", "XYZ"),
-                POLICY.replace("100", "100.5"), POLICY.replace("100", "-1"),
+                POLICY.replace("100", "100.5"), POLICY.replace("100", "-1"), POLICY.replace("\"sizeUnderBytes\":100", "\"budgetBytes\":-1"),
                 POLICY.replace("\"Bob\"", "\"ALICE\""), POLICY.replace("\"Bob\"", "\"Alice\""))) {
             assertThrows(ApiException.class, () -> resource.replace(bad), bad);
             assertEquals(before, resource.policy());

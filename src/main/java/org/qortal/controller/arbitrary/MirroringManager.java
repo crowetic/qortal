@@ -8,13 +8,21 @@ import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import org.qortal.data.transaction.ArbitraryTransactionData;
+import org.qortal.repository.DataException;
+import org.qortal.settings.Settings;
+import org.qortal.utils.Base58;
+import org.qortal.utils.ListUtils;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ConcurrentModificationException;
+import java.util.HashMap;
+import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.TreeMap;
 
 /** Publish a complete policy only after it has been validated and atomically replaced on disk. */
@@ -34,6 +42,10 @@ public final class MirroringManager {
         }
     }
 
+    // File-list requests return before all chunks arrive. Share short-lived reservations across scanners.
+    private static final long RESERVATION_TTL = TimeUnit.MINUTES.toNanos(15);
+    private record Reservation(int bytes, long expires, Object scanId) {}
+    private final Map<String, LinkedHashMap<String, Reservation>> reservations = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     private final Path file;
     private volatile Snapshot active;
 
@@ -77,7 +89,78 @@ public final class MirroringManager {
         };
     }
 
+    private synchronized Map<String, Integer> pending(String name) {
+        Map<String, Integer> pending = new HashMap<>();
+        var current = reservations.get(name);
+        if (current != null) {
+            long now = System.nanoTime();
+            current.values().removeIf(r -> now - r.expires >= 0);
+            current.forEach((key, value) -> pending.put(key, value.bytes));
+            if (current.isEmpty())
+                reservations.remove(name);
+        }
+        return pending;
+    }
+
+    private MirroringPlan plan(String name, List<ArbitraryTransactionData> history,
+                               MirroringPolicy.Rule rule) throws DataException {
+        return new MirroringPlan(history, rule, pending(name), MirroringPlan::local,
+                ArbitraryDataStorageManager.getInstance()::isDataTypeAllowed, System.currentTimeMillis());
+    }
+
+    MirroringPlan budgetPlan(String name, List<ArbitraryTransactionData> history) throws DataException {
+        var rule = effective(name);
+        return rule.budgetBytes() == null ? null : plan(name, history, rule);
+    }
+
+    boolean stale(String name, MirroringPlan plan) {
+        return plan != null && (effective(name) != plan.rule || System.nanoTime() - plan.created >= RESERVATION_TTL);
+    }
+
+    /** Recheck after selection, as a profile or another scanner may have changed the available budget. */
+    synchronized boolean reserve(ArbitraryTransactionData tx, MirroringPlan plan) {
+        String name = tx.getName();
+        var rule = effective(name);
+        if (rule.budgetBytes() == null)
+            return rejection(tx) == null;
+        if (plan == null || stale(name, plan) || !plan.selected(tx) || rejection(tx) != null)
+            return false;
+
+        long now = System.nanoTime();
+        var current = reservations.computeIfAbsent(name, ignored -> new LinkedHashMap<>());
+        // Only a different scanner could have inserted a signature outside this plan.
+        if (!current.isEmpty() && current.lastEntry().getValue().scanId != plan.scanId
+                && !plan.covers(current.keySet()))
+            return false;
+        String signature = Base58.encode(tx.getSignature());
+        return current.putIfAbsent(signature, new Reservation(tx.getSize(),
+                now + RESERVATION_TTL, plan.scanId)) == null;
+    }
+
+    private record Preview(String name, long revision, boolean member, boolean blocked,
+                           boolean selectivePolicy, boolean storageAvailable,
+                           MirroringPolicy.Rule effective, MirroringPlan.Summary estimate) {}
+
+    public String preview(String name, List<ArbitraryTransactionData> history, String proposed)
+            throws IOException, DataException {
+        var policy = proposed == null ? active.policy : parse(proposed);
+        var rule = policy.effective(name);
+        var storage = ArbitraryDataStorageManager.getInstance();
+        boolean selective = switch (Settings.getInstance().getStoragePolicy()) {
+            case FOLLOWED, FOLLOWED_OR_VIEWED -> true;
+            default -> false;
+        };
+        return JSON.writeValueAsString(new Preview(name, policy.revision(), ListUtils.isFollowingName(name),
+                ListUtils.isNameBlocked(name), selective,
+                storage.isStorageSpaceAvailable(ArbitraryDataStorageManager.STORAGE_FULL_THRESHOLD),
+                rule, plan(name, history, rule).summary));
+    }
+
     public String rejection(ArbitraryTransactionData tx) {
+        if (tx.getMethod() != ArbitraryTransactionData.Method.PUT)
+            return "unsupported update";
+        if (tx.getSize() <= 0)
+            return "unknown size";
         return effective(tx.getName()).rejection(tx.getService(), tx.getSize(), tx.getIdentifier(),
                 tx.getTimestamp(), System.currentTimeMillis());
     }

@@ -69,7 +69,7 @@ public class ArbitraryDataStorageManager extends Thread {
      * This is necessary because we don't calculate total storage values before every write.
      * It also helps avoid a fetch/delete loop, as we will stop fetching before the hard limit.
      * This must be lower than DELETION_THRESHOLD. */
-    private static final double STORAGE_FULL_THRESHOLD = 0.8f; // 80%
+    static final double STORAGE_FULL_THRESHOLD = 0.8f; // 80%
 
     /** Start deleting files once we reach 90% usage.
      * This must be higher than STORAGE_FULL_THRESHOLD in order to avoid a fetch/delete loop. */
@@ -287,7 +287,7 @@ public class ArbitraryDataStorageManager extends Thread {
         return ListUtils.isNameBlocked(arbitraryTransactionData.getName());
     }
 
-    private boolean isDataTypeAllowed(ArbitraryTransactionData arbitraryTransactionData) {
+    boolean isDataTypeAllowed(ArbitraryTransactionData arbitraryTransactionData) {
         byte[] secret = arbitraryTransactionData.getSecret();
         boolean hasSecret = (secret != null && secret.length == 32);
 

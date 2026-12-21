@@ -40,12 +40,14 @@ public record MirroringPolicy(Integer version, Long revision, Rule defaults,
     }
 
     public record Rule(String profile, Boolean enabled, Long sizeUnderBytes, List<String> services,
-                       List<String> excludeServices, String identifierPrefix, Integer maxAgeDays) {
-        public static final Rule EMPTY = new Rule(null, null, null, null, null, null, null);
+                       List<String> excludeServices, String identifierPrefix, Integer maxAgeDays, Long budgetBytes) {
+        public static final Rule EMPTY = new Rule(null, null, null, null, null, null, null, null);
 
         public Rule {
             if (sizeUnderBytes != null && sizeUnderBytes <= 0 || maxAgeDays != null && maxAgeDays <= 0)
                 throw new IllegalArgumentException("Mirroring size and age limits must be positive");
+            if (budgetBytes != null && budgetBytes < 0)
+                throw new IllegalArgumentException("Mirroring budget cannot be negative");
             if (identifierPrefix != null && identifierPrefix.isBlank())
                 throw new IllegalArgumentException("Empty identifier prefix");
             services = checkedServices(services);
@@ -67,7 +69,8 @@ public record MirroringPolicy(Integer version, Long revision, Rule defaults,
                     services != null ? services : base.services,
                     excludeServices != null ? excludeServices : base.excludeServices,
                     identifierPrefix != null ? identifierPrefix : base.identifierPrefix,
-                    maxAgeDays != null ? maxAgeDays : base.maxAgeDays);
+                    maxAgeDays != null ? maxAgeDays : base.maxAgeDays,
+                    budgetBytes != null ? budgetBytes : base.budgetBytes);
         }
 
         /** A null reason means this policy imposes no further restriction. */

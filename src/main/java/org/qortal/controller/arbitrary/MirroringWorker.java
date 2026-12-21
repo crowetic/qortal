@@ -9,7 +9,6 @@ import org.qortal.settings.Settings;
 import org.qortal.utils.ListUtils;
 import org.qortal.utils.NamedThreadFactory;
 
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.OptionalInt;
@@ -59,16 +58,26 @@ public class MirroringWorker {
                     continue;
 
                 List<ArbitraryTransactionData> transactionsInReverseOrder;
+                MirroringPlan plan;
+                var manager = Settings.getInstance().getMirroringManager();
+                boolean selective = Settings.getInstance().getStoragePolicy() != ArbitraryDataStorageManager.StoragePolicy.ALL;
 
-                // open database to get the transactions in reverse order for the mirrored name
-                try (final Repository repository = RepositoryManager.getRepository()) {
+                try {
+                    List<ArbitraryTransactionData> latestArbitraryTransactionsByName;
+                    final int blockHeightThreshold;
+                    try (final Repository repository = RepositoryManager.getRepository()) {
+                        latestArbitraryTransactionsByName = repository.getArbitraryRepository()
+                                .getLatestArbitraryTransactionsByName(name);
+                        blockHeightThreshold = limit.isPresent()
+                                ? repository.getBlockRepository().getBlockchainHeight() - limit.getAsInt() : 0;
+                    }
 
-                    List<ArbitraryTransactionData> latestArbitraryTransactionsByName
-                            = repository.getArbitraryRepository().getLatestArbitraryTransactionsByName(name);
+                    plan = selective ? manager.budgetPlan(name, latestArbitraryTransactionsByName) : null;
+                    if (plan != null)
+                        latestArbitraryTransactionsByName = latestArbitraryTransactionsByName.stream()
+                                .filter(plan::selected).toList();
 
                     if (limit.isPresent()) {
-                        final int blockHeightThreshold = repository.getBlockRepository().getBlockchainHeight() - limit.getAsInt();
-
                         transactionsInReverseOrder
                                 = latestArbitraryTransactionsByName.stream()
                                 .filter(tx -> tx.getBlockHeight() != null && tx.getBlockHeight() > blockHeightThreshold)
@@ -79,7 +88,7 @@ public class MirroringWorker {
 
                 } catch (Exception e) {
                     LOGGER.error(e.getMessage(), e);
-                    transactionsInReverseOrder = new ArrayList<>(0);
+                    continue;
                 }
 
                 // collect process transaction hashes, so we don't fetch outdated transactions
@@ -90,6 +99,8 @@ public class MirroringWorker {
                 // for each arbitrary transaction for the mirrored name process, evaluate, fetch
                 for (ArbitraryTransactionData arbitraryTransaction : transactionsInReverseOrder) {
 
+                    if (manager.stale(name, plan))
+                        break;
                     boolean examined = false;
 
                     try (final Repository repository = RepositoryManager.getRepository()) {
@@ -115,7 +126,7 @@ public class MirroringWorker {
                     }
 
                     // if passed examination for fetching, then fetch
-                    if (examined) {
+                    if (examined && (!selective || manager.reserve(arbitraryTransaction, plan))) {
                         LOGGER.info("for {} on {}, fetching {}", name, arbitraryTransaction.getService(), arbitraryTransaction.getIdentifier());
                         boolean fetched = ArbitraryDataFileListManager.getInstance().fetchArbitraryDataFileList(arbitraryTransaction);
 

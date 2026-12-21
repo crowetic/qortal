@@ -72,8 +72,8 @@ keys match case-insensitively. All resulting conditions must pass.
 * `maxAgeDays` is a positive number of rolling 24-hour periods measured from
   the publication timestamp. The cutoff itself qualifies.
 * `sizeUnderBytes` is a positive, exclusive limit. Unknown and nonpositive
-  sizes fail when a size limit applies. Each PUT or PATCH is evaluated
-  independently. A small patch can qualify without its base. The limit
+  sizes and unsupported updates are skipped for selective downloads.
+  Core measures the declared payload size of the newest PUT. The limit
   does not bound reconstructed size, total disk use or manual downloads.
 
 Paused names retain membership. Removing a name leaves its rules available
@@ -101,3 +101,62 @@ current revision. To return to legacy settings, stop Core, move the policy
 file outside the lists directory, verify the legacy settings and restart.
 Before downgrading Core, use the legacy storage policy spellings and review
 any restrictions the older version cannot enforce.
+
+## Per-name budgets and previews
+
+Set `budgetBytes` on defaults, a profile or an individual name. The value
+is a nonnegative byte count. Zero stops new automatic payload downloads.
+An inherited budget applies separately to each name using that profile.
+Omit the field at every level for unlimited mirroring under the usual node
+storage checks.
+
+Use the same protected API to estimate a name before adding it.
+
+| Request | Result |
+| --- | --- |
+| GET /mirroring/preview?name=Alice | Estimate using the current policy |
+| POST /mirroring/preview?name=Alice | Estimate using a proposed complete policy without saving it |
+
+For example, POST this candidate to preview a 1 GiB budget for Alice.
+
+```json
+{
+  "version": 1,
+  "revision": 0,
+  "defaults": {},
+  "profiles": {},
+  "names": { "Alice": { "budgetBytes": 1073741824 } }
+}
+```
+
+Both calls leave membership, policy, reservations and transfer queues alone.
+The response includes the effective rule, policy revision and separate flags
+for membership, blocking, selective storage mode and global storage availability.
+The estimate models selective mirroring if enabled for that name. A blocked
+or inactive name can therefore show potential downloads even though actual
+downloads remain subject to all normal checks.
+
+* `resources` counts the newest publication per service and identifier.
+  `localResources` counts complete local PUT heads. `skipped` groups the other
+  excluded heads by reason.
+* `localBytes` charges the declared size of all complete local hashed payloads
+  for the name, including older versions and manually viewed data.
+  `pendingBytes` counts outstanding reservations that are still missing.
+* `selectedResources` and `additionalBytes` estimate new downloads.
+  The newest eligible publications get first choice. A publication that
+  cannot fit is skipped so a smaller one can still be selected. Exact fits
+  qualify. `remainingBytes` reports unallocated capacity after selection.
+  Without a budget, the budget and remaining fields are omitted.
+* A fresh PUT replaces the previous version. This Core build cannot reconstruct
+  PATCH publications. The preview flags them as unsupported updates. See the
+  [Core 7.0 backlog](core-7-todo.md) for incremental updates.
+
+The budget is an admission estimate. It does not delete data or cap physical
+disk usage. Complete files and complete chunk sets count once per signature.
+Partial transfers are estimated at their full declared size when selected.
+Metadata, filesystem overhead and extracted copies are outside this estimate.
+Two background scanners share in-memory reservations for 15 minutes to allow
+asynchronous transfers to finish. Failed requests may temporarily consume
+that allowance. Restarting clears reservations. Manual downloads, late arrivals
+and other writes can exceed a budget. Subsequent scans account for completed
+payloads before admitting further downloads.

@@ -10,8 +10,11 @@ import org.qortal.api.ApiError;
 import org.qortal.api.ApiExceptionFactory;
 import org.qortal.api.Security;
 import org.qortal.controller.arbitrary.MirroringPolicy;
+import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.list.ResourceListManager;
 import org.qortal.naming.Name;
+import org.qortal.repository.DataException;
+import org.qortal.repository.RepositoryManager;
 import org.qortal.settings.Settings;
 import org.qortal.utils.ListUtils;
 
@@ -63,6 +66,39 @@ public class MirroringResource {
     }
 
     @GET
+    @Path("/preview")
+    @Operation(summary = "Estimate the current policy for one name without starting downloads")
+    public String preview(@QueryParam("name") String name) {
+        return estimate(name, null);
+    }
+
+    @POST
+    @Path("/preview")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Operation(summary = "Estimate a proposed complete policy without saving it",
+            requestBody = @RequestBody(required = true,
+                    content = @Content(schema = @Schema(implementation = MirroringPolicy.class))))
+    public String previewProposed(@QueryParam("name") String name, String body) {
+        return estimate(name, body == null ? "" : body);
+    }
+
+    private String estimate(String name, String proposed) {
+        Security.checkApiCallAllowed(request);
+        validateName(name);
+        try {
+            List<ArbitraryTransactionData> history;
+            try (var repository = RepositoryManager.getRepository()) {
+                history = repository.getArbitraryRepository().getLatestArbitraryTransactionsByName(name);
+            }
+            return Settings.getInstance().getMirroringManager().preview(name, history, proposed);
+        } catch (IllegalArgumentException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+        } catch (IOException | DataException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE);
+        }
+    }
+
+    @GET
     @Path("/names")
     @Operation(summary = "List names across all mirroring lists, including paused names")
     public List<String> names() {
@@ -86,9 +122,7 @@ public class MirroringResource {
 
     private String membership(String name, boolean include) {
         Security.checkApiCallAllowed(request);
-        if (name == null || name.isBlank() || !name.equals(name.strip())
-                || name.getBytes(StandardCharsets.UTF_8).length > Name.MAX_NAME_SIZE)
-            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+        validateName(name);
         try {
             ResourceListManager.getInstance().setMirrored(name, include);
             return Boolean.toString(ListUtils.isFollowingName(name));
@@ -107,5 +141,11 @@ public class MirroringResource {
         } catch (IOException e) {
             throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE);
         }
+    }
+
+    private void validateName(String name) {
+        if (name == null || name.isBlank() || !name.equals(name.strip())
+                || name.getBytes(StandardCharsets.UTF_8).length > Name.MAX_NAME_SIZE)
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
     }
 }

@@ -446,7 +446,7 @@ public class Settings {
 		private MirroringPolicy.Rule toRule() {
 			if (sizeUnderBytes == null && services == null)
 				throwValidationError("followRules requires sizeUnderBytes or services");
-			return new MirroringPolicy.Rule(null, null, sizeUnderBytes, services, null, null, null);
+			return new MirroringPolicy.Rule(null, null, sizeUnderBytes, services, null, null, null, null);
 		}
 	}
 
