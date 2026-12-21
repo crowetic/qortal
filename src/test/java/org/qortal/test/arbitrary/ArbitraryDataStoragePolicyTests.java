@@ -72,11 +72,12 @@ public class ArbitraryDataStoragePolicyTests extends Common {
                  {"name":"small","sizeUnderBytes":10}]
                 """);
         Settings settings = Settings.getInstance();
-        assertFalse(settings.getFollowRule("other").allows(Service.ARBITRARY_DATA, 1));
-        assertTrue(settings.getFollowRule("other").allows(Service.IMAGE, 5000));
-        assertTrue(settings.getFollowRule("small").allows(Service.IMAGE, 9));
-        assertFalse(settings.getFollowRule("small").allows(Service.IMAGE, 0));
-        assertNull(settings.getFollowRule("unrestricted"));
+        var mirroring = settings.getMirroringManager();
+        assertNotNull(mirroring.effective("other").rejection(Service.ARBITRARY_DATA, 1, null, 0, 0));
+        assertNull(mirroring.effective("other").rejection(Service.IMAGE, 5000, null, 0, 0));
+        assertNull(mirroring.effective("small").rejection(Service.IMAGE, 9, null, 0, 0));
+        assertNotNull(mirroring.effective("small").rejection(Service.IMAGE, 0, null, 0, 0));
+        assertNull(mirroring.effective("unrestricted").sizeUnderBytes());
 
         try (Repository repository = RepositoryManager.getRepository()) {
             ArbitraryDataStorageManager manager = ArbitraryDataStorageManager.getInstance();

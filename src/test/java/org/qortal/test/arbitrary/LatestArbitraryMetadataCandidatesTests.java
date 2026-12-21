@@ -4,7 +4,9 @@ import org.junit.Before;
 import org.junit.Test;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.controller.arbitrary.ArbitraryTransactionDataHashWrapper;
+import org.qortal.data.naming.NameData;
 import org.qortal.data.transaction.ArbitraryTransactionData;
+import org.qortal.utils.Unicode;
 import org.qortal.data.transaction.BaseTransactionData;
 import org.qortal.group.Group;
 import org.qortal.repository.Repository;
@@ -57,6 +59,21 @@ public class LatestArbitraryMetadataCandidatesTests extends Common {
             assertEquals(expected.getIdentifier(), actual.getIdentifier());
             assertArrayEquals(expected.getMetadataHash(), actual.getMetadataHash());
             assertEquals(expected.getTimestamp(), actual.getTimestamp());
+        }
+    }
+
+    @Test
+    public void mirroringResolvesRegisteredCase() throws Exception {
+        try (Repository repository = RepositoryManager.getRepository()) {
+            String name = "MirrorTest";
+            long now = System.currentTimeMillis();
+            repository.getNameRepository().save(new NameData(name, Unicode.sanitize(name),
+                    Common.getTestAccount(repository, "alice").getAddress(), "", now, new byte[64], 0));
+            repository.getTransactionRepository().save(transaction(1, now, name));
+            var matches = repository.getArbitraryRepository().getLatestArbitraryTransactionsByName("mirrortest");
+            assertEquals(1, matches.size());
+            assertEquals(name, matches.get(0).getName());
+            repository.discardChanges();
         }
     }
 

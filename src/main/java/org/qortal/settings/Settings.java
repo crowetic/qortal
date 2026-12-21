@@ -28,7 +28,8 @@ import org.apache.logging.log4j.Logger;
 import org.eclipse.persistence.exceptions.XMLMarshalException;
 import org.eclipse.persistence.jaxb.JAXBContextFactory;
 import org.eclipse.persistence.jaxb.UnmarshallerProperties;
-import org.qortal.arbitrary.misc.Service;
+import org.qortal.controller.arbitrary.MirroringManager;
+import org.qortal.controller.arbitrary.MirroringPolicy;
 import org.qortal.block.BlockChain;
 import org.qortal.controller.arbitrary.ArbitraryDataStorageManager.StoragePolicy;
 import org.qortal.crosschain.Bitcoin.BitcoinNet;
@@ -430,11 +431,11 @@ public class Settings {
 	private String tempDataPath = null;
 
 	/** Storage policy to indicate which data should be hosted */
-	private String storagePolicy = "FOLLOWED_OR_VIEWED";
+	private String storagePolicy = "MIRRORED_OR_VIEWED";
 
 	/** Optional restrictions on proactive downloads for names already followed. */
 	private List<FollowRule> followRules;
-	private final transient Map<String, FollowRule> rulesByName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+	private transient MirroringManager mirroringManager;
 
 	@XmlAccessorType(XmlAccessType.FIELD)
 	public static class FollowRule {
@@ -442,32 +443,12 @@ public class Settings {
 		private Long sizeUnderBytes;
 		private List<String> services;
 
-		private void validate() {
-			if (name == null || name.isBlank() || !name.equals(name.strip()))
-				throwValidationError("followRules requires a name without surrounding whitespace");
+		private MirroringPolicy.Rule toRule() {
 			if (sizeUnderBytes == null && services == null)
-				throwValidationError("followRules requires sizeUnderBytes or services for " + name);
-			if (sizeUnderBytes != null && sizeUnderBytes <= 0)
-				throwValidationError("followRules sizeUnderBytes must be positive for " + name);
-			if (services != null) {
-				if (services.isEmpty())
-					throwValidationError("followRules services must not be empty for " + name);
-				for (String service : services) {
-					try {
-						Service.valueOf(service);
-					} catch (IllegalArgumentException | NullPointerException e) {
-						throwValidationError("Unknown followRules service for " + name + " (" + service + ")");
-					}
-				}
-			}
-		}
-
-		public boolean allows(Service service, int size) {
-			return (sizeUnderBytes == null || (size > 0 && size < sizeUnderBytes))
-					&& (services == null || (service != null && services.contains(service.name())));
+				throwValidationError("followRules requires sizeUnderBytes or services");
+			return new MirroringPolicy.Rule(null, null, sizeUnderBytes, services, null, null, null);
 		}
 	}
-
 
 	/** Whether to relay data outside of the storage policy between other peers.
 	 * File discovery and background metadata fetching remain enabled independently. */
@@ -1007,25 +988,33 @@ public class Settings {
 			throwValidationError("apiKey must be at least 8 characters");
 
 		try {
-			StoragePolicy.valueOf(this.storagePolicy);
+			getStoragePolicy();
 		} catch (IllegalArgumentException ex) {
 			String possibleValues = EnumUtils.getNames(StoragePolicy.class, ", ");
-			throwValidationError(String.format("storagePolicy must be one of: %s", possibleValues));
+			throwValidationError(String.format("storagePolicy must be one of: MIRRORED, MIRRORED_OR_VIEWED, %s", possibleValues));
 		}
 
+		Map<String, MirroringPolicy.Rule> legacy = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
 		if (followRules != null) {
-			for (FollowRule rule : followRules) {
-				if (rule == null)
-					throwValidationError("followRules must contain rule objects");
-				rule.validate();
-				if (rulesByName.putIfAbsent(rule.name, rule) != null)
-					throwValidationError("Duplicate followRules name " + rule.name);
+			try {
+				for (FollowRule rule : followRules) {
+					if (rule == null || rule.name == null || rule.name.isBlank() || !rule.name.equals(rule.name.strip())
+							|| legacy.putIfAbsent(rule.name, rule.toRule()) != null)
+						throwValidationError("Invalid or duplicate followRules name");
+				}
+			} catch (IllegalArgumentException e) {
+				throwValidationError("Invalid followRules " + e.getMessage());
 			}
+		}
+		try {
+			mirroringManager = new MirroringManager(Paths.get(listsPath), legacy);
+		} catch (IOException | IllegalArgumentException e) {
+			throw new IllegalStateException("Cannot load mirroring policy from " + listsPath, e);
 		}
 	}
 
-	public FollowRule getFollowRule(String name) {
-		return rulesByName.get(name);
+	public MirroringManager getMirroringManager() {
+		return mirroringManager;
 	}
 
 	private void setAdditionalDefaults() {
@@ -1659,7 +1648,11 @@ public class Settings {
 	}
 
 	public StoragePolicy getStoragePolicy() {
-		return StoragePolicy.valueOf(this.storagePolicy);
+		return switch (this.storagePolicy) {
+			case "MIRRORED" -> StoragePolicy.FOLLOWED;
+			case "MIRRORED_OR_VIEWED" -> StoragePolicy.FOLLOWED_OR_VIEWED;
+			default -> StoragePolicy.valueOf(this.storagePolicy);
+		};
 	}
 
 	public boolean isRelayModeEnabled() {

@@ -19,23 +19,23 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
-public class Follower {
+public class MirroringWorker {
 
-    private static final Logger LOGGER = LogManager.getLogger(Follower.class);
+    private static final Logger LOGGER = LogManager.getLogger(MirroringWorker.class);
 
     private ScheduledExecutorService service
-            = Executors.newScheduledThreadPool(2, new NamedThreadFactory("Follower", Thread.NORM_PRIORITY));
+            = Executors.newScheduledThreadPool(2, new NamedThreadFactory("MirroringWorker", Thread.NORM_PRIORITY));
 
-    private Follower() {
+    private MirroringWorker() {
 
     }
 
-    private static Follower instance;
+    private static MirroringWorker instance;
 
-    public static Follower getInstance() {
+    public static MirroringWorker getInstance() {
 
         if( instance == null ) {
-            instance = new Follower();
+            instance = new MirroringWorker();
         }
 
         return instance;
@@ -43,22 +43,24 @@ public class Follower {
 
     public void start() {
 
-        // fetch arbitrary transactions from followed names from the last 100 blocks every 2 minutes
+        // fetch arbitrary transactions from mirrored names from the last 100 blocks every 2 minutes
         service.scheduleWithFixedDelay(() -> fetch(OptionalInt.of(100)), 10, 2, TimeUnit.MINUTES);
 
-        // fetch arbitrary transaction from followed names from any block every 24 hours
+        // fetch arbitrary transaction from mirrored names from any block every 24 hours
         service.scheduleWithFixedDelay(() -> fetch(OptionalInt.empty()), 4, 24, TimeUnit.HOURS);
     }
 
     private void fetch(OptionalInt limit) {
 
         try {
-            // for each followed name, get arbitraty transactions, then examine those transactions before fetching
-            for (String name : ListUtils.followedNames()) {
+            // for each mirrored name, get arbitrary transactions, then examine those transactions before fetching
+            for (String name : ListUtils.mirroredNames()) {
+                if (!Settings.getInstance().getMirroringManager().shouldScan(name, Settings.getInstance().getStoragePolicy()))
+                    continue;
 
                 List<ArbitraryTransactionData> transactionsInReverseOrder;
 
-                // open database to get the transactions in reverse order for the followed name
+                // open database to get the transactions in reverse order for the mirrored name
                 try (final Repository repository = RepositoryManager.getRepository()) {
 
                     List<ArbitraryTransactionData> latestArbitraryTransactionsByName
@@ -85,7 +87,7 @@ public class Follower {
 
                 ArbitraryDataStorageManager storageManager = ArbitraryDataStorageManager.getInstance();
 
-                // for each arbitrary transaction for the followed name process, evaluate, fetch
+                // for each arbitrary transaction for the mirrored name process, evaluate, fetch
                 for (ArbitraryTransactionData arbitraryTransaction : transactionsInReverseOrder) {
 
                     boolean examined = false;

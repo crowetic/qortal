@@ -469,6 +469,13 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 	@Override
 	public List<ArbitraryTransactionData> getLatestArbitraryTransactionsByName( String name ) throws DataException {
+		// Mirroring membership is case-insensitive. Resolve the registered spelling
+		// before the indexed name query, without merging lookalike names.
+		if (name != null) {
+			var registered = repository.getNameRepository().fromReducedName(org.qortal.utils.Unicode.sanitize(name));
+			if (registered != null && name.equalsIgnoreCase(registered.getName()))
+				name = registered.getName();
+		}
 		String sql = "SELECT type, reference, signature, creator, Transactions.created_when, fee, " +
 				"tx_group_id, block_height, approval_status, approval_height, " +
 				"version, nonce, service, size, is_data_raw, data, metadata_hash, " +

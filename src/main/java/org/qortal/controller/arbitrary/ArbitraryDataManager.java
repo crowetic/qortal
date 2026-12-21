@@ -211,15 +211,10 @@ public class ArbitraryDataManager extends Thread {
 	}
 
 	private void processNames() throws InterruptedException {
-		// Fetch latest list of followed names
-		List<String> followedNames = ListUtils.followedNames();
-		if (followedNames == null || followedNames.isEmpty()) {
-			return;
-		}
-
-		// Loop through the names in the list and fetch transactions for each
-		for (String name : followedNames) {
-			this.fetchAndProcessTransactions(name);
+		Settings settings = Settings.getInstance();
+		for (String name : ListUtils.mirroredNames()) {
+			if (settings.getMirroringManager().shouldScan(name, settings.getStoragePolicy()))
+				this.fetchAndProcessTransactions(name);
 		}
 	}
 

@@ -63,7 +63,7 @@ public class ResourceListManager {
         return lists;
     }
 
-    private ResourceList getList(String listName) {
+    private synchronized ResourceList getList(String listName) {
         for (ResourceList list : this.lists) {
             if (Objects.equals(list.getName(), listName)) {
                 return list;
@@ -84,7 +84,7 @@ public class ResourceListManager {
 
     }
 
-    private List<ResourceList> getListsByPrefix(String listNamePrefix) {
+    private synchronized List<ResourceList> getListsByPrefix(String listNamePrefix) {
         List<ResourceList> lists = new ArrayList<>();
 
         for (ResourceList list : this.lists) {
@@ -94,6 +94,13 @@ public class ResourceListManager {
         }
 
         return lists;
+    }
+
+    public void setMirrored(String name, boolean include) throws IOException {
+        ResourceList list = getList("followedNames");
+        if (list == null)
+            throw new IOException("Cannot load mirrored names");
+        list.setMembership(name, include);
     }
 
     public boolean addToList(String listName, String item, boolean save) {

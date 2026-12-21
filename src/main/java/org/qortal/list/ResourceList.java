@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -22,7 +23,7 @@ public class ResourceList {
     private static final Logger LOGGER = LogManager.getLogger(ResourceList.class);
 
     private String name;
-    private List<String> list = Collections.synchronizedList(new ArrayList<>());
+    private volatile List<String> list = Collections.synchronizedList(new ArrayList<>());
 
     /**
      * ResourceList
@@ -46,7 +47,7 @@ public class ResourceList {
         return Paths.get(pathString);
     }
 
-    public void save() throws IOException {
+    public synchronized void save() throws IOException {
         if (this.name == null) {
             throw new IllegalStateException("Can't save list with missing name");
         }
@@ -91,7 +92,7 @@ public class ResourceList {
         return true;
     }
 
-    public boolean revert() {
+    public synchronized boolean revert() {
         try {
             return this.load();
         } catch (IOException e) {
@@ -103,7 +104,34 @@ public class ResourceList {
 
     /* List management */
 
-    public void add(String resource) {
+    /** Persist membership before exposing it to the background scanners. */
+    synchronized void setMembership(String item, boolean include) throws IOException {
+        List<String> next = new ArrayList<>(this.list);
+        if (include) {
+            if (contains(item, false))
+                return;
+            next.add(item);
+        } else if (!next.removeIf(item::equalsIgnoreCase)) {
+            return;
+        }
+
+        Path file = getFilePath();
+        if (next.isEmpty()) {
+            Files.deleteIfExists(file);
+        } else {
+            Files.createDirectories(file.getParent());
+            Path temp = Files.createTempFile(file.getParent(), "membership-", ".tmp");
+            try {
+                Files.writeString(temp, listToJSONString(next));
+                Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        }
+        this.list = Collections.synchronizedList(next);
+    }
+
+    public synchronized void add(String resource) {
         if (resource == null || this.list == null) {
             return;
         }
@@ -112,21 +140,21 @@ public class ResourceList {
         }
     }
 
-    public void remove(String resource) {
+    public synchronized void remove(String resource) {
         if (resource == null || this.list == null) {
             return;
         }
         this.list.remove(resource);
     }
 
-    public void clear() {
+    public synchronized void clear() {
         if (this.list == null) {
             return;
         }
         this.list.clear();
     }
 
-    public boolean contains(String resource, boolean caseSensitive) {
+    public synchronized boolean contains(String resource, boolean caseSensitive) {
         if (resource == null || this.list == null) {
             return false;
         }
