@@ -52,13 +52,7 @@ public class MoneroOfferTests extends Common {
 	@Before
 	public void open() throws Exception {
 		Common.useDefaultSettings();
-		// Match the trading chain. The default fixture charges 10,000 times as much per step.
-		var settings = BlockChain.getInstance().getCiyamAtSettings();
-		originalFee = settings.feePerStep;
-		settings.feePerStep = 1L;
-		repo = RepositoryManager.getRepository();
-		seller = Common.getTestAccount(repo, "bob");
-		buyer = Common.getTestAccount(repo, "chloe");
+		openAccounts();
 		var program = offer(seller.getAddress(), price, 50_000_000_000L, DEADLINE);
 		assertNotNull(offerTerms(program, seller.getAddress()));
 		assertNull(offerTerms(program, buyer.getAddress()));
@@ -66,6 +60,25 @@ public class MoneroOfferTests extends Common {
 		assertEquals(1, repo.getATRepository().getATsByFunctionality(offerCodeHash(), true, 10, 0, false).size());
 		selection = ByteBuffer.allocate(SELECT_SIZE).put(Arrays.copyOf(Base58.decode(buyer.getAddress()), 32))
 				.put(Crypto.digest(claim)).put(Crypto.digest(refund)).put(Crypto.digest("joint".getBytes(StandardCharsets.US_ASCII))).array();
+	}
+
+	private void openAccounts() throws Exception {
+		// Match the trading chain. The default fixture charges 10,000 times as much per step.
+		var settings = BlockChain.getInstance().getCiyamAtSettings();
+		originalFee = settings.feePerStep;
+		settings.feePerStep = 1L;
+		repo = RepositoryManager.getRepository();
+		seller = Common.getTestAccount(repo, "bob");
+		buyer = Common.getTestAccount(repo, "chloe");
+	}
+
+	private byte[] prepareBuyerMessages() throws Exception {
+		// The default fixture still checks references against confirmed transactions.
+		// Use the post-trigger rules for two pending messages from one account.
+		close();
+		Common.useSettings("test-settings-v2-disable-reference.json");
+		openAccounts();
+		return preparePair();
 	}
 
 	@After
@@ -425,11 +438,103 @@ public class MoneroOfferTests extends Common {
 	}
 
 	private void queueApproval(PrivateKeyAccount sender, byte[] approval, long timestamp) throws Exception {
-		var base = new BaseTransactionData(timestamp, Group.NO_GROUP, sender.getLastReference(),
+		queueMessage(sender, approval, timestamp, sender.getLastReference());
+	}
+
+	private MessageTransactionData queueMessage(PrivateKeyAccount sender, byte[] payload, long timestamp,
+			byte[] reference) throws Exception {
+		var base = new BaseTransactionData(timestamp, Group.NO_GROUP, reference,
 				sender.getPublicKey(), null, null);
-		var message = new MessageTransactionData(base, 4, 0, escrow.getAddress(), 0, null, approval, false, false);
+		var message = new MessageTransactionData(base, 4, 0, escrow.getAddress(), 0, null, payload, false, false);
 		message.setFee(new MessageTransaction(repo, message).calcRecommendedFee());
 		TransactionUtils.signAndImportValid(repo, message, sender);
+		return message;
+	}
+
+	private List<MessageTransactionData> lastEscrowMessages() throws Exception {
+		var block = repo.getBlockRepository().getLastBlock();
+		return repo.getBlockRepository().getTransactionsFromSignature(block.getSignature()).stream()
+				.filter(MessageTransactionData.class::isInstance).map(MessageTransactionData.class::cast)
+				.filter(m -> escrow.getAddress().equals(m.getRecipient())).toList();
+	}
+
+	private byte[] includeBuyerPair(byte[] approval) throws Exception {
+		long now = System.currentTimeMillis();
+		var vote = queueMessage(buyer, approval, now - 1, buyer.getLastReference());
+		var reveal = queueMessage(buyer, claim, now, vote.getSignature());
+		BlockUtils.mintBlock(repo);
+		var messages = lastEscrowMessages();
+		assertEquals(2, messages.size());
+		assertArrayEquals(vote.getSignature(), messages.get(0).getSignature());
+		assertArrayEquals(reveal.getSignature(), messages.get(1).getSignature());
+		assertArrayEquals(vote.getSignature(), messages.get(1).getReference());
+		assertEquals(READY, read(state()).mode());
+		return messages.get(1).getData();
+	}
+
+	@Test
+	public void pairedBuyerMessagesCanPayInOneExecutionAfterSellerStops() throws Exception {
+		byte[] approval = prepareBuyerMessages();
+		send(seller, approval);
+		byte[] observed = includeBuyerPair(approval);
+		BlockUtils.mintBlock(repo);
+		assertEquals(PAID, read(state()).mode());
+		assertArrayEquals(observed, read(state()).witness());
+		assertArrayEquals(Arrays.copyOfRange(approval, 32, 64), read(state()).txid());
+		assertEquals(price, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(),
+				repo.getBlockRepository().getBlockchainHeight()));
+	}
+
+	@Test
+	public void pairedClaimReferenceDoesNotRequireApprovalInclusion() throws Exception {
+		byte[] approval = prepareBuyerMessages();
+		send(seller, approval);
+		long now = System.currentTimeMillis();
+		var vote = queueMessage(buyer, approval, now - 1, buyer.getLastReference());
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		var reveal = queueMessage(buyer, claim, now, vote.getSignature());
+		BlockUtils.mintBlock(repo);
+		var messages = lastEscrowMessages();
+		assertEquals(1, messages.size());
+		assertArrayEquals(reveal.getSignature(), messages.get(0).getSignature());
+		assertArrayEquals(vote.getSignature(), messages.get(0).getReference());
+		BlockUtils.mintBlock(repo);
+		assertEquals(READY, read(state()).mode());
+		idle(escrow, DEADLINE - repo.getBlockRepository().getBlockchainHeight());
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+		assertArrayEquals(Arrays.copyOf(approval, 32), TestSpend.publicFromSeeds(refund, messages.get(0).getData()));
+	}
+
+	@Test
+	public void pairedBuyerInterruptedAfterVoteNeedsWitnessEvenAfterExpiry() throws Exception {
+		byte[] approval = prepareBuyerMessages();
+		send(seller, approval);
+		send(buyer, approval);
+		idle(escrow, DEADLINE + 12 - repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(CLAIM_COMMITTED, read(state()).mode());
+		assertTrue(escrow.getConfirmedBalance(Asset.QORT) >= price);
+		// Only possible if the buyer saved and supplied the witness to the relay.
+		send(Common.getTestAccount(repo, "dilbert"), claim);
+		assertEquals(PAID, read(state()).mode());
+		assertEquals(price, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(),
+				repo.getBlockRepository().getBlockchainHeight()));
+	}
+
+	@Test
+	public void pairedBuyerMessagesTogetherBeforeExpiryCanDiscloseWithoutPayment() throws Exception {
+		byte[] approval = prepareBuyerMessages();
+		send(seller, approval);
+		idle(escrow, DEADLINE - 2 - repo.getBlockRepository().getBlockchainHeight());
+		byte[] observed = includeBuyerPair(approval);
+		BlockUtils.mintBlock(repo);
+		assertEquals(DEADLINE, repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(READY, read(state()).mode());
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+		assertArrayEquals(Arrays.copyOf(approval, 32), TestSpend.publicFromSeeds(refund, observed));
 	}
 
 	private void approveTogether(PrivateKeyAccount first, PrivateKeyAccount second) throws Exception {
@@ -438,10 +543,7 @@ public class MoneroOfferTests extends Common {
 		queueApproval(first, approval, now - 1);
 		queueApproval(second, approval.clone(), now);
 		BlockUtils.mintBlock(repo);
-		var block = repo.getBlockRepository().getLastBlock();
-		var messages = repo.getBlockRepository().getTransactionsFromSignature(block.getSignature()).stream()
-				.filter(MessageTransactionData.class::isInstance).map(MessageTransactionData.class::cast)
-				.filter(m -> escrow.getAddress().equals(m.getRecipient())).toList();
+		var messages = lastEscrowMessages();
 		assertEquals(2, messages.size());
 		assertArrayEquals(first.getPublicKey(), messages.get(0).getSenderPublicKey());
 		assertArrayEquals(second.getPublicKey(), messages.get(1).getSenderPublicKey());

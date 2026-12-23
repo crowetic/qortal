@@ -12,6 +12,47 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Seller availability and paired buyer messages, 23 December 2026
+
+The [Core tests](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)
+use the paired escrow with a synthetic deposit ID. Once the seller has
+approved that deposit (`READY`), the buyer can sign an approval and a claim
+that references the approval signature. The tests read the block back to
+check both messages and their order. These tests use the existing
+`test-settings-v2-disable-reference.json` fixture. Under those post-trigger
+rules, a correctly sized reference does not enforce a dependency. The default
+test fixture rejects the pending reference with `INVALID_REFERENCE`.
+Let H be the approval deadline.
+
+| What reaches the chain | What the AT does |
+| --- | --- |
+| Both messages together, processed before H | Pays the buyer in one execution without another seller message. |
+| Only the buyer approval, processed before H | Holds the QORT in `CLAIM_COMMITTED` past H. A relay can finish only if it has the claim witness. |
+| Only the claim, referencing a missing approval | Stays in `READY`. The buyer witness is public and the seller can refund at expiry. |
+| Both messages in block H − 1, processed at H | Leaves the seller refund available even though the buyer witness is already public. |
+
+In both disclosure cases the seller recovered QORT. The seller's own share and the
+claim read from the block reproduced the joint public key. This check used
+synthetic shares and did not spend XMR. It required no rollback. A reference
+between messages cannot make publication conditional on payment.
+
+An isolated wallet trial used Hub `14bc357d` and Monero fakechain with two
+local Qortal histories starting from the same deposit. Both wallets first
+matched the unlocked output and deposit ID. With no seller approval, the AT
+still held the price 12 blocks past H. The buyer could rescan the deposit
+but lacked the seller witness. The lab then rewound Qortal to the checkpoint
+before H. In this second history the seller approved and sent nothing else.
+The buyer's two messages landed together and the AT paid 1 test QORT at
+height 10. After a payout rollback and remint, the restored seller wallet
+collected 0.098191600001 test XMR net. The trial used disposable wallets.
+The successful sale required the earlier approval and does not recover the
+first history.
+
+Keep funding disabled. A wallet must not publish the claim on the assumption
+that both messages will execute together before expiry. A separate problem
+remains if the seller disappears after deposit but before approval. Expiry
+alone cannot supply the missing seller refund witness.
+
 ## Two linked ATs, 23 December 2026
 
 The offline [linked escrow](../src/main/java/org/qortal/controller/tradebot/MoneroTestnetAt.java)
