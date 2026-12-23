@@ -12,6 +12,33 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Separate claim and refund packets, 23 December 2026
+
+The paired AT can check two random release tokens instead of the actual
+wallet shares. The [Core tests](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)
+give each recipient a correctly prepared local packet before approvals.
+They use disposable Qortal accounts and synthetic shares. This changes the
+test inputs only. The AT still compares hashes and handles QORT.
+
+| Outcome | Who must publish | What the recipient needs |
+| --- | --- | --- |
+| Sale after paired approvals | Buyer publishes claim token | Seller's private key, stored sale packet and claim token |
+| Refund after incomplete approvals and expiry | Seller publishes refund token | Buyer's private key, stored refund packet and refund token |
+
+With the intended inputs, the correct recipient reconstructs the joint
+commitment. The token for one outcome fails to open the opposite packet.
+The token becomes usable as soon as the recipient sees it, including before
+confirmation. An AT payout does not generate it. If the publisher disappears
+before disclosure the recipient still lacks a necessary input.
+
+**An authenticated packet can contain the wrong share.** A negative control
+pays the buyer the full QORT price. The seller successfully decrypts its
+packet but the resulting share fails to reproduce the joint commitment.
+The AT cannot detect that mismatch. Checking it after payment is too late.
+Any funding proposal needs a way to establish packet correctness before
+exposure, preserve recovery material across restarts and handle a missing
+publisher. These tests do not authorize funding.
+
 ## Encrypted delivery to both accounts, 23 December 2026
 
 Can a Qortal AT deliver both packets together? The test-only

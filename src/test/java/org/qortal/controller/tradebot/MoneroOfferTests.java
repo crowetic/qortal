@@ -403,8 +403,12 @@ public class MoneroOfferTests extends Common {
 	private byte[] preparePair() throws Exception {
 		new SecureRandom().nextBytes(claim);
 		new SecureRandom().nextBytes(refund);
+		return preparePair(claim, refund);
+	}
+
+	private byte[] preparePair(byte[] buyerShare, byte[] sellerShare) throws Exception {
 		byte[] joint = Qortal25519Extras.aggregatePublicKeys(
-				List.of(Crypto.toPublicKey(claim), Crypto.toPublicKey(refund)));
+				List.of(Crypto.toPublicKey(buyerShare), Crypto.toPublicKey(sellerShare)));
 		assertNotNull(joint);
 		byte[] candidate = pairedTrade(seller.getAddress(), buyer.getAddress(), Crypto.digest(claim),
 				Crypto.digest(refund), joint, price, 50_000_000_000L, DEADLINE);
@@ -445,6 +449,83 @@ public class MoneroOfferTests extends Common {
 		assertEquals(CLAIM_COMMITTED, read(state()).mode());
 		assertArrayEquals(Arrays.copyOfRange(approval, 32, 64), read(state()).txid());
 		assertTrue(escrow.getConfirmedBalance(Asset.QORT) >= price);
+	}
+
+	// Keep the two AT witnesses independent of both synthetic wallet shares.
+	// These tests grant correct packet preparation and local storage before approval.
+	private void exerciseOutcomePackets(boolean sale) throws Exception {
+		var random = new SecureRandom();
+		byte[] buyerShare = new byte[32], sellerShare = new byte[32];
+		random.nextBytes(buyerShare);
+		random.nextBytes(sellerShare);
+		random.nextBytes(claim);
+		random.nextBytes(refund);
+		byte[] approval = preparePair(buyerShare, sellerShare);
+		byte[] joint = Arrays.copyOf(approval, 32);
+		byte[] forSeller = seal(seller.getPublicKey(), buyerShare, claim);
+		byte[] forBuyer = seal(buyer.getPublicKey(), sellerShare, refund);
+		assertThrows(AEADBadTagException.class, () -> unseal(seller, forSeller));
+		assertThrows(AEADBadTagException.class, () -> unseal(buyer, forBuyer));
+		assertThrows(AEADBadTagException.class, () -> unseal(seller, forSeller, Crypto.digest(claim)));
+		assertThrows(AEADBadTagException.class, () -> unseal(buyer, forBuyer, Crypto.digest(refund)));
+
+		send(seller, approval);
+		assertEquals(READY, read(state()).mode());
+		if (sale) {
+			send(buyer, approval);
+			assertEquals(CLAIM_COMMITTED, read(state()).mode());
+		}
+		idle(escrow, DEADLINE + 1 - repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(sale ? CLAIM_COMMITTED : READY, read(state()).mode());
+		send(sale ? buyer : seller, sale ? claim : refund);
+		assertEquals(sale ? PAID : REFUNDED, read(state()).mode());
+		byte[] token = read(state()).witness();
+		assertArrayEquals(sale ? claim : refund, token);
+		assertFalse(Arrays.equals(buyerShare, token));
+		assertFalse(Arrays.equals(sellerShare, token));
+		var outsider = Common.getTestAccount(repo, "dilbert");
+		assertThrows(AEADBadTagException.class, () -> unseal(outsider, sale ? forSeller : forBuyer, token));
+		if (sale) {
+			assertEquals(price, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(),
+					repo.getBlockRepository().getBlockchainHeight()));
+			assertArrayEquals(joint, TestSpend.publicFromSeeds(sellerShare, unseal(seller, forSeller, token)));
+			assertThrows(AEADBadTagException.class, () -> unseal(buyer, forBuyer, token));
+		} else {
+			assertSellerRefund();
+			assertArrayEquals(joint, TestSpend.publicFromSeeds(buyerShare, unseal(buyer, forBuyer, token)));
+			assertThrows(AEADBadTagException.class, () -> unseal(seller, forSeller, token));
+		}
+	}
+
+	@Test
+	public void pairedClaimTokenOpensOnlySellerPacket() throws Exception {
+		exerciseOutcomePackets(true);
+	}
+
+	@Test
+	public void pairedRefundTokenOpensOnlyBuyerPacket() throws Exception {
+		exerciseOutcomePackets(false);
+	}
+
+	@Test
+	public void pairedClaimCanPayDespiteWrongEncryptedShare() throws Exception {
+		var random = new SecureRandom();
+		byte[] buyerShare = new byte[32], sellerShare = new byte[32];
+		random.nextBytes(buyerShare);
+		random.nextBytes(sellerShare);
+		random.nextBytes(claim);
+		random.nextBytes(refund);
+		byte[] approval = preparePair(buyerShare, sellerShare);
+		byte[] wrong = seal(seller.getPublicKey(), Crypto.digest(buyerShare), claim);
+		send(buyer, approval);
+		send(seller, approval);
+		assertEquals(CLAIM_COMMITTED, read(state()).mode());
+		send(buyer, claim);
+		assertEquals(PAID, read(state()).mode());
+		assertEquals(price, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(),
+				repo.getBlockRepository().getBlockchainHeight()));
+		byte[] received = unseal(seller, wrong, read(state()).witness());
+		assertFalse(Arrays.equals(Arrays.copyOf(approval, 32), TestSpend.publicFromSeeds(sellerShare, received)));
 	}
 
 	@Test
