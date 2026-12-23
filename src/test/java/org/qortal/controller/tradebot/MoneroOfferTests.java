@@ -5,6 +5,7 @@ import org.junit.*;
 import org.qortal.account.Account;
 import org.qortal.account.PrivateKeyAccount;
 import org.qortal.asset.Asset;
+import org.qortal.at.MoneroSharePreview;
 import org.qortal.block.BlockChain;
 import org.qortal.crypto.Crypto;
 import org.qortal.crypto.Qortal25519Extras;
@@ -449,6 +450,99 @@ public class MoneroOfferTests extends Common {
 		assertEquals(CLAIM_COMMITTED, read(state()).mode());
 		assertArrayEquals(Arrays.copyOfRange(approval, 32, 64), read(state()).txid());
 		assertTrue(escrow.getConfirmedBalance(Asset.QORT) >= price);
+	}
+
+	// Synthetic wallet-side preflight. Compare the entire expected creation and
+	// the two ordered public keys with the independently computed joint key.
+	private boolean matchesShareTerms(byte[] creation, byte[] buyerKey, byte[] sellerKey, byte[] joint) throws Exception {
+		if (buyerKey.length != 32 || sellerKey.length != 32 || Arrays.equals(buyerKey, sellerKey)
+				|| !org.bouncycastle.math.ec.rfc8032.Ed25519.validatePublicKeyFull(buyerKey, 0)
+				|| !org.bouncycastle.math.ec.rfc8032.Ed25519.validatePublicKeyFull(sellerKey, 0)
+				|| joint.length != 32 || !org.bouncycastle.math.ec.rfc8032.Ed25519.validatePublicKeyFull(joint, 0))
+			return false;
+		return Arrays.equals(joint, Qortal25519Extras.aggregatePublicKeys(List.of(buyerKey, sellerKey)))
+				&& Arrays.equals(creation, pairedTrade(seller.getAddress(), buyer.getAddress(), buyerKey, sellerKey,
+						joint, price, 50_000_000_000L, DEADLINE));
+	}
+
+	private void previewDirectShare(boolean sale) throws Exception {
+		var random = new SecureRandom();
+		random.nextBytes(claim);
+		random.nextBytes(refund);
+		byte[] buyerKey = Crypto.toPublicKey(claim), sellerKey = Crypto.toPublicKey(refund);
+		byte[] joint = Qortal25519Extras.aggregatePublicKeys(List.of(buyerKey, sellerKey));
+		assertNotNull(joint);
+		byte[] creation = pairedTrade(seller.getAddress(), buyer.getAddress(), buyerKey, sellerKey,
+				joint, price, 50_000_000_000L, DEADLINE);
+		assertTrue(matchesShareTerms(creation, buyerKey, sellerKey, joint));
+		assertFalse(matchesShareTerms(creation, sellerKey, buyerKey, joint));
+		assertFalse(matchesShareTerms(creation, buyerKey, sellerKey, buyerKey));
+		assertFalse(matchesShareTerms(creation, buyerKey, buyerKey, joint));
+		assertFalse(matchesShareTerms(creation, new byte[32], sellerKey, joint));
+		byte[] unrelated = Crypto.toPublicKey(Crypto.digest(claim));
+		byte[] substituted = pairedTrade(seller.getAddress(), buyer.getAddress(), unrelated, sellerKey,
+				joint, price, 50_000_000_000L, DEADLINE);
+		assertFalse(matchesShareTerms(substituted, unrelated, sellerKey, joint));
+
+		// Ordinary test-chain execution up to the witness. The deployed fixture
+		// still compares hashes. Only the unsaved preview interprets the keys.
+		escrow = AtUtils.doDeployAT(repo, seller, creation, price + 10_000_000L).getATAccount();
+		BlockUtils.mintBlock(repo);
+		assertEquals(RESERVED, read(state()).mode());
+		send(seller, ByteBuffer.allocate(33).put((byte) 3).put(joint).array());
+		assertEquals(LOCKED, read(state()).mode());
+		byte[] deposit = Crypto.digest(creation);
+		byte[] approval = ByteBuffer.allocate(64).put(joint).put(deposit).array();
+		send(seller, approval);
+		if (sale)
+			send(buyer, approval);
+		idle(escrow, DEADLINE + 1 - repo.getBlockRepository().getBlockchainHeight());
+		int pending = sale ? CLAIM_COMMITTED : READY;
+		assertEquals(pending, read(state()).mode());
+		byte[] correct = sale ? claim : refund;
+		var relay = Common.getTestAccount(repo, "dilbert");
+		for (byte[] seed : List.of(Crypto.digest(correct), sale ? refund : claim, correct)) {
+			queueApproval(relay, seed, System.currentTimeMillis());
+			BlockUtils.mintBlock(repo);
+			var result = MoneroSharePreview.run(repo, escrow.getAddress());
+			var terminal = read(result.state());
+			assertArrayEquals(deposit, terminal.txid());
+			if (!Arrays.equals(seed, correct)) {
+				assertEquals(pending, terminal.mode());
+				assertTrue(result.payments().isEmpty());
+			} else {
+				assertEquals(sale ? PAID : REFUNDED, terminal.mode());
+				assertArrayEquals(seed, terminal.witness());
+				assertArrayEquals(joint, TestSpend.publicFromSeeds(sale ? refund : claim, terminal.witness()));
+				long buyerPaid = 0, sellerPaid = 0;
+				for (var payment : result.payments()) {
+					assertEquals(escrow.getAddress(), payment.getATAddress());
+					assertEquals(Asset.QORT, payment.getAssetId().longValue());
+					if (buyer.getAddress().equals(payment.getRecipient()))
+						buyerPaid += payment.getAmount();
+					else {
+						assertEquals(seller.getAddress(), payment.getRecipient());
+						sellerPaid += payment.getAmount();
+					}
+				}
+				assertEquals(sale ? price : 0L, buyerPaid);
+				assertTrue(sellerPaid > 0 && result.fees() > 0);
+				assertEquals(escrow.getConfirmedBalance(Asset.QORT), buyerPaid + sellerPaid + result.fees());
+			}
+			BlockUtils.mintBlock(repo);
+			assertEquals(pending, read(state()).mode());
+			assertTrue(escrow.getConfirmedBalance(Asset.QORT) >= price);
+		}
+	}
+
+	@Test
+	public void previewRequiresBuyersActualShareToPayQort() throws Exception {
+		previewDirectShare(true);
+	}
+
+	@Test
+	public void previewRequiresSellersActualShareToRefundQort() throws Exception {
+		previewDirectShare(false);
 	}
 
 	// Keep the two AT witnesses independent of both synthetic wallet shares.

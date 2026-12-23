@@ -12,6 +12,40 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Direct spend-share check in an unsaved VM preview, 23 December 2026
+
+The [paired tests](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)
+try removing the encrypted packet from the payout path. Each wallet would
+have to verify the two ordered public spend keys, the joint output and the
+exact escrow program before funding. The buyer's public key goes in the
+claim slot and the seller's in the refund slot. These are disposable trade
+keys. A wallet must never publish an account seed or a reusable wallet key.
+
+The [test VM](../src/test/java/org/qortal/at/MoneroSharePreview.java)
+compares the public key derived from the current message's 32-byte trade
+seed with the expected public key for the selected outcome. The proposed
+sale or refund therefore reveals the actual share the recipient needs.
+An unrelated seed or the opposite role's seed produces no payment. The
+recipient combines the matching seed with its own share and checks the
+joint public key. This avoids trusting the contents of a sealed packet.
+
+**Current Core does not support this rule.** The test uses ordinary local
+blocks to prepare the paired state. It changes the two hash checks only in
+a private copy of the code for one VM execution. It compares the proposed
+payments and execution fees with the escrow balance without saving the
+result. Ordinary execution still checks hashes and leaves the trade pending.
+The preview fee is a test accounting check. It does not price a new VM
+function. No opcode is registered, no market is enabled and no actual
+QORT settlement follows from a preview.
+
+The Java preflight uses synthetic keys and a joint public key in place of a
+complete Monero address commitment. It does not establish peer identity,
+proof of possession, deposit validity or network finality. An implementation
+would need to bind the exact address and agreement, validate both parties'
+proofs and enforce the rule consistently at every node. A wallet-only check
+cannot enforce a different AT payout rule. The same disclosure, permanent
+silence and rollback risks remain. Keep funding disabled.
+
 ## Separate claim and refund packets, 23 December 2026
 
 The paired AT can check two random release tokens instead of the actual
