@@ -35,16 +35,17 @@ public final class MoneroTestnetAt {
 	private static final int SENDER = 30, DATA = 34, TXID = 38, MODE = 42, CURSOR = 43, NOW = 44, TEMP = 45;
 
 	private static final int WAKE_HEIGHT = TEMP + 1;
+	private static final int LINK_PTR = WAKE_HEIGHT + 1, LINK = LINK_PTR + 1;
 
 	static final int CLAIM_COMMITTED = 8, BUYER_READY = 9;
 	// Only the intent candidate stores these four pairs to fit the 1024-byte code limit.
 	private static final int COPY_TABLE = WAKE_HEIGHT + 1;
 
 	private enum Program {
-		MATCHED, OFFER_V2, OFFER_V3, SLEEPING, CLAIM_INTENT, PAIRED;
+		MATCHED, OFFER_V2, OFFER_V3, SLEEPING, CLAIM_INTENT, PAIRED, LINKED;
 
 		boolean sleeps() {
-			return this == SLEEPING || this == CLAIM_INTENT || this == PAIRED;
+			return this == SLEEPING || this == CLAIM_INTENT || this == PAIRED || this == LINKED;
 		}
 	}
 
@@ -119,6 +120,19 @@ public final class MoneroTestnetAt {
 		return matched(seller, buyer, claim, refund, joint, qort, xmr, deadline, Program.PAIRED);
 	}
 
+	/** Offline only. Pin the second AT in the seller's activation before any deposit. */
+	static byte[] linkedTrade(String seller, String buyer, byte[] claim, byte[] refund, byte[] joint,
+			long qort, long xmr, int deadline) throws Exception {
+		return matched(seller, buyer, claim, refund, joint, qort, xmr, deadline, Program.LINKED);
+	}
+
+	static byte[] linkedDestination(byte[] state) {
+		int offset = MachineState.HEADER_LENGTH + LINK * MachineState.VALUE_SIZE;
+		byte[] destination = new byte[32];
+		ByteBuffer.wrap(state).get(offset, destination);
+		return destination;
+	}
+
 	private static byte[] matched(String seller, String buyer, byte[] claim, byte[] refund, byte[] joint,
 			long qort, long xmr, int deadline, Program variant) throws Exception {
 		if (seller.equals(buyer) || !Crypto.isValidAddress(seller) || !Crypto.isValidAddress(buyer)
@@ -178,7 +192,11 @@ public final class MoneroTestnetAt {
 		int words = variant.sleeps() ? WAKE_HEIGHT + 1 : TEMP + 1;
 		if (variant == Program.CLAIM_INTENT)
 			words = COPY_TABLE + 8;
+		if (variant == Program.LINKED)
+			words = LINK + 4;
 		ByteBuffer data = ByteBuffer.allocate(8 * words);
+		if (variant == Program.LINKED)
+			data.putLong(LINK_PTR * 8, LINK);
 		if (variant == Program.CLAIM_INTENT) {
 			data.position(COPY_TABLE * 8);
 			for (int i = 0; i < 4; i++)
@@ -191,7 +209,7 @@ public final class MoneroTestnetAt {
 			data.position(BUYER * 8).put(Arrays.copyOf(Base58.decode(buyer), 32));
 		else
 			data.putLong(MODE * 8, OFFERING);
-		if (variant == Program.PAIRED)
+		if (variant == Program.PAIRED || variant == Program.LINKED)
 			data.putLong(MODE * 8, RESERVED);
 		data.position(CLAIM_HASH * 8).put(claim).put(refund);
 		data.position(JOINT * 8).put(joint);
@@ -212,8 +230,8 @@ public final class MoneroTestnetAt {
 	}
 
 	private static byte[] program(Program variant) throws Exception {
-		if (variant == Program.PAIRED)
-			return pairedProgram();
+		if (variant == Program.PAIRED || variant == Program.LINKED)
+			return pairedProgram(variant == Program.LINKED);
 		boolean sleeping = variant.sleeps();
 		boolean reserve = sleeping || variant == Program.OFFER_V3;
 		ByteBuffer code = ByteBuffer.allocate(1024);
@@ -226,7 +244,7 @@ public final class MoneroTestnetAt {
 			if (variant != Program.MATCHED)
 				offerLoop(code, reserve, sleeping, variant == Program.CLAIM_INTENT);
 			if (reserve)
-				reservationLoop(code, sleeping);
+				reservationLoop(code, sleeping, false);
 			code.put(SET_PCS.compile());
 			int next = code.position();
 			code.put(EXT_FUN_DAT.compile(PUT_TX_AFTER_TIMESTAMP_INTO_A, CURSOR));
@@ -249,7 +267,7 @@ public final class MoneroTestnetAt {
 				// A relay may resubmit the disclosed witness but cannot redirect payment.
 				code.put(SET_VAL.compile(TEMP, (long) CLAIM_COMMITTED));
 				code.put(BNE_DAT.compile(MODE, TEMP, calcOffset(code, checkDeadline)));
-				claimPayment(code, invalidWitness);
+				claimPayment(code, invalidWitness, false);
 				invalidWitness = code.position();
 				code.put(JMP_ADR.compile(next));
 				checkDeadline = code.position();
@@ -292,7 +310,7 @@ public final class MoneroTestnetAt {
 					code.put(BNE_DAT.compile(DATA + i, TXID + i, calcOffset(code, rejectClaim)));
 				code.put(SET_VAL.compile(MODE, (long) CLAIM_COMMITTED));
 			} else {
-				claimPayment(code, rejectClaim);
+				claimPayment(code, rejectClaim, false);
 			}
 			rejectClaim = code.position();
 			code.put(JMP_ADR.compile(next));
@@ -302,14 +320,14 @@ public final class MoneroTestnetAt {
 
 	// A paired trade starts with both addresses and all commitments fixed at deployment.
 	// The seller arms it before funding. The first acknowledgment pins a deposit ID.
-	private static byte[] pairedProgram() throws Exception {
+	private static byte[] pairedProgram(boolean linked) throws Exception {
 		ByteBuffer code = ByteBuffer.allocate(1024);
 		Integer seen = null, witness = null, acknowledge = 0, claim = null, reject = null;
 		Integer buyer = null, signer = 0, first = null, retry = null, skip = null;
 		for (int pass = 0; pass < 2; pass++) {
 			code.clear();
 			code.put(EXT_FUN_RET.compile(GET_CREATION_TIMESTAMP, CURSOR));
-			reservationLoop(code, true);
+			reservationLoop(code, true, linked);
 			code.put(SET_PCS.compile());
 			int next = code.position();
 			code.put(EXT_FUN_DAT.compile(PUT_TX_AFTER_TIMESTAMP_INTO_A, CURSOR));
@@ -336,11 +354,13 @@ public final class MoneroTestnetAt {
 			code.put(BEQ_DAT.compile(MODE, NOW, calcOffset(code, claim)));
 			checkHash(code, REFUND_PTR, reject);
 			code.put(SET_VAL.compile(MODE, (long) REFUNDED));
+			if (linked)
+				notifyLinkedTrade(code);
 			code.put(FIN_IMD.compile());
 			reject = code.position();
 			code.put(JMP_ADR.compile(next));
 			claim = code.position();
-			claimPayment(code, reject);
+			claimPayment(code, reject, linked);
 
 			// Signed 64-byte acknowledgment: joint commitment followed by deposit ID.
 			acknowledge = code.position();
@@ -379,11 +399,19 @@ public final class MoneroTestnetAt {
 		return Arrays.copyOf(code.array(), code.position());
 	}
 
-	private static void claimPayment(ByteBuffer code, Integer reject) throws Exception {
+	private static void notifyLinkedTrade(ByteBuffer code) throws Exception {
+		code.put(EXT_FUN_DAT.compile(SET_A_IND, DATA_PTR));
+		code.put(EXT_FUN_DAT.compile(SET_B_IND, LINK_PTR));
+		code.put(EXT_FUN.compile(MESSAGE_A_TO_ADDRESS_IN_B));
+	}
+
+	private static void claimPayment(ByteBuffer code, Integer reject, boolean linked) throws Exception {
 		checkHash(code, CLAIM_PTR, reject);
 		code.put(EXT_FUN_DAT.compile(SET_B_IND, BUYER_PTR));
 		code.put(EXT_FUN_DAT.compile(PAY_TO_ADDRESS_IN_B, QORT));
 		code.put(SET_VAL.compile(MODE, (long) PAID));
+		if (linked)
+			notifyLinkedTrade(code);
 		code.put(FIN_IMD.compile());
 	}
 
@@ -464,7 +492,7 @@ public final class MoneroTestnetAt {
 	 * deposit. Expire without publishing either spend share, even with both wallets down.
 	 * Never apply this rule after arming: a missing receipt is not evidence of no deposit.
 	 */
-	private static void reservationLoop(ByteBuffer code, boolean sleeping) throws Exception {
+	private static void reservationLoop(ByteBuffer code, boolean sleeping, boolean linked) throws Exception {
 		int start = code.position();
 		Integer active = null, seen = null, skip = null, arm = 0;
 		for (int pass = 0; pass < 2; ++pass) {
@@ -485,9 +513,9 @@ public final class MoneroTestnetAt {
 			code.put(EXT_FUN_RET.compile(GET_TYPE_FROM_TX_IN_A, TEMP));
 			code.put(BNE_DAT.compile(TEMP, TYPE, calcOffset(code, tick)));
 			code.put(EXT_FUN_RET.compile(QortalFunctionCode.GET_MESSAGE_LENGTH_FROM_TX_IN_A.value, TEMP));
-			// The 33-byte envelope is distinct from the 32-byte authorization.
-			// Byte zero is reserved. Only the signed sender and 32-byte commitment are authoritative.
-			code.put(SET_VAL.compile(NOW, 33L));
+			// Activation reserves byte zero, then carries the 32-byte commitment.
+			// The linked experiment appends a destination that wallets must verify.
+			code.put(SET_VAL.compile(NOW, linked ? 65L : 33L));
 			code.put(BNE_DAT.compile(TEMP, NOW, calcOffset(code, tick)));
 			code.put(EXT_FUN.compile(PUT_ADDRESS_FROM_TX_IN_A_INTO_B));
 			code.put(EXT_FUN_DAT.compile(GET_B_IND, SENDER_PTR));
@@ -501,6 +529,12 @@ public final class MoneroTestnetAt {
 			skip = code.position();
 			code.put(JMP_ADR.compile(tick));
 			arm = code.position();
+			if (linked) {
+				// The final 32 bytes of the 65-byte activation hold the padded AT address.
+				code.put(SET_VAL.compile(NOW, 33L));
+				code.put(EXT_FUN_DAT.compile(QortalFunctionCode.PUT_PARTIAL_MESSAGE_FROM_TX_IN_A_INTO_B.value, NOW));
+				code.put(EXT_FUN_DAT.compile(GET_B_IND, LINK_PTR));
+			}
 			code.put(SET_VAL.compile(MODE, (long) LOCKED));
 		}
 	}

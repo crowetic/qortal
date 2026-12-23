@@ -1028,6 +1028,121 @@ public class MoneroOfferTests extends Common {
 		assertFalse(repo.getATRepository().fromATAddress(escrow.getAddress()).getIsFinished());
 	}
 
+	private byte[] releaseInput(byte[] token, byte[] context) {
+		return Crypto.digest(ByteBuffer.allocate(64).put(token).put(context).array());
+	}
+
+	private void exerciseLinkedSettlement(boolean sale) throws Exception {
+		var random = new SecureRandom();
+		byte[] context = new byte[32], buyerShare = new byte[32], sellerShare = new byte[32];
+		for (byte[] value : List.of(context, buyerShare, sellerShare, claim, refund))
+			random.nextBytes(value);
+		byte[] joint = Qortal25519Extras.aggregatePublicKeys(
+				List.of(Crypto.toPublicKey(buyerShare), Crypto.toPublicKey(sellerShare)));
+		assertNotNull(joint);
+		byte[] program = linkedTrade(seller.getAddress(), buyer.getAddress(), Crypto.digest(claim),
+				Crypto.digest(refund), joint, price, 50_000_000_000L, DEADLINE);
+		assertNull(offerTerms(program, seller.getAddress()));
+		assertFalse(isProgram(program, seller.getAddress()));
+		escrow = AtUtils.doDeployAT(repo, seller, program, price + 10_000_000L).getATAccount();
+		String id = escrow.getAddress();
+		byte[] companion = MoneroSettlementRelay.create(id, seller.getAddress(), buyer.getAddress(),
+				Crypto.digest(claim), Crypto.digest(refund), context);
+		Account relay = AtUtils.doDeployAT(repo, seller, companion, 10_000_000L).getATAccount();
+		BlockUtils.mintBlock(repo);
+		assertEquals(RESERVED, read(state()).mode());
+		byte[] target = Arrays.copyOf(Base58.decode(relay.getAddress()), 32);
+		send(seller, ByteBuffer.allocate(33).put((byte) 3).put(joint).array());
+		assertEquals(RESERVED, read(state()).mode());
+		send(seller, ByteBuffer.allocate(65).put((byte) 3).put(joint).put(target).array());
+		assertEquals(LOCKED, read(state()).mode());
+		assertArrayEquals(target, linkedDestination(state()));
+		assertArrayEquals(context, MoneroSettlementRelay.context(publicData(relay)));
+
+		byte[] token = sale ? claim : refund;
+		var recipient = sale ? seller : buyer;
+		byte[] share = sale ? buyerShare : sellerShare;
+		byte[] packet = seal(recipient.getPublicKey(), share, releaseInput(token, context));
+		assertThrows(AEADBadTagException.class, () -> unseal(recipient, packet, context));
+		assertThrows(AEADBadTagException.class, () -> unseal(recipient, packet, token));
+
+		// A correct token from a different sender cannot trigger the relay.
+		// Orphan this deliberately revealing control before exercising settlement.
+		sendTo(buyer, relay, token);
+		var ats = repo.getATRepository();
+		var blocks = repo.getBlockRepository();
+		assertFalse(ats.fromATAddress(relay.getAddress()).getIsFinished());
+		assertTrue(exchangeMessages(relay, blocks.getBlockchainHeight()).isEmpty());
+		BlockUtils.orphanBlocks(repo, 2);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		byte[] approval = ByteBuffer.allocate(64).put(joint).put(Crypto.digest(program)).array();
+		send(seller, approval);
+		if (sale)
+			send(buyer, approval);
+		else
+			idle(escrow, DEADLINE - blocks.getBlockchainHeight());
+		assertEquals(sale ? CLAIM_COMMITTED : READY, read(state()).mode());
+		idle(relay, 2);
+		queueApproval(sale ? buyer : seller, token, System.currentTimeMillis());
+		BlockUtils.mintBlock(repo);
+		int inputHeight = blocks.getBlockchainHeight();
+		assertFalse(ats.fromATAddress(id).getIsFinished());
+		assertTrue(exchangeMessages(escrow, inputHeight).isEmpty());
+		assertTrue(exchangeMessages(relay, inputHeight).isEmpty());
+
+		// Use the public incoming message and relay state, without running either AT.
+		var block = blocks.getLastBlock();
+		var inputs = blocks.getTransactionsFromSignature(block.getSignature()).stream()
+				.filter(MessageTransactionData.class::isInstance).map(MessageTransactionData.class::cast)
+				.filter(m -> id.equals(m.getRecipient())).toList();
+		assertEquals(1, inputs.size());
+		byte[] early = releaseInput(inputs.getFirst().getData(), MoneroSettlementRelay.context(publicData(relay)));
+		assertArrayEquals(share, unseal(recipient, packet, early));
+
+		BlockUtils.mintBlock(repo);
+		int payout = blocks.getBlockchainHeight();
+		assertTrue(ats.fromATAddress(id).getIsFinished());
+		assertEquals(sale ? PAID : REFUNDED, read(state()).mode());
+		if (sale)
+			assertEquals(price, paidToAddress(repo, id, buyer.getAddress(), payout));
+		else
+			assertSellerRefund();
+		var signals = exchangeMessages(escrow, payout);
+		assertEquals(1, signals.size());
+		assertEquals(relay.getAddress(), signals.getFirst().getRecipient());
+		assertArrayEquals(token, signals.getFirst().getMessage());
+		assertFalse(ats.fromATAddress(relay.getAddress()).getIsFinished());
+		assertTrue(exchangeMessages(relay, payout).isEmpty());
+
+		BlockUtils.mintBlock(repo);
+		assertTrue(ats.fromATAddress(relay.getAddress()).getIsFinished());
+		var output = exchangeMessages(relay, payout + 1);
+		assertEquals(1, output.size());
+		assertEquals(recipient.getAddress(), output.getFirst().getRecipient());
+		byte[] released = output.getFirst().getMessage();
+		assertArrayEquals(early, released);
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(sale ? sellerShare : buyerShare,
+				unseal(recipient, packet, released)));
+
+		BlockUtils.orphanBlocks(repo, 3);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		assertFalse(ats.fromATAddress(id).getIsFinished());
+		assertFalse(ats.fromATAddress(relay.getAddress()).getIsFinished());
+		assertEquals(sale ? CLAIM_COMMITTED : READY, read(state()).mode());
+		idle(relay, 3);
+		assertArrayEquals(share, unseal(recipient, packet, released));
+	}
+
+	@Test
+	public void linkedSaleNotifiesSellerAfterPayoutButInputIsPublicEarlier() throws Exception {
+		exerciseLinkedSettlement(true);
+	}
+
+	@Test
+	public void linkedRefundNotifiesBuyerAfterPayoutButInputIsPublicEarlier() throws Exception {
+		exerciseLinkedSettlement(false);
+	}
+
 	private Account deployExchange() throws Exception {
 		byte[] program = MoneroEnvelopeExchange.create(seller.getAddress(), buyer.getAddress());
 		return AtUtils.doDeployAT(repo, seller, program, 10_000_000L).getATAccount();

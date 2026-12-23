@@ -12,6 +12,39 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Two linked ATs, 23 December 2026
+
+The offline [linked escrow](../src/main/java/org/qortal/controller/tradebot/MoneroTestnetAt.java)
+can trigger a [sleeping companion](../src/test/java/org/qortal/controller/tradebot/MoneroSettlementRelay.java)
+when it pays or refunds QORT. The escrow is deployed first. The companion
+knows the escrow address, both recipients, both token hashes and a public
+32-byte context. The seller includes the companion address in the escrow's
+65-byte activation. This breaks the circular address dependency. The escrow
+stores the supplied address. Both wallets would need to verify the actual
+programs, terms and link before relying on it.
+
+The [sale and refund tests](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)
+observe the following sequence on the local chain.
+
+| Block | What changes |
+| --- | --- |
+| H | A participant's release token appears in an incoming message. The escrow has not paid yet. |
+| H + 1 | The escrow settles QORT and sends the token to the companion in the same execution. |
+| H + 2 | The companion verifies the sender and token hash, then sends the digest `SHA-256(token + context)` to the seller on sale or buyer on refund. |
+
+The companion can wake for other messages. Only a matching message from
+the escrow releases its output. This relies on the first program emitting
+the signal only in its terminal payout branches. It is not a general query
+of another AT's completion or a guarantee of finality.
+
+**The link controls delivery timing, not first access.** Given the message
+at H and the companion's public context, the intended recipient computes
+the identical input and opens its saved packet before either AT finishes.
+An outsider still needs the recipient's key. Removing all three blocks
+restores both contracts but cannot revoke a saved copy. The tests also
+reject a direct message containing a valid token from another sender on
+a separate history. No live trading path uses this experimental link.
+
 ## Direct spend-share check in an unsaved VM preview, 23 December 2026
 
 The [paired tests](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)
