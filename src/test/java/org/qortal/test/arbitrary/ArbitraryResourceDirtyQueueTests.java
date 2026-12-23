@@ -187,7 +187,7 @@ public class ArbitraryResourceDirtyQueueTests extends Common {
             repository.getConnection().commit();
 
             HSQLDBDatabaseUpdates.updateDatabase(repository.getConnection());
-            assertEquals(57, HSQLDBDatabaseUpdates.fetchDatabaseVersion(repository.getConnection()));
+            assertEquals(59, HSQLDBDatabaseUpdates.fetchDatabaseVersion(repository.getConnection()));
 
             try (ResultSet resultSet = statement.executeQuery(
                     "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'ARBITRARYRESOURCEDIRTY'")) {

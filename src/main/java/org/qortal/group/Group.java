@@ -2,6 +2,7 @@ package org.qortal.group;
 
 import org.qortal.account.Account;
 import org.qortal.account.PublicKeyAccount;
+import org.qortal.asset.Asset;
 import org.qortal.block.BlockChain;
 import org.qortal.controller.Controller;
 import org.qortal.crypto.Crypto;
@@ -92,8 +93,8 @@ public class Group {
 				createGroupTransactionData.getDescription(), createGroupTransactionData.getTimestamp(),
 				createGroupTransactionData.isOpen(), createGroupTransactionData.getApprovalThreshold(),
 				createGroupTransactionData.getMinimumBlockDelay(), createGroupTransactionData.getMaximumBlockDelay(),
-				createGroupTransactionData.getSignature(), createGroupTransactionData.getTxGroupId(),
-				createGroupTransactionData.getReducedGroupName());
+				createGroupTransactionData.getJoinFee(), createGroupTransactionData.getSignature(),
+				createGroupTransactionData.getTxGroupId(), createGroupTransactionData.getReducedGroupName());
 	}
 
 	/**
@@ -214,6 +215,7 @@ public class Group {
 		if (timeToLive != 0)
 			expiry = groupInviteTransactionData.getTimestamp() + timeToLive * 1000;
 
+		// The group's join fee is paid by whoever joins the group, not captured per invite.
 		GroupInviteData groupInviteData = new GroupInviteData(this.groupData.getGroupId(), inviter.getAddress(), invitee, expiry,
 				groupInviteTransactionData.getSignature());
 		groupRepository.save(groupInviteData);
@@ -301,6 +303,7 @@ public class Group {
 		this.groupData.setDescription(updateGroupTransactionData.getNewDescription());
 		this.groupData.setIsOpen(updateGroupTransactionData.getNewIsOpen());
 		this.groupData.setApprovalThreshold(updateGroupTransactionData.getNewApprovalThreshold());
+		this.groupData.setJoinFee(updateGroupTransactionData.getNewJoinFee());
 		this.groupData.setUpdated(updateGroupTransactionData.getTimestamp());
 
 		// Save updated group data
@@ -366,6 +369,7 @@ public class Group {
 				this.groupData.setDescription(previousCreateGroupTransactionData.getDescription());
 				this.groupData.setIsOpen(previousCreateGroupTransactionData.isOpen());
 				this.groupData.setApprovalThreshold(previousCreateGroupTransactionData.getApprovalThreshold());
+				this.groupData.setJoinFee(previousCreateGroupTransactionData.getJoinFee());
 				this.groupData.setUpdated(null);
 				break;
 			}
@@ -376,6 +380,7 @@ public class Group {
 				this.groupData.setDescription(previousUpdateGroupTransactionData.getNewDescription());
 				this.groupData.setIsOpen(previousUpdateGroupTransactionData.getNewIsOpen());
 				this.groupData.setApprovalThreshold(previousUpdateGroupTransactionData.getNewApprovalThreshold());
+				this.groupData.setJoinFee(previousUpdateGroupTransactionData.getNewJoinFee());
 				this.groupData.setUpdated(previousUpdateGroupTransactionData.getTimestamp());
 				break;
 			}
@@ -728,6 +733,10 @@ public class Group {
 	public void join(JoinGroupTransactionData joinGroupTransactionData) throws DataException {
 		Account joiner = new PublicKeyAccount(this.repository, joinGroupTransactionData.getJoinerPublicKey());
 
+		// Charge up-front, including for pending join requests on closed groups, so the
+		// invite that later converts a request to membership cannot bypass the fee.
+		this.transferJoinFee(joiner, joinGroupTransactionData);
+
 		// Any pending invite?
 		GroupInviteData groupInviteData = this.getInvite(joiner.getAddress());
 
@@ -766,10 +775,43 @@ public class Group {
 		}
 	}
 
+	/** Charges the group's join fee from the joiner to the owner, once the feature trigger is active. */
+	private void transferJoinFee(Account joiner, JoinGroupTransactionData joinGroupTransactionData) throws DataException {
+		// Use current height + 1 since this transaction will be in the next block.
+		int nextHeight = this.repository.getBlockRepository().getBlockchainHeight() + 1;
+		if (nextHeight < BlockChain.getInstance().getGroupFeeHeight())
+			return;
+
+		long joinFee = this.groupData.getJoinFee();
+		if (joinFee <= 0)
+			return;
+
+		Account groupOwner = new Account(this.repository, this.groupData.getOwner());
+		joiner.setConfirmedBalance(Asset.QORT, joiner.getConfirmedBalance(Asset.QORT) - joinFee);
+		groupOwner.setConfirmedBalance(Asset.QORT, groupOwner.getConfirmedBalance(Asset.QORT) + joinFee);
+		// Record the fee actually paid so orphaning can reverse the exact amount.
+		// joinFee is not part of the JOIN_GROUP wire format, so this does not affect signatures.
+		joinGroupTransactionData.setJoinFee(joinFee);
+	}
+
+	/** Reverses the fee recorded on the join transaction, during orphaning. */
+	private void reverseJoinFee(Account joiner, JoinGroupTransactionData joinGroupTransactionData) throws DataException {
+		long joinFee = joinGroupTransactionData.getJoinFee();
+		if (joinFee <= 0)
+			return;
+
+		Account groupOwner = new Account(this.repository, this.groupData.getOwner());
+		joiner.setConfirmedBalance(Asset.QORT, joiner.getConfirmedBalance(Asset.QORT) + joinFee);
+		groupOwner.setConfirmedBalance(Asset.QORT, groupOwner.getConfirmedBalance(Asset.QORT) - joinFee);
+	}
+
 	public void unjoin(JoinGroupTransactionData joinGroupTransactionData) throws DataException {
 		Account joiner = new PublicKeyAccount(this.repository, joinGroupTransactionData.getJoinerPublicKey());
 
 		byte[] inviteReference = joinGroupTransactionData.getInviteReference();
+
+		// Reverse the fee for both the join-request-only and membership paths.
+		this.reverseJoinFee(joiner, joinGroupTransactionData);
 
 		// Was this a join-request only?
 		if (inviteReference == null && !groupData.isOpen()) {

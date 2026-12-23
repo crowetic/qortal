@@ -91,13 +91,16 @@ public class BlockChain {
 		fixBatchRewardHeight,
 		adminsReplaceFoundersHeight,
 		nullGroupMembershipHeight,
+		adminCanKickBan,
 		ignoreLevelForRewardShareHeight,
 		adminQueryFixHeight,
 		multipleNamesPerAccountHeight,
 		mintedBlocksAdjustmentRemovalHeight,
 		atValidateHeight,
 		onlineAccountsSignatureV2Height,
-		assetOrderBoundsHeight
+		assetOrderBoundsHeight,
+		groupFeeHeight,
+		groupFeeTimestamp
 	}
 
     // V5.5 Default List of Historic Triggers
@@ -360,6 +363,18 @@ public class BlockChain {
 		defaultFeatureTriggerHeight.put(FeatureTrigger.mintedBlocksAdjustmentRemovalHeight, 2206300L);
 		defaultFeatureTriggerHeight.put(FeatureTrigger.onlineAccountsSignatureV2Height, 9999999999999L);
 		defaultFeatureTriggerHeight.put(FeatureTrigger.assetOrderBoundsHeight, 9999999999999L);
+		// Carried-over configs (testnet, most test chains) omit this trigger. Default it to
+		// "never" so the pre-existing owner-only behaviour is preserved instead of the chain
+		// failing validation with a missing-feature-trigger error. Must fit in an int because
+		// getAdminCanKickBanHeight() reads it with intValue().
+		defaultFeatureTriggerHeight.put(FeatureTrigger.adminCanKickBan, (long) Integer.MAX_VALUE);
+		// Same reasoning for the join fee: absent from configs means the fee is never charged.
+		// Must fit an int because getGroupFeeHeight() reads it with intValue().
+		defaultFeatureTriggerHeight.put(FeatureTrigger.groupFeeHeight, (long) Integer.MAX_VALUE);
+		// Wire-format gate for the join fee field, which is only serialized on transactions
+		// created at or after this timestamp. Defaulting to Long.MAX_VALUE keeps historical
+		// transactions in their original byte layout so their signatures still verify.
+		defaultFeatureTriggerHeight.put(FeatureTrigger.groupFeeTimestamp, Long.MAX_VALUE);
 
 		try  {
 			// Attempt to unmarshal JSON stream to BlockChain config
@@ -699,6 +714,10 @@ public class BlockChain {
 		return this.featureTriggers.get(FeatureTrigger.nullGroupMembershipHeight.name()).intValue();
 	}
 
+	public int getAdminCanKickBanHeight() {
+		return this.featureTriggers.get(FeatureTrigger.adminCanKickBan.name()).intValue();
+	}
+
 	public int getIgnoreLevelForRewardShareHeight() {
 		return this.featureTriggers.get(FeatureTrigger.ignoreLevelForRewardShareHeight.name()).intValue();
 	}
@@ -721,6 +740,14 @@ public class BlockChain {
 
 	public long getAssetOrderBoundsHeight() {
 		return this.featureTriggers.get(FeatureTrigger.assetOrderBoundsHeight.name()).longValue();
+	}
+
+	public int getGroupFeeHeight() {
+		return this.featureTriggers.get(FeatureTrigger.groupFeeHeight.name()).intValue();
+	}
+
+	public long getGroupFeeTimestamp() {
+		return this.featureTriggers.get(FeatureTrigger.groupFeeTimestamp.name()).longValue();
 	}
 
 	// More complex getters for aspects that change by height or timestamp

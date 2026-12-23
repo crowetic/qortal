@@ -17,7 +17,7 @@ public class HSQLDBJoinGroupTransactionRepository extends HSQLDBTransactionRepos
 	}
 
 	TransactionData fromBase(BaseTransactionData baseTransactionData) throws DataException {
-		String sql = "SELECT group_id, invite_reference, previous_group_id FROM JoinGroupTransactions WHERE signature = ?";
+		String sql = "SELECT group_id, invite_reference, previous_group_id, join_fee FROM JoinGroupTransactions WHERE signature = ?";
 
 		try (ResultSet resultSet = this.repository.checkedExecute(sql, baseTransactionData.getSignature())) {
 			if (resultSet == null)
@@ -30,7 +30,9 @@ public class HSQLDBJoinGroupTransactionRepository extends HSQLDBTransactionRepos
 			if (previousGroupId == 0 && resultSet.wasNull())
 				previousGroupId = null;
 
-			return new JoinGroupTransactionData(baseTransactionData, groupId, inviteReference, previousGroupId);
+			long joinFee = resultSet.getLong(4);
+
+			return new JoinGroupTransactionData(baseTransactionData, groupId, joinFee, inviteReference, previousGroupId);
 		} catch (SQLException e) {
 			throw new DataException("Unable to fetch join group transaction from repository", e);
 		}
@@ -44,7 +46,8 @@ public class HSQLDBJoinGroupTransactionRepository extends HSQLDBTransactionRepos
 
 		saveHelper.bind("signature", joinGroupTransactionData.getSignature()).bind("joiner", joinGroupTransactionData.getJoinerPublicKey())
 				.bind("group_id", joinGroupTransactionData.getGroupId()).bind("invite_reference", joinGroupTransactionData.getInviteReference())
-				.bind("previous_group_id", joinGroupTransactionData.getPreviousGroupId());
+				.bind("previous_group_id", joinGroupTransactionData.getPreviousGroupId())
+				.bind("join_fee", joinGroupTransactionData.getJoinFee());
 
 		try {
 			saveHelper.execute(this.repository);
