@@ -12,6 +12,38 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Offline buyer acceptance experiment, 23 December 2026
+
+The [claim intent candidate](../src/main/java/org/qortal/controller/tradebot/MoneroTestnetAt.java)
+keeps QORT settlement in the AT. The seller wallet checks the XMR deposit
+and sends its transaction ID. The AT records that authorization without
+querying Monero. The buyer must independently check the trade and deposit.
+This experiment uses a synthetic transaction ID and disposable shares.
+
+1. In READY the selected buyer echoes the exact public ID before expiry.
+   A claim secret is unnecessary at this step. The AT checks the height
+   when it processes the message. An acceptance processed at expiry is too late.
+2. The buyer must observe CLAIM_COMMITTED on its accepted history before
+   disclosing its share. While that commitment survives, the deadline no
+   longer closes the claim. A valid witness from any sender pays only the
+   selected buyer. A relay can therefore repeat a disclosed claim.
+3. Without acceptance, the previous witnessed refund rule remains in effect.
+   A seller must never disclose its share after commitment. Even a rejected
+   message can expose its contents to the buyer.
+
+**Keep this candidate offline.** If the buyer disappears after acceptance
+and before disclosure, the AT has no remaining refund path. A rollback that
+removes acceptance can restore the refund path even after the buyer has
+shared its secret. Seller disappearance before authorization also remains
+unresolved. Neither party should treat a block count as a proven solution.
+The next design must show how a surviving participant can complete or recover
+at each handoff without leaving a competing exit usable after the sale.
+
+The [Core tests](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)
+exercise the experimental program on the local test repository. It is excluded
+from offer recognition. No market activation, wallet integration or consensus
+change is part of this experiment.
+
 ## First executable milestone
 
 - [AT admission characterization tests](../src/test/java/org/qortal/test/at/DeployAtApprovalTests.java)

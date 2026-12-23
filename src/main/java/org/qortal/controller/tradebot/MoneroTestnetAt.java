@@ -36,8 +36,16 @@ public final class MoneroTestnetAt {
 
 	private static final int WAKE_HEIGHT = TEMP + 1;
 
+	static final int CLAIM_COMMITTED = 8;
+	// Only the intent candidate stores these four pairs to fit the 1024-byte code limit.
+	private static final int COPY_TABLE = WAKE_HEIGHT + 1;
+
 	private enum Program {
-		MATCHED, OFFER_V2, OFFER_V3, SLEEPING
+		MATCHED, OFFER_V2, OFFER_V3, SLEEPING, CLAIM_INTENT;
+
+		boolean sleeps() {
+			return this == SLEEPING || this == CLAIM_INTENT;
+		}
 	}
 
 	public record State(int mode, byte[] txid, byte[] witness) {}
@@ -122,6 +130,11 @@ public final class MoneroTestnetAt {
 		return offer(seller, qort, xmr, deadline, Program.SLEEPING);
 	}
 
+	/** Offline only. A buyer that disappears after committing can strand both legs. */
+	static byte[] claimIntentOffer(String seller, long qort, long xmr, int deadline) throws Exception {
+		return offer(seller, qort, xmr, deadline, Program.CLAIM_INTENT);
+	}
+
 	private static byte[] offer(String seller, long qort, long xmr, int deadline, Program variant) throws Exception {
 		if (!Crypto.isValidAddress(seller) || !seller.startsWith("Q") || deadline < 4
 				|| qort < 1 || qort > 100_000_000L || xmr <= 10_000_000_000L || xmr > 1_000_000_000_000L)
@@ -151,9 +164,16 @@ public final class MoneroTestnetAt {
 
 	private static byte[] assemble(String seller, String buyer, byte[] claim, byte[] refund, byte[] joint,
 			long qort, long xmr, int deadline, Program variant) throws Exception {
-		int words = variant == Program.SLEEPING ? WAKE_HEIGHT + 1 : TEMP + 1;
+		int words = variant.sleeps() ? WAKE_HEIGHT + 1 : TEMP + 1;
+		if (variant == Program.CLAIM_INTENT)
+			words = COPY_TABLE + 8;
 		ByteBuffer data = ByteBuffer.allocate(8 * words);
-		if (variant == Program.SLEEPING)
+		if (variant == Program.CLAIM_INTENT) {
+			data.position(COPY_TABLE * 8);
+			for (int i = 0; i < 4; i++)
+				data.putLong(32L * i).putLong(BUYER + 4L * i);
+		}
+		if (variant.sleeps())
 			data.putLong(WAKE_HEIGHT * 8, deadline); // Scheduler uses the candidate height, not the parent timestamp.
 		data.position(SELLER * 8).put(Arrays.copyOf(Base58.decode(seller), 32));
 		if (buyer != null)
@@ -179,17 +199,17 @@ public final class MoneroTestnetAt {
 	}
 
 	private static byte[] program(Program variant) throws Exception {
-		boolean sleeping = variant == Program.SLEEPING;
+		boolean sleeping = variant.sleeps();
 		boolean reserve = sleeping || variant == Program.OFFER_V3;
 		ByteBuffer code = ByteBuffer.allocate(1024);
 		Integer check = null, before = null, ready = null, authorize = null;
 		int claimStart = 0;
-		Integer rejectRefund = null, rejectClaim = null;
+		Integer rejectRefund = null, rejectClaim = null, checkDeadline = null, invalidWitness = null;
 		for (int pass = 0; pass < 2; ++pass) {
 			code.clear();
 			code.put(EXT_FUN_RET.compile(GET_CREATION_TIMESTAMP, CURSOR));
 			if (variant != Program.MATCHED)
-				offerLoop(code, reserve, sleeping);
+				offerLoop(code, reserve, sleeping, variant == Program.CLAIM_INTENT);
 			if (reserve)
 				reservationLoop(code, sleeping);
 			code.put(SET_PCS.compile());
@@ -209,6 +229,16 @@ public final class MoneroTestnetAt {
 			code.put(EXT_FUN_DAT.compile(GET_B_IND, SENDER_PTR));
 			code.put(EXT_FUN.compile(PUT_MESSAGE_FROM_TX_IN_A_INTO_B));
 			code.put(EXT_FUN_DAT.compile(GET_B_IND, DATA_PTR));
+			if (variant == Program.CLAIM_INTENT) {
+				// After buyer acceptance only the claim can finish, even past the deadline.
+				// A relay may resubmit the disclosed witness but cannot redirect payment.
+				code.put(SET_VAL.compile(TEMP, (long) CLAIM_COMMITTED));
+				code.put(BNE_DAT.compile(MODE, TEMP, calcOffset(code, checkDeadline)));
+				claimPayment(code, invalidWitness);
+				invalidWitness = code.position();
+				code.put(JMP_ADR.compile(next));
+				checkDeadline = code.position();
+			}
 			code.put(EXT_FUN_RET.compile(GET_BLOCK_TIMESTAMP, NOW));
 			code.put(BLT_DAT.compile(NOW, DEADLINE, calcOffset(code, before)));
 
@@ -240,15 +270,27 @@ public final class MoneroTestnetAt {
 
 			claimStart = code.position();
 			matchSender(code, BUYER, rejectClaim);
-			checkHash(code, CLAIM_PTR, rejectClaim);
-			code.put(EXT_FUN_DAT.compile(SET_B_IND, BUYER_PTR));
-			code.put(EXT_FUN_DAT.compile(PAY_TO_ADDRESS_IN_B, QORT));
-			code.put(SET_VAL.compile(MODE, (long) PAID));
-			code.put(FIN_IMD.compile());
+			if (variant == Program.CLAIM_INTENT) {
+				// Echo the public seller authorization. The buyer keeps its share private
+				// until it has observed the committed state on its accepted history.
+				for (int i = 0; i < 4; i++)
+					code.put(BNE_DAT.compile(DATA + i, TXID + i, calcOffset(code, rejectClaim)));
+				code.put(SET_VAL.compile(MODE, (long) CLAIM_COMMITTED));
+			} else {
+				claimPayment(code, rejectClaim);
+			}
 			rejectClaim = code.position();
 			code.put(JMP_ADR.compile(next));
 		}
 		return Arrays.copyOf(code.array(), code.position());
+	}
+
+	private static void claimPayment(ByteBuffer code, Integer reject) throws Exception {
+		checkHash(code, CLAIM_PTR, reject);
+		code.put(EXT_FUN_DAT.compile(SET_B_IND, BUYER_PTR));
+		code.put(EXT_FUN_DAT.compile(PAY_TO_ADDRESS_IN_B, QORT));
+		code.put(SET_VAL.compile(MODE, (long) PAID));
+		code.put(FIN_IMD.compile());
 	}
 
 	// Sleep only after draining the inbox. Resume at the phase's deadline check
@@ -267,7 +309,7 @@ public final class MoneroTestnetAt {
 
 	// No buyer funds exist in OFFERING. Expiry returns escrow even if the
 	// seller is offline. After activation only the witnessed refund is valid.
-	private static void offerLoop(ByteBuffer code, boolean reserve, boolean sleeping) throws Exception {
+	private static void offerLoop(ByteBuffer code, boolean reserve, boolean sleeping, boolean useCopyTable) throws Exception {
 		int start = code.position();
 		Integer active = null, seen = null, skip = null, bind = null, cancel = null, sizeCheck = null;
 		for (int pass = 0; pass < 2; ++pass) {
@@ -304,6 +346,12 @@ public final class MoneroTestnetAt {
 			// Copy the selected address and the three commitments. The trailing
 			// signed description is independently checked by both Hub wallets.
 			for (int i = 0; i < 4; i++) {
+				if (useCopyTable) {
+					int offset = COPY_TABLE + 2 * i;
+					code.put(EXT_FUN_DAT.compile(QortalFunctionCode.PUT_PARTIAL_MESSAGE_FROM_TX_IN_A_INTO_B.value, offset));
+					code.put(EXT_FUN_DAT.compile(GET_B_IND, offset + 1));
+					continue;
+				}
 				// Shorter offset instructions keep the new program within the 1024-byte CIYAM code limit.
 				if (sleeping)
 					code.put(i == 0 ? CLR_DAT.compile(TEMP) : ADD_DAT.compile(TEMP, SIZE));

@@ -400,6 +400,94 @@ public class MoneroOfferTests extends Common {
 		assertSellerRefund();
 	}
 
+	private byte[] prepareClaimIntent() throws Exception {
+		byte[] program = claimIntentOffer(seller.getAddress(), price, 50_000_000_000L, DEADLINE);
+		assertNull(offerTerms(program, seller.getAddress()));
+		escrow = AtUtils.doDeployAT(repo, seller, program, price + 10_000_000L).getATAccount();
+		BlockUtils.mintBlock(repo);
+		bindTestShares();
+		assertArrayEquals(Arrays.copyOf(selection, 128), binding(state()));
+		byte[] deposit = Crypto.digest(selection); // Synthetic public identifier
+		send(seller, deposit);
+		assertEquals(READY, read(state()).mode());
+		assertArrayEquals(deposit, read(state()).txid());
+		return deposit;
+	}
+
+	@Test
+	public void directClaimCannotSkipBuyerAcceptance() throws Exception {
+		prepareClaimIntent();
+		// This intentionally discloses a synthetic secret. A wallet must never do this.
+		send(buyer, claim);
+		assertEquals(READY, read(state()).mode());
+		assertTrue(escrow.getConfirmedBalance(Asset.QORT) >= price);
+	}
+
+	@Test
+	public void buyerAcceptanceKeepsClaimOpenPastExpiryAndAllowsRelay() throws Exception {
+		byte[] deposit = prepareClaimIntent();
+		send(seller, deposit);
+		assertEquals(READY, read(state()).mode());
+		byte[] wrong = deposit.clone();
+		wrong[31] ^= 1;
+		send(buyer, wrong);
+		assertEquals(READY, read(state()).mode());
+		idle(escrow, DEADLINE - 3 - repo.getBlockRepository().getBlockchainHeight());
+		send(buyer, deposit);
+		assertEquals(DEADLINE - 1, repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(CLAIM_COMMITTED, read(state()).mode());
+		assertArrayEquals(deposit, read(state()).txid());
+		idle(escrow, 12);
+		send(seller, new byte[32]);
+		assertEquals(CLAIM_COMMITTED, read(state()).mode());
+		assertTrue(escrow.getConfirmedBalance(Asset.QORT) >= price);
+		send(Common.getTestAccount(repo, "dilbert"), claim);
+		assertEquals(PAID, read(state()).mode());
+		assertArrayEquals(claim, read(state()).witness());
+		assertEquals(price, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(),
+				repo.getBlockRepository().getBlockchainHeight()));
+	}
+
+	@Test
+	public void committedBuyerSilenceBlocksEvenAValidRefund() throws Exception {
+		byte[] deposit = prepareClaimIntent();
+		send(buyer, deposit);
+		idle(escrow, DEADLINE + 1 - repo.getBlockRepository().getBlockchainHeight());
+		// Synthetic negative control only. Publishing this would give the buyer
+		// the seller's spend share even though the AT cannot refund the seller.
+		send(seller, refund);
+		assertEquals(CLAIM_COMMITTED, read(state()).mode());
+		idle(escrow, 12);
+		assertTrue(escrow.getConfirmedBalance(Asset.QORT) >= price);
+		assertFalse(repo.getATRepository().fromATAddress(escrow.getAddress()).getIsFinished());
+	}
+
+	@Test
+	public void acceptanceProcessedAtExpiryLeavesRefundAvailable() throws Exception {
+		byte[] deposit = prepareClaimIntent();
+		idle(escrow, DEADLINE - 2 - repo.getBlockRepository().getBlockchainHeight());
+		send(buyer, deposit);
+		assertEquals(DEADLINE, repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(READY, read(state()).mode());
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+	}
+
+	@Test
+	public void orphaningAcceptanceReopensRefundBeforeDisclosure() throws Exception {
+		byte[] deposit = prepareClaimIntent();
+		send(buyer, deposit);
+		assertEquals(CLAIM_COMMITTED, read(state()).mode());
+		BlockUtils.orphanBlocks(repo, 2);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		assertEquals(READY, read(state()).mode());
+		idle(escrow, DEADLINE - repo.getBlockRepository().getBlockchainHeight());
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+	}
+
 	@Test
 	public void sleepingActivationSurvivesDeadlineUntilRefundWitnessArrives() throws Exception {
 		deploySleepingOffer();
