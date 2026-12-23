@@ -76,3 +76,38 @@ No new AT bytecode, approved hash, VM instruction, trade API, offer capability,
 database change or funded test is introduced by this sandbox. Next steps and
 activation rules are in [the research plan](../../docs/monero-crosschain-trades.md)
 and [AT approval audit](../../docs/at-deployment-approval.md).
+
+## Can one XMR payment settle two QORT offers?
+
+Run `python3 -B tools/xmr-trading/offer_settlement.py` for terminal examples
+and the unittest command above for regression checks. This alternative changes
+the commitment point. Instead of funding the joint wallet, a buyer retains
+control of one mature output. Two QORT offers have already bound their terms
+irrevocably to that input before any payment can leave the buyer. Both sellers
+can stay offline from here. The buyer may stop at any step.
+
+The candidate rule requires each escrow to recognize a different, exact
+single-input payment. If that payment wins, credit the buyer. If a different
+final spend consumes the same input, the exact payment can never win on that
+history, so refund the seller. A deadline lets an independent relay submit a
+previously validated buyer self-return. It cannot by itself decide either
+QORT payout. A buyer can cancel early, so this offers no firm trading window.
+
+| Assumption varied | Reachable outcome |
+| --- | --- |
+| Distinct payments and final evidence of every conflicting spend | One exchange and one cancellation, or two cancellations |
+| Two offers approve the same payment | One payment credits both offers despite distinct offer names |
+| Only a named self-return permits cancellation | A different buyer self-spend leaves both escrows bound |
+| Deadline unconditionally refunds QORT | An already published payment can still confirm afterward |
+| No independent return | If the buyer stops before publishing, both offers can stall |
+
+The finite exploration assumes eventual progress, permanent binding, a durable
+return that remains valid, and a trusted view of irreversible spends. The
+other spend represents a buyer-controlled self-spend. Exactly one final spend
+can win. The model does not enforce those assumptions. In particular, assigning
+different payment labels assumes disjoint acceptance criteria across offers.
+A real design would have to enforce this globally or reserve the input once.
+It must also verify the payment recipient, amount, input and evidence on-chain,
+and handle reorganization, stale inputs, fees and proof availability. The
+current AT cannot infer these facts from the passage of time. No funded path
+is enabled by this model.
