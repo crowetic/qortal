@@ -12,6 +12,35 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Encrypted delivery to both accounts, 23 December 2026
+
+Can a Qortal AT deliver both packets together? The test-only
+[envelope exchange](../src/test/java/org/qortal/controller/tradebot/MoneroEnvelopeExchange.java)
+accepts the first 96-byte packet from each of two fixed accounts. Each
+sender encrypts a disposable test share for the opposite Qortal public key.
+The AT waits for both inputs, then emits three 32-byte messages per recipient
+in one execution. A separate QORT escrow stays locked throughout the test.
+
+The distinction is when a recipient can first **read** the information.
+The [tests](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)
+check three points in the exchange.
+
+* A buyer with the incoming transaction in its local unconfirmed pool can
+  already open it. The AT has not processed either packet yet.
+* The buyer can also open the copy in public AT state before submitting
+  anything. The outsider's key fails. Refusing to submit the second packet
+  leaves the first recipient with information the other party lacks.
+* Both outgoing packets can appear in one block even when one decrypts
+  correctly to a value that fails the trade commitment. The AT checks the
+  sender and length. It cannot inspect the encrypted contents in this design.
+
+Orphaning the delivery block and second submission does not revoke the
+recipient's saved copy. Use account encryption for confidentiality from
+other readers. Do not rely on AT forwarding to control first access or
+put both spend shares into this exchange. A proposed improvement must
+identify the missing input that makes each early packet unusable and show
+how the rightful recipient obtains it even when the other trader stops.
+
 ## Paired deposit acknowledgments, 23 December 2026
 
 The offline `pairedTrade` experiment fixes both traders, amounts, deadline

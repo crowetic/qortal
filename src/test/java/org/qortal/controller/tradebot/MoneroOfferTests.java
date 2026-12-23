@@ -853,6 +853,101 @@ public class MoneroOfferTests extends Common {
 		assertFalse(repo.getATRepository().fromATAddress(escrow.getAddress()).getIsFinished());
 	}
 
+	private Account deployExchange() throws Exception {
+		byte[] program = MoneroEnvelopeExchange.create(seller.getAddress(), buyer.getAddress());
+		return AtUtils.doDeployAT(repo, seller, program, 10_000_000L).getATAccount();
+	}
+
+	private List<ATTransactionData> exchangeMessages(Account exchange, int height) throws Exception {
+		var block = repo.getBlockRepository().fromHeight(height);
+		return repo.getBlockRepository().getTransactionsFromSignature(block.getSignature()).stream()
+				.filter(ATTransactionData.class::isInstance).map(ATTransactionData.class::cast)
+				.filter(tx -> exchange.getAddress().equals(tx.getATAddress()) && tx.getMessage() != null).toList();
+	}
+
+	private byte[] delivered(List<ATTransactionData> messages, Account recipient) {
+		var packet = ByteBuffer.allocate(MoneroEnvelopeExchange.LENGTH);
+		for (var message : messages) {
+			if (recipient.getAddress().equals(message.getRecipient())) {
+				assertEquals(32, message.getMessage().length);
+				packet.put(message.getMessage());
+			}
+		}
+		assertFalse(packet.hasRemaining());
+		return packet.array();
+	}
+
+	@Test
+	public void sameBlockDeliveryCannotDelayAccessToFirstEncryptedShare() throws Exception {
+		byte[] joint = bindTestShares();
+		Account exchange = deployExchange();
+		var blocks = repo.getBlockRepository();
+		int deployed = blocks.getBlockchainHeight();
+		byte[] forBuyer = seal(buyer.getPublicKey(), refund);
+		byte[] forSeller = seal(seller.getPublicKey(), claim);
+		var base = new BaseTransactionData(System.currentTimeMillis(), Group.NO_GROUP,
+				seller.getLastReference(), seller.getPublicKey(), null, null);
+		var submission = new MessageTransactionData(base, 4, 0, exchange.getAddress(), 0, null, forBuyer, false, false);
+		submission.setFee(new MessageTransaction(repo, submission).calcRecommendedFee());
+		TransactionUtils.signAndImportValid(repo, submission, seller);
+		var pending = repo.getTransactionRepository().getUnconfirmedTransactions().stream()
+				.filter(MessageTransactionData.class::isInstance).map(MessageTransactionData.class::cast)
+				.filter(m -> exchange.getAddress().equals(m.getRecipient())).toList();
+		assertEquals(1, pending.size());
+		assertEquals(deployed, blocks.getBlockchainHeight());
+		assertArrayEquals(refund, unseal(buyer, pending.getFirst().getData()));
+		BlockUtils.mintBlocks(repo, 2);
+
+		// The buyer can stop here. No buyer packet or outgoing AT message is needed.
+		byte[] early = MoneroEnvelopeExchange.forBuyer(publicData(exchange));
+		assertArrayEquals(forBuyer, early);
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(claim, unseal(buyer, early)));
+		var outsider = Common.getTestAccount(repo, "dilbert");
+		assertThrows(AEADBadTagException.class, () -> unseal(outsider, early));
+		sendTo(outsider, exchange, new byte[96]);
+		sendTo(buyer, exchange, new byte[32]);
+		sendTo(seller, exchange, new byte[96]);
+		assertArrayEquals(early, MoneroEnvelopeExchange.forBuyer(publicData(exchange)));
+		assertFalse(repo.getATRepository().fromATAddress(exchange.getAddress()).getIsFinished());
+
+		sendTo(buyer, exchange, forSeller);
+		int released = blocks.getBlockchainHeight();
+		for (int h = deployed; h < released; h++)
+			assertTrue(exchangeMessages(exchange, h).isEmpty());
+		var messages = exchangeMessages(exchange, released);
+		assertEquals(6, messages.size());
+		assertArrayEquals(forBuyer, delivered(messages, buyer));
+		assertArrayEquals(forSeller, delivered(messages, seller));
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(refund, unseal(seller, delivered(messages, seller))));
+		assertTrue(repo.getATRepository().fromATAddress(exchange.getAddress()).getIsFinished());
+
+		// Remove the second input and the output block. Neither party forgets delivered data.
+		BlockUtils.orphanBlocks(repo, 2);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		assertFalse(repo.getATRepository().fromATAddress(exchange.getAddress()).getIsFinished());
+		assertArrayEquals(early, MoneroEnvelopeExchange.forBuyer(publicData(exchange)));
+		assertArrayEquals(claim, unseal(seller, delivered(messages, seller)));
+		assertEquals(LOCKED, read(state()).mode());
+	}
+
+	@Test
+	public void sameBlockDeliveryDoesNotValidateEncryptedContents() throws Exception {
+		bindTestShares();
+		Account exchange = deployExchange();
+		byte[] unrelated = Crypto.digest(refund);
+		sendTo(buyer, exchange, seal(seller.getPublicKey(), claim));
+		sendTo(seller, exchange, seal(buyer.getPublicKey(), unrelated));
+		var messages = exchangeMessages(exchange, repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(6, messages.size());
+		byte[] sellerReceived = unseal(seller, delivered(messages, seller));
+		byte[] buyerReceived = unseal(buyer, delivered(messages, buyer));
+		byte[] commitments = binding(state());
+		assertArrayEquals(Arrays.copyOfRange(commitments, 32, 64), Crypto.digest(sellerReceived));
+		assertArrayEquals(unrelated, buyerReceived);
+		assertFalse(Arrays.equals(Arrays.copyOfRange(commitments, 64, 96), Crypto.digest(buyerReceived)));
+		assertEquals(LOCKED, read(state()).mode());
+	}
+
 	@Test
 	public void accountEncryptionRestrictsReadersButBothRecipientsCanOpenBeforeRelease() throws Exception {
 		byte[] joint = bindTestShares();
