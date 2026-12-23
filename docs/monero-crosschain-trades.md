@@ -12,6 +12,40 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Paired deposit acknowledgments, 23 December 2026
+
+The offline `pairedTrade` experiment fixes both traders, amounts, deadline
+and commitments when the seller deploys the QORT escrow. It does not use
+the public order book. The seller must activate the reservation before
+the buyer funds. A reservation that expires before activation returns QORT.
+
+After funding, each wallet should independently check its agreement and
+the actual unlocked XMR deposit. Both send the same 64 bytes to the AT in
+separately signed Qortal messages. The first 32 bytes are the joint wallet
+commitment and the remaining 32 are the deposit transaction ID. The AT
+authenticates the senders and compares the bytes. It has no Monero view.
+
+| Messages processed before expiry | AT behavior |
+| --- | --- |
+| Only one participant approves | Pin that deposit ID and wait. A duplicate or a mismatch cannot commit. |
+| Both approve the same deposit | Enter CLAIM_COMMITTED in either order, including in one block. |
+| No matching pair by expiry | Require the seller's refund witness to return QORT. |
+
+On a committed history, only the claim witness can pay the fixed buyer.
+The seller's approval is public authorization. Its refund share must stay
+private on the sale path. Publishing both spending shares would give both
+participants access to the joint output. A rejected transaction can still
+expose a share.
+
+**This does not solve permanent silence or finality.** Before commitment
+the seller can disappear without disclosing the refund. After commitment
+the buyer can disappear without disclosing the claim. If the payment is
+orphaned but both approvals remain, a relay can repeat a disclosed claim.
+If the approvals themselves disappear, a seller that observed the claim
+may still be able to refund QORT on the replacement history. The regression
+tests exercise synthetic shares and QORT payments, without spending XMR.
+Keep the candidate excluded from funded trading.
+
 ## Offline buyer acceptance experiment, 23 December 2026
 
 The [claim intent candidate](../src/main/java/org/qortal/controller/tradebot/MoneroTestnetAt.java)

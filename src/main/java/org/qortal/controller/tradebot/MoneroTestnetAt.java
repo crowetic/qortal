@@ -36,15 +36,15 @@ public final class MoneroTestnetAt {
 
 	private static final int WAKE_HEIGHT = TEMP + 1;
 
-	static final int CLAIM_COMMITTED = 8;
+	static final int CLAIM_COMMITTED = 8, BUYER_READY = 9;
 	// Only the intent candidate stores these four pairs to fit the 1024-byte code limit.
 	private static final int COPY_TABLE = WAKE_HEIGHT + 1;
 
 	private enum Program {
-		MATCHED, OFFER_V2, OFFER_V3, SLEEPING, CLAIM_INTENT;
+		MATCHED, OFFER_V2, OFFER_V3, SLEEPING, CLAIM_INTENT, PAIRED;
 
 		boolean sleeps() {
-			return this == SLEEPING || this == CLAIM_INTENT;
+			return this == SLEEPING || this == CLAIM_INTENT || this == PAIRED;
 		}
 	}
 
@@ -110,11 +110,22 @@ public final class MoneroTestnetAt {
 
 	public static byte[] create(String seller, String buyer, byte[] claim, byte[] refund, byte[] joint,
 			long qort, long xmr, int deadline) throws Exception {
+		return matched(seller, buyer, claim, refund, joint, qort, xmr, deadline, Program.MATCHED);
+	}
+
+	/** Offline matched trade. Both wallets acknowledge the same deposit before disclosure. */
+	static byte[] pairedTrade(String seller, String buyer, byte[] claim, byte[] refund, byte[] joint,
+			long qort, long xmr, int deadline) throws Exception {
+		return matched(seller, buyer, claim, refund, joint, qort, xmr, deadline, Program.PAIRED);
+	}
+
+	private static byte[] matched(String seller, String buyer, byte[] claim, byte[] refund, byte[] joint,
+			long qort, long xmr, int deadline, Program variant) throws Exception {
 		if (seller.equals(buyer) || !Crypto.isValidAddress(seller) || !Crypto.isValidAddress(buyer)
 				|| claim.length != 32 || refund.length != 32 || joint.length != 32 || Arrays.equals(claim, refund)
 				|| qort <= 0 || xmr <= 0 || deadline < 4)
 			throw new IllegalArgumentException("Invalid matched trade");
-		return assemble(seller, buyer, claim, refund, joint, qort, xmr, deadline, Program.MATCHED);
+		return assemble(seller, buyer, claim, refund, joint, qort, xmr, deadline, variant);
 	}
 
 	public static byte[] offer(String seller, long qort, long xmr, int deadline) throws Exception {
@@ -180,6 +191,8 @@ public final class MoneroTestnetAt {
 			data.position(BUYER * 8).put(Arrays.copyOf(Base58.decode(buyer), 32));
 		else
 			data.putLong(MODE * 8, OFFERING);
+		if (variant == Program.PAIRED)
+			data.putLong(MODE * 8, RESERVED);
 		data.position(CLAIM_HASH * 8).put(claim).put(refund);
 		data.position(JOINT * 8).put(joint);
 		// The VM reports the parent height during block execution.
@@ -199,6 +212,8 @@ public final class MoneroTestnetAt {
 	}
 
 	private static byte[] program(Program variant) throws Exception {
+		if (variant == Program.PAIRED)
+			return pairedProgram();
 		boolean sleeping = variant.sleeps();
 		boolean reserve = sleeping || variant == Program.OFFER_V3;
 		ByteBuffer code = ByteBuffer.allocate(1024);
@@ -280,6 +295,85 @@ public final class MoneroTestnetAt {
 				claimPayment(code, rejectClaim);
 			}
 			rejectClaim = code.position();
+			code.put(JMP_ADR.compile(next));
+		}
+		return Arrays.copyOf(code.array(), code.position());
+	}
+
+	// A paired trade starts with both addresses and all commitments fixed at deployment.
+	// The seller arms it before funding. The first acknowledgment pins a deposit ID.
+	private static byte[] pairedProgram() throws Exception {
+		ByteBuffer code = ByteBuffer.allocate(1024);
+		Integer seen = null, witness = null, acknowledge = 0, claim = null, reject = null;
+		Integer buyer = null, signer = 0, first = null, retry = null, skip = null;
+		for (int pass = 0; pass < 2; pass++) {
+			code.clear();
+			code.put(EXT_FUN_RET.compile(GET_CREATION_TIMESTAMP, CURSOR));
+			reservationLoop(code, true);
+			code.put(SET_PCS.compile());
+			int next = code.position();
+			code.put(EXT_FUN_DAT.compile(PUT_TX_AFTER_TIMESTAMP_INTO_A, CURSOR));
+			code.put(EXT_FUN_RET.compile(CHECK_A_IS_ZERO, TEMP));
+			code.put(BZR_DAT.compile(TEMP, calcOffset(code, seen)));
+			awaitInput(code, true, false, next);
+			seen = code.position();
+			code.put(EXT_FUN_RET.compile(GET_TIMESTAMP_FROM_TX_IN_A, CURSOR));
+			code.put(EXT_FUN_RET.compile(GET_TYPE_FROM_TX_IN_A, TEMP));
+			code.put(BNE_DAT.compile(TEMP, TYPE, calcOffset(code, next)));
+			code.put(EXT_FUN_RET.compile(QortalFunctionCode.GET_MESSAGE_LENGTH_FROM_TX_IN_A.value, TEMP));
+			code.put(SET_VAL.compile(NOW, (long) CLAIM_COMMITTED));
+			code.put(BEQ_DAT.compile(MODE, NOW, calcOffset(code, witness)));
+			code.put(EXT_FUN_RET.compile(GET_BLOCK_TIMESTAMP, NOW));
+			code.put(BGE_DAT.compile(NOW, DEADLINE, calcOffset(code, witness)));
+			code.put(JMP_ADR.compile(acknowledge));
+
+			// Once committed, only a claim can pay. Otherwise expiry permits only a refund.
+			witness = code.position();
+			code.put(BNE_DAT.compile(TEMP, SIZE, calcOffset(code, reject)));
+			code.put(EXT_FUN.compile(PUT_MESSAGE_FROM_TX_IN_A_INTO_B));
+			code.put(EXT_FUN_DAT.compile(GET_B_IND, DATA_PTR));
+			code.put(SET_VAL.compile(NOW, (long) CLAIM_COMMITTED));
+			code.put(BEQ_DAT.compile(MODE, NOW, calcOffset(code, claim)));
+			checkHash(code, REFUND_PTR, reject);
+			code.put(SET_VAL.compile(MODE, (long) REFUNDED));
+			code.put(FIN_IMD.compile());
+			reject = code.position();
+			code.put(JMP_ADR.compile(next));
+			claim = code.position();
+			claimPayment(code, reject);
+
+			// Signed 64-byte acknowledgment: joint commitment followed by deposit ID.
+			acknowledge = code.position();
+			code.put(SET_VAL.compile(NOW, 64L));
+			code.put(BNE_DAT.compile(TEMP, NOW, calcOffset(code, reject)));
+			code.put(EXT_FUN.compile(PUT_MESSAGE_FROM_TX_IN_A_INTO_B));
+			code.put(EXT_FUN_DAT.compile(GET_B_IND, DATA_PTR));
+			for (int i = 0; i < 4; i++)
+				code.put(BNE_DAT.compile(DATA + i, JOINT + i, calcOffset(code, skip)));
+			code.put(EXT_FUN.compile(PUT_ADDRESS_FROM_TX_IN_A_INTO_B));
+			code.put(EXT_FUN_DAT.compile(GET_B_IND, SENDER_PTR));
+			matchSender(code, SELLER, buyer);
+			code.put(SET_VAL.compile(NOW, (long) READY));
+			code.put(JMP_ADR.compile(signer));
+			skip = code.position();
+			code.put(JMP_ADR.compile(next));
+			buyer = code.position();
+			matchSender(code, BUYER, skip);
+			code.put(SET_VAL.compile(NOW, (long) BUYER_READY));
+			signer = code.position();
+			code.put(BEQ_DAT.compile(MODE, NOW, calcOffset(code, skip)));
+			code.put(EXT_FUN_DAT.compile(QortalFunctionCode.PUT_PARTIAL_MESSAGE_FROM_TX_IN_A_INTO_B.value, SIZE));
+			code.put(EXT_FUN_DAT.compile(GET_B_IND, DATA_PTR));
+			code.put(BZR_DAT.compile(MODE, calcOffset(code, first)));
+			for (int i = 0; i < 4; i++)
+				code.put(BNE_DAT.compile(DATA + i, TXID + i, calcOffset(code, retry)));
+			code.put(SET_VAL.compile(MODE, (long) CLAIM_COMMITTED));
+			retry = code.position();
+			code.put(JMP_ADR.compile(next));
+			first = code.position();
+			for (int i = 0; i < 4; i++)
+				code.put(SET_DAT.compile(TXID + i, DATA + i));
+			code.put(SET_DAT.compile(MODE, NOW));
 			code.put(JMP_ADR.compile(next));
 		}
 		return Arrays.copyOf(code.array(), code.position());

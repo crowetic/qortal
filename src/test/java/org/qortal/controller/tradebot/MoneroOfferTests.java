@@ -400,6 +400,146 @@ public class MoneroOfferTests extends Common {
 		assertSellerRefund();
 	}
 
+	private byte[] preparePair() throws Exception {
+		new SecureRandom().nextBytes(claim);
+		new SecureRandom().nextBytes(refund);
+		byte[] joint = Qortal25519Extras.aggregatePublicKeys(
+				List.of(Crypto.toPublicKey(claim), Crypto.toPublicKey(refund)));
+		assertNotNull(joint);
+		byte[] candidate = pairedTrade(seller.getAddress(), buyer.getAddress(), Crypto.digest(claim),
+				Crypto.digest(refund), joint, price, 50_000_000_000L, DEADLINE);
+		assertNull(offerTerms(candidate, seller.getAddress()));
+		assertFalse(isProgram(candidate, seller.getAddress()));
+		escrow = AtUtils.doDeployAT(repo, seller, candidate, price + 10_000_000L).getATAccount();
+		BlockUtils.mintBlock(repo);
+		assertEquals(RESERVED, read(state()).mode());
+		send(seller, ByteBuffer.allocate(33).put((byte) 3).put(joint).array());
+		assertEquals(LOCKED, read(state()).mode());
+		byte[] deposit = Crypto.digest(candidate); // Synthetic identifier, no XMR transfer
+		return ByteBuffer.allocate(64).put(joint).put(deposit).array();
+	}
+
+	private void queueApproval(PrivateKeyAccount sender, byte[] approval, long timestamp) throws Exception {
+		var base = new BaseTransactionData(timestamp, Group.NO_GROUP, sender.getLastReference(),
+				sender.getPublicKey(), null, null);
+		var message = new MessageTransactionData(base, 4, 0, escrow.getAddress(), 0, null, approval, false, false);
+		message.setFee(new MessageTransaction(repo, message).calcRecommendedFee());
+		TransactionUtils.signAndImportValid(repo, message, sender);
+	}
+
+	private void approveTogether(PrivateKeyAccount first, PrivateKeyAccount second) throws Exception {
+		byte[] approval = preparePair();
+		long now = System.currentTimeMillis();
+		queueApproval(first, approval, now - 1);
+		queueApproval(second, approval.clone(), now);
+		BlockUtils.mintBlock(repo);
+		var block = repo.getBlockRepository().getLastBlock();
+		var messages = repo.getBlockRepository().getTransactionsFromSignature(block.getSignature()).stream()
+				.filter(MessageTransactionData.class::isInstance).map(MessageTransactionData.class::cast)
+				.filter(m -> escrow.getAddress().equals(m.getRecipient())).toList();
+		assertEquals(2, messages.size());
+		assertArrayEquals(first.getPublicKey(), messages.get(0).getSenderPublicKey());
+		assertArrayEquals(second.getPublicKey(), messages.get(1).getSenderPublicKey());
+		assertEquals(LOCKED, read(state()).mode());
+		BlockUtils.mintBlock(repo);
+		assertEquals(CLAIM_COMMITTED, read(state()).mode());
+		assertArrayEquals(Arrays.copyOfRange(approval, 32, 64), read(state()).txid());
+		assertTrue(escrow.getConfirmedBalance(Asset.QORT) >= price);
+	}
+
+	@Test
+	public void pairedBuyerFirstCanFinishAfterSellerStops() throws Exception {
+		approveTogether(buyer, seller);
+		idle(escrow, DEADLINE + 1 - repo.getBlockRepository().getBlockchainHeight());
+		send(buyer, claim);
+		assertEquals(PAID, read(state()).mode());
+		assertArrayEquals(claim, read(state()).witness());
+		assertEquals(price, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(),
+				repo.getBlockRepository().getBlockchainHeight()));
+	}
+
+	@Test
+	public void pairedSellerFirstCanRelayClaimAfterPayoutRollback() throws Exception {
+		approveTogether(seller, buyer);
+		send(buyer, claim);
+		assertEquals(PAID, read(state()).mode());
+		byte[] observed = read(state()).witness();
+		BlockUtils.orphanBlocks(repo, 2);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		assertEquals(CLAIM_COMMITTED, read(state()).mode());
+		idle(escrow, DEADLINE + 1 - repo.getBlockRepository().getBlockchainHeight());
+		send(Common.getTestAccount(repo, "dilbert"), observed);
+		assertEquals(PAID, read(state()).mode());
+		assertEquals(price, paidToAddress(repo, escrow.getAddress(), buyer.getAddress(),
+				repo.getBlockRepository().getBlockchainHeight()));
+	}
+
+	@Test
+	public void pairedRollbackOfBothApprovalsCanReopenRefundAfterDisclosure() throws Exception {
+		approveTogether(buyer, seller);
+		byte[] joint = Arrays.copyOfRange(binding(state()), 96, 128);
+		send(buyer, claim);
+		assertEquals(PAID, read(state()).mode());
+		byte[] observed = read(state()).witness();
+		// Remove both the claim and the block containing the two approvals.
+		BlockUtils.orphanBlocks(repo, 4);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		assertEquals(LOCKED, read(state()).mode());
+		idle(escrow, DEADLINE - repo.getBlockRepository().getBlockchainHeight());
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+		// Negative control. A rollback cannot erase what the seller observed.
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(refund, observed));
+	}
+
+	@Test
+	public void pairedSingleApprovalNeedsMatchingCounterpartyBeforeExpiry() throws Exception {
+		byte[] approval = preparePair();
+		send(Common.getTestAccount(repo, "dilbert"), approval);
+		assertEquals(LOCKED, read(state()).mode());
+		send(buyer, approval);
+		assertEquals(BUYER_READY, read(state()).mode());
+		send(buyer, approval);
+		byte[] wrong = approval.clone();
+		wrong[0] ^= 1;
+		send(seller, wrong);
+		wrong = approval.clone();
+		wrong[63] ^= 1;
+		send(seller, wrong);
+		assertEquals(BUYER_READY, read(state()).mode());
+		assertArrayEquals(Arrays.copyOfRange(approval, 32, 64), read(state()).txid());
+		idle(escrow, DEADLINE - 2 - repo.getBlockRepository().getBlockchainHeight());
+		send(seller, approval);
+		assertEquals(DEADLINE, repo.getBlockRepository().getBlockchainHeight());
+		assertEquals(BUYER_READY, read(state()).mode());
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+	}
+
+	@Test
+	public void pairedSellerAloneCanRefundIfBuyerStops() throws Exception {
+		byte[] approval = preparePair();
+		send(seller, approval);
+		assertEquals(READY, read(state()).mode());
+		idle(escrow, DEADLINE - repo.getBlockRepository().getBlockchainHeight());
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertArrayEquals(refund, read(state()).witness());
+		assertSellerRefund();
+	}
+
+	@Test
+	public void pairedSilenceAfterBothApprovalsStillBlocksRefund() throws Exception {
+		approveTogether(seller, buyer);
+		idle(escrow, DEADLINE + 1 - repo.getBlockRepository().getBlockchainHeight());
+		// Negative control only. This rejected message still exposes the seller share.
+		send(seller, refund);
+		assertEquals(CLAIM_COMMITTED, read(state()).mode());
+		assertTrue(escrow.getConfirmedBalance(Asset.QORT) >= price);
+	}
+
 	private byte[] prepareClaimIntent() throws Exception {
 		byte[] program = claimIntentOffer(seller.getAddress(), price, 50_000_000_000L, DEADLINE);
 		assertNull(offerTerms(program, seller.getAddress()));
