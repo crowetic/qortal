@@ -20,6 +20,7 @@ import org.qortal.test.common.BlockUtils;
 import org.qortal.test.common.Common;
 import org.qortal.test.common.TransactionUtils;
 import org.qortal.transaction.MessageTransaction;
+import org.qortal.transform.transaction.TransactionTransformer;
 import org.qortal.utils.Base58;
 
 import javax.crypto.AEADBadTagException;
@@ -408,6 +409,46 @@ public class MoneroOfferTests extends Common {
 		assertEquals(LOCKED, read(state()).mode());
 		send(buyer, refund);
 		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+	}
+
+	@Test
+	public void independentObserverCanRelayOrphanedSleepingRefundFromSavedMessage() throws Exception {
+		deploySleepingOffer();
+		send(seller, selection);
+		arm();
+		idle(escrow, DEADLINE + 2 - repo.getBlockRepository().getBlockchainHeight());
+		int fork = repo.getBlockRepository().getBlockchainHeight();
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+		String address = escrow.getAddress();
+		var messages = repo.getMessageRepository().getMessagesByParticipants(seller.getPublicKey(), address, 64, 0, true)
+				.stream().filter(m -> m.getBlockHeight() != null && m.getBlockHeight() > fork
+						&& Arrays.equals(m.getData(), refund)).toList();
+		assertEquals(1, messages.size());
+		byte[] saved = TransactionTransformer.toBytes(messages.get(0));
+
+		BlockUtils.mintBlocks(repo, 12);
+		BlockUtils.orphanBlocks(repo, repo.getBlockRepository().getBlockchainHeight() - fork);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		var original = (MessageTransactionData) TransactionTransformer.fromBytes(saved);
+		assertFalse(repo.getTransactionRepository().exists(original.getSignature()));
+		assertEquals(LOCKED, read(state()).mode());
+		idle(escrow, 2);
+		var observer = Common.getTestAccount(repo, "dilbert");
+		send(observer, new byte[32]);
+		assertEquals(LOCKED, read(state()).mode());
+
+		// The observer signs its own message using only the previously disclosed payload.
+		assertTrue(new MessageTransaction(repo, original).isSignatureValid());
+		assertArrayEquals(seller.getPublicKey(), original.getSenderPublicKey());
+		assertEquals(address, original.getRecipient());
+		assertArrayEquals(Arrays.copyOfRange(binding(state()), 64, 96), Crypto.digest(original.getData()));
+		send(observer, original.getData());
+		assertFalse(repo.getTransactionRepository().exists(original.getSignature()));
+		assertEquals(REFUNDED, read(state()).mode());
+		assertArrayEquals(original.getData(), read(state()).witness());
 		assertSellerRefund();
 	}
 
