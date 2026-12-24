@@ -12,6 +12,45 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Can Core supply one settlement decision? 23 December 2026
+
+**No automatic final decision was found in the current branch.** The
+[synchronizer](../src/main/java/org/qortal/controller/Synchronizer.java)
+uses a 240-block divergence threshold during non-forced common-block searches.
+That search policy does not certify any particular payout. The configured
+[chain checkpoints](../src/main/resources/blockchain.json) pin specific
+block signatures. The [validation path](../src/main/java/org/qortal/block/BlockChain.java)
+checks them on non-lite top-only nodes, skips unavailable blocks and can
+request a rebuild on mismatch. It supplies no fresh checkpoint for each
+trade.
+
+The first local trial assumed that two histories ending at height 40
+would have different checkpoint signatures. That assertion failed even
+though the AT paid the buyer in one history and refunded the seller in the
+other. This observation is limited to the synthetic test chain. We cannot
+use a later checkpoint alone as evidence of a particular trade outcome.
+
+The [publisher experiment](../src/test/java/org/qortal/controller/tradebot/MoneroReleaseStore.java)
+therefore requires an explicit decision naming the escrow, joint key,
+deposit ID, price, outcome, payment height and checkpoint. It also checks
+an earlier checkpoint covering the recorded lock height. The test supplies
+these inputs directly and assumes a trusted local repository. It does not
+authenticate an issuer or implement a network agreement protocol.
+
+| Local history at height 40 | What the publisher receives | Result |
+| --- | --- | --- |
+| Sale | Missing decision or checkpoint before payment | Wait |
+| Sale | Matching sale decision | Release seller packet |
+| Refund after rewind | Original sale decision | Withhold buyer packet |
+| Refund after rewind | Separate matching refund decision | Release buyer packet |
+
+The [test](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)
+shows how to check a decision once supplied. It also shows why each node
+choosing its own decision can still release both packets. A complete design
+would need Core to agree on one outcome, preserve the corresponding QORT
+payment through recovery and make that evidence available to returning
+nodes. No consensus behavior changed or XMR moved. Keep funding disabled.
+
 ## Pre-staged release after the wallet exits, 23 December 2026
 
 **The wallet can exit after authorization if its publisher stays available.**

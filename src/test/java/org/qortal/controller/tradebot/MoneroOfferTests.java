@@ -655,6 +655,92 @@ public class MoneroOfferTests extends Common {
 				buyer.getAddress(), price, approval);
 	}
 
+	// Capture a fixture value only. The test explicitly supplies the authority
+	// that would have to select one of two competing trade decisions.
+	private BlockChain.Checkpoint checkpoint(int height) throws Exception {
+		var point = new BlockChain.Checkpoint();
+		point.height = height;
+		point.signature = Base58.encode(repo.getBlockRepository().fromHeight(height).getSignature());
+		return point;
+	}
+
+	@Test
+	public void explicitTradeDecisionRejectsOppositeOutcomeAtSameTipHeight() throws Exception {
+		var random = new SecureRandom();
+		byte[] buyerShare = new byte[32], sellerShare = new byte[32];
+		for (byte[] value : List.of(buyerShare, sellerShare, claim, refund))
+			random.nextBytes(value);
+		byte[] approval = preparePair(buyerShare, sellerShare);
+		var blocks = repo.getBlockRepository();
+		int lock = repo.getATRepository().getLatestATState(escrow.getAddress()).getHeight();
+		assertEquals(LOCKED, read(state()).mode());
+		var entry = checkpoint(lock);
+		var beforeLock = checkpoint(lock - 1);
+		assertFalse(MoneroReleaseStore.covers(repo, null, lock));
+		assertFalse(MoneroReleaseStore.covers(repo, beforeLock, lock));
+		assertTrue(MoneroReleaseStore.covers(repo, entry, lock));
+
+		var first = publisher(releaseFolders.newFolder().toPath(), approval);
+		var second = publisher(releaseFolders.newFolder().toPath(), approval);
+		byte[] sale = seal(seller.getPublicKey(), buyerShare);
+		byte[] cancel = seal(buyer.getPublicKey(), sellerShare);
+		first.stage(true, sale);
+		second.stage(false, cancel);
+		send(seller, approval);
+		int ready = blocks.getBlockchainHeight();
+		send(buyer, approval);
+		send(buyer, claim);
+		assertEquals(PAID, read(state()).mode());
+		int paid = blocks.getBlockchainHeight();
+		int commonHeight = DEADLINE + 16;
+		BlockUtils.mintBlocks(repo, commonHeight - paid);
+		var tip = checkpoint(commonHeight);
+		String id = escrow.getAddress(), terms = HexFormat.of().formatHex(approval);
+		var salePoint = new MoneroReleaseStore.Decision(id, terms, true, price, paid, tip.height, tip.signature);
+		var early = checkpoint(paid - 1);
+		assertNull(first.releaseWithDecision(repo, true, lock, entry, null));
+		assertNull(first.releaseWithDecision(repo, true, lock, entry,
+				new MoneroReleaseStore.Decision(id, terms, true, price, paid, early.height, early.signature)));
+		assertNull(first.releaseWithDecision(repo, true, lock, entry,
+				new MoneroReleaseStore.Decision(id, terms, false, price, paid, tip.height, tip.signature)));
+		assertNull(first.releaseWithDecision(repo, true, lock, entry,
+				new MoneroReleaseStore.Decision(id, terms, true, price, paid, tip.height, early.signature)));
+		for (int index : new int[] { 0, 32 }) {
+			byte[] other = approval.clone();
+			other[index] ^= 1;
+			assertNull(first.releaseWithDecision(repo, true, lock, entry,
+					new MoneroReleaseStore.Decision(id, HexFormat.of().formatHex(other), true, price,
+							paid, tip.height, tip.signature)));
+		}
+		assertNull(first.releaseWithDecision(repo, true, lock, entry,
+				new MoneroReleaseStore.Decision(id + "x", terms, true, price, paid, tip.height, tip.signature)));
+		assertNull(first.releaseWithDecision(repo, true, lock, entry,
+				new MoneroReleaseStore.Decision(id, terms, true, price + 1, paid, tip.height, tip.signature)));
+		assertNull(first.releaseWithDecision(repo, true, lock, entry,
+				new MoneroReleaseStore.Decision(id, terms, true, price, paid - 1, tip.height, tip.signature)));
+		assertNull(first.releaseWithDecision(repo, true, lock, beforeLock, salePoint));
+		assertArrayEquals(sale, first.releaseWithDecision(repo, true, lock, entry, salePoint));
+
+		BlockUtils.orphanBlocks(repo, commonHeight - ready);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		assertEquals(READY, read(state()).mode());
+		assertFalse(MoneroReleaseStore.covers(repo, tip, paid));
+		idle(escrow, DEADLINE - ready);
+		send(seller, refund);
+		assertEquals(REFUNDED, read(state()).mode());
+		assertSellerRefund();
+		BlockUtils.mintBlocks(repo, commonHeight - blocks.getBlockchainHeight());
+		var refundTip = checkpoint(commonHeight);
+		assertEquals(tip.height, refundTip.height);
+		int refunded = repo.getATRepository().getLatestATState(id).getHeight();
+		var refundPoint = new MoneroReleaseStore.Decision(id, terms, false, price, refunded,
+				refundTip.height, refundTip.signature);
+		assertTrue(MoneroReleaseStore.covers(repo, entry, lock));
+		assertNull(second.releaseWithDecision(repo, false, lock, entry, salePoint));
+		// Independent local choices still authorize opposite packets.
+		assertArrayEquals(cancel, second.releaseWithDecision(repo, false, lock, entry, refundPoint));
+	}
+
 	@Test
 	public void independentPublishersCanReleaseOppositePacketsAcrossReversal() throws Exception {
 		var random = new SecureRandom();

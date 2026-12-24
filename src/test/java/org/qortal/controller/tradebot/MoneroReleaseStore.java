@@ -2,7 +2,9 @@ package org.qortal.controller.tradebot;
 
 import org.qortal.account.Account;
 import org.qortal.asset.Asset;
+import org.qortal.block.BlockChain;
 import org.qortal.crypto.Crypto;
+import org.qortal.utils.Base58;
 import org.qortal.repository.Repository;
 
 import java.nio.ByteBuffer;
@@ -84,6 +86,36 @@ final class MoneroReleaseStore {
 			return false;
 
 		return true;
+	}
+
+	// Hypothetical shared checkpoints. A trusted repository supplies canonical
+	// blocks by height. This checks coverage, never who authorized a checkpoint.
+	static boolean covers(Repository repo, BlockChain.Checkpoint point, int requiredHeight) throws Exception {
+		if (point == null || requiredHeight < 1 || point.height < requiredHeight)
+			return false;
+		var block = repo.getBlockRepository().fromHeight(point.height);
+		return block != null && Base58.encode(block.getSignature()).equals(point.signature);
+	}
+
+	// A manually supplied decision is an assumption, never inferred from height.
+	record Decision(String escrow, String approvalHex, boolean sale, long price, int paymentHeight,
+			int checkpointHeight, String checkpointSignature) {}
+
+	byte[] releaseWithDecision(Repository repo, boolean sale, int lockHeight,
+			BlockChain.Checkpoint entry, Decision decision) throws Exception {
+		var receipt = repo.getATRepository().getLatestATState(at);
+		if (decision == null || receipt == null || !covers(repo, entry, lockHeight)
+				|| entry.height >= receipt.getHeight() || !at.equals(decision.escrow())
+				|| !HexFormat.of().formatHex(approval).equals(decision.approvalHex())
+				|| sale != decision.sale() || price != decision.price()
+				|| receipt.getHeight() != decision.paymentHeight())
+			return null;
+		var exit = new BlockChain.Checkpoint();
+		exit.height = decision.checkpointHeight();
+		exit.signature = decision.checkpointSignature();
+		if (!covers(repo, exit, receipt.getHeight()))
+			return null;
+		return release(repo, sale);
 	}
 
 	byte[] release(Repository repo, boolean sale) throws Exception {
