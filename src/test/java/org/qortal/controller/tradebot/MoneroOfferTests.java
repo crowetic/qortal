@@ -647,27 +647,79 @@ public class MoneroOfferTests extends Common {
 		previewDirectShare(false);
 	}
 
+	@Rule
+	public org.junit.rules.TemporaryFolder releaseFolders = new org.junit.rules.TemporaryFolder();
+
+	private MoneroReleaseStore publisher(java.nio.file.Path directory, byte[] approval) {
+		return new MoneroReleaseStore(directory, escrow.getAddress(), seller.getAddress(),
+				buyer.getAddress(), price, approval);
+	}
+
+	@Test
+	public void independentPublishersCanReleaseOppositePacketsAcrossReversal() throws Exception {
+		var random = new SecureRandom();
+		byte[] buyerShare = new byte[32], sellerShare = new byte[32];
+		for (byte[] value : List.of(buyerShare, sellerShare, claim, refund))
+			random.nextBytes(value);
+		byte[] approval = preparePair(buyerShare, sellerShare);
+		var buyerNode = releaseFolders.newFolder().toPath();
+		var sellerNode = releaseFolders.newFolder().toPath();
+		var sharedControl = releaseFolders.newFolder().toPath();
+		byte[] sale = seal(seller.getPublicKey(), buyerShare);
+		byte[] cancel = seal(buyer.getPublicKey(), sellerShare);
+		publisher(buyerNode, approval).stage(true, sale);
+		publisher(sellerNode, approval).stage(false, cancel);
+		// Only the comparison fixture sees both packets.
+		publisher(sharedControl, approval).stage(true, sale);
+		publisher(sharedControl, approval).stage(false, cancel);
+		send(seller, approval);
+		int ready = repo.getBlockRepository().getBlockchainHeight();
+		assertNull(publisher(buyerNode, approval).release(repo, true));
+		send(buyer, approval);
+		send(buyer, claim);
+		BlockUtils.mintBlocks(repo, 11);
+		assertNull(publisher(buyerNode, approval).release(repo, true));
+		BlockUtils.mintBlock(repo);
+		assertNull(publisher(sellerNode, approval).release(repo, false));
+		assertNull(publisher(sellerNode, approval).release(repo, true));
+		byte[] wrong = approval.clone();
+		wrong[63] ^= 1;
+		assertNull(publisher(buyerNode, wrong).release(repo, true));
+		// An incomplete record must not authorize first delivery or a retry.
+		var damaged = releaseFolders.newFolder().toPath();
+		publisher(damaged, approval).stage(true, sale);
+		java.nio.file.Files.write(damaged.resolve("sale"), new byte[8]);
+		assertNull(publisher(damaged, approval).release(repo, true));
+		var interrupted = releaseFolders.newFolder().toPath();
+		publisher(interrupted, approval).stage(true, sale);
+		java.nio.file.Files.write(interrupted.resolve("released"), new byte[8]);
+		assertNull(publisher(interrupted, approval).release(repo, true));
+		assertArrayEquals(sale, publisher(sharedControl, approval).release(repo, true));
+		byte[] delivered = publisher(buyerNode, approval).release(repo, true);
+		assertArrayEquals(sale, delivered);
+		assertArrayEquals(delivered, publisher(buyerNode, approval).release(repo, true));
+
+		BlockUtils.orphanBlocks(repo, repo.getBlockRepository().getBlockchainHeight() - ready);
+		TransactionUtils.deleteUnconfirmedTransactions(repo);
+		assertEquals(READY, read(state()).mode());
+		assertNull(publisher(buyerNode, approval).release(repo, true));
+		idle(escrow, DEADLINE - ready);
+		send(seller, refund);
+		assertSellerRefund();
+		BlockUtils.mintBlocks(repo, 12);
+		assertNull(publisher(sharedControl, approval).release(repo, false));
+		byte[] returned = publisher(sellerNode, approval).release(repo, false);
+		assertArrayEquals(cancel, returned);
+		byte[] joint = Arrays.copyOf(approval, 32);
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(sellerShare, unseal(seller, delivered)));
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(buyerShare, unseal(buyer, returned)));
+	}
+
 	// Local wallet experiment only. The AT gets disposable authorization tokens.
 	// The counterparty holds ciphertext, while the sender alone retains its opening key.
 	private byte[] releaseAfterPayment(boolean sale, byte[] approval, byte[] openingKey) throws Exception {
-		String id = escrow.getAddress();
-		var ats = repo.getATRepository();
-		var receipt = ats.getLatestATState(id);
-		if (receipt == null || !ats.fromATAddress(id).getIsFinished()
-				|| repo.getBlockRepository().getBlockchainHeight() - receipt.getHeight() < 12)
-			return null;
-
-		var result = read(receipt.getStateData());
-		if (result.mode() != (sale ? PAID : REFUNDED)
-				|| !Arrays.equals(result.txid(), Arrays.copyOfRange(approval, 32, 64))
-				|| !Arrays.equals(Arrays.copyOfRange(binding(receipt.getStateData()), 96, 128),
-						Arrays.copyOf(approval, 32)))
-			return null;
-
-		long paid = paidToAddress(repo, id, buyer.getAddress(), receipt.getHeight());
-		long returned = paidToAddress(repo, id, seller.getAddress(), receipt.getHeight());
-		if (paid != (sale ? price : 0L) || returned < (sale ? 1L : price)
-				|| escrow.getConfirmedBalance(Asset.QORT) != 0L)
+		if (!MoneroReleaseStore.maturePayment(repo, escrow.getAddress(), seller.getAddress(),
+				buyer.getAddress(), price, approval, sale))
 			return null;
 		return openingKey.clone();
 	}

@@ -12,6 +12,46 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Pre-staged release after the wallet exits, 23 December 2026
+
+**The wallet can exit after authorization if its publisher stays available.**
+This moves the availability requirement to a service controlled by the
+sender. A sender who shuts down both can still prevent recovery.
+
+The [local publisher fixture](../src/test/java/org/qortal/controller/tradebot/MoneroReleaseStore.java)
+uses a separate directory for each owner and trade. It stages either a
+recipient-encrypted packet or the opening key for an existing packet. After
+the AT finishes, it checks the outcome, deposit ID, joint key, QORT transfers,
+empty escrow and 12 further blocks. It records the packet and outcome digest
+before handing anything back. A fresh instance checks the chain again and
+can repeat the same delivery. The directory is trusted single-writer storage.
+The digest detects mismatched records. It cannot prevent the owner from
+reading, replacing, withholding or deleting them.
+
+The [reversal test](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)
+uses two independently stored encrypted packets. The buyer's publisher
+released the sale packet to the seller. The test then rewound through the
+buyer approval and obtained a seller refund. The seller's publisher had
+never recorded the sale and released the refund packet to the buyer. Both
+recipients could then reproduce the joint public key. A comparison publisher
+with one shared decision record refused the second delivery, leaving the
+already delivered sale packet usable even after the QORT refund.
+
+Two isolated wallet trials staged both opening keys after deposit verification
+and before approval. After the final authorization, the sender wallet did no
+more work. The local Core fixture withheld release during a payout rollback,
+then reread the staged record after reminting. The sale paid 1 test QORT
+and the refund returned 1.09999367 test QORT including unused reserve.
+The correct recipient in each trial verified 0.098191600001 net fakechain
+XMR. These were separate trials with one coordinator, one JVM per trial
+and fresh store objects. They did not test independent hosts, a publisher
+process restart, or crash durability. The deep reversal above used only
+synthetic shares.
+
+Keep funding disabled. Local records cannot make separate owners agree on
+one permanent outcome. Sharing a record also introduces a dependency on
+whoever controls it and cannot reverse a disclosure.
+
 ## Wallet release after QORT settlement, 23 December 2026
 
 **Keep funding disabled.** A cooperating wallet can wait for payment before
