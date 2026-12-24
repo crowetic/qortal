@@ -12,6 +12,47 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Wallet release after QORT settlement, 23 December 2026
+
+**Keep funding disabled.** A cooperating wallet can wait for payment before
+sharing the key. The AT cannot compel that wallet to return.
+
+The [sale and refund tests](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)
+separate the public AT authorization from the private key that opens a
+recipient's encrypted packet. The tests assume correct packets, a known
+paired AT, a synthetic deposit ID and a trusted local repository. The
+sender keeps the opening key off chain. The AT still handles QORT.
+
+| AT outcome | Who owes the opening key | What happens if they stop |
+| --- | --- | --- |
+| Buyer paid | Buyer owes the seller | Buyer has QORT and the seller lacks the buyer's XMR share. |
+| Seller refunded | Seller owes the buyer | Seller has QORT and the buyer lacks the seller's XMR share. |
+
+The test wallet checks the finished AT, outcome, joint key, deposit ID,
+actual payments to both addresses and empty escrow. It waits for 12 more
+blocks, an experimental interval with no finality guarantee. The public
+witness alone failed to open the packet on both paths.
+
+Removing the payout before release kept the key private. Reminting the
+payment and waiting again allowed release. After sale delivery, the test
+rewound through buyer approval and exercised a refund. The wallet refused
+a second sale release, but the seller's saved key still opened the original
+packet and reproduced the joint public key. This was a local rollback test
+with synthetic shares. It did not transfer XMR on the reversed branch.
+
+Two isolated Hub trials used disposable Monero fakechain wallets. The
+coordinator simulated sender cooperation on both the first attempt and
+retry after checking the reminted QORT payment. The sale paid 1 test QORT
+to the buyer. The refund returned 1.09999367 test QORT including the unused
+fee reserve to the seller. The seller collected 0.098191600001 test XMR on
+sale and the buyer recovered the same net amount on refund. These trials
+used separate test transport keys and did not test Java packet compatibility.
+
+The next design must show how the recipient can finish if the sender
+disappears immediately after QORT moves. It must also show that a refund
+cannot restore QORT to a seller who already has the means to collect XMR.
+Increasing the wait alone provides neither property.
+
 ## Seller availability and paired buyer messages, 23 December 2026
 
 The [Core tests](../src/test/java/org/qortal/controller/tradebot/MoneroOfferTests.java)

@@ -647,6 +647,104 @@ public class MoneroOfferTests extends Common {
 		previewDirectShare(false);
 	}
 
+	// Local wallet experiment only. The AT gets disposable authorization tokens.
+	// The counterparty holds ciphertext, while the sender alone retains its opening key.
+	private byte[] releaseAfterPayment(boolean sale, byte[] approval, byte[] openingKey) throws Exception {
+		String id = escrow.getAddress();
+		var ats = repo.getATRepository();
+		var receipt = ats.getLatestATState(id);
+		if (receipt == null || !ats.fromATAddress(id).getIsFinished()
+				|| repo.getBlockRepository().getBlockchainHeight() - receipt.getHeight() < 12)
+			return null;
+
+		var result = read(receipt.getStateData());
+		if (result.mode() != (sale ? PAID : REFUNDED)
+				|| !Arrays.equals(result.txid(), Arrays.copyOfRange(approval, 32, 64))
+				|| !Arrays.equals(Arrays.copyOfRange(binding(receipt.getStateData()), 96, 128),
+						Arrays.copyOf(approval, 32)))
+			return null;
+
+		long paid = paidToAddress(repo, id, buyer.getAddress(), receipt.getHeight());
+		long returned = paidToAddress(repo, id, seller.getAddress(), receipt.getHeight());
+		if (paid != (sale ? price : 0L) || returned < (sale ? 1L : price)
+				|| escrow.getConfirmedBalance(Asset.QORT) != 0L)
+			return null;
+		return openingKey.clone();
+	}
+
+	private void delayedWalletRelease(boolean sale) throws Exception {
+		var random = new SecureRandom();
+		byte[] buyerShare = new byte[32], sellerShare = new byte[32], key = new byte[32];
+		for (byte[] value : List.of(buyerShare, sellerShare, key, claim, refund))
+			random.nextBytes(value);
+		byte[] approval = preparePair(buyerShare, sellerShare);
+		byte[] joint = Arrays.copyOf(approval, 32);
+		var reader = sale ? seller : buyer;
+		byte[] packet = seal(reader.getPublicKey(), sale ? buyerShare : sellerShare, key);
+		send(seller, approval);
+		int readyHeight = repo.getBlockRepository().getBlockchainHeight();
+		assertNull(releaseAfterPayment(sale, approval, key));
+		if (sale)
+			send(buyer, approval);
+		else
+			idle(escrow, DEADLINE - readyHeight);
+		send(sale ? buyer : seller, sale ? claim : refund);
+		assertEquals(sale ? PAID : REFUNDED, read(state()).mode());
+		if (!sale)
+			assertSellerRefund();
+		assertNull(releaseAfterPayment(sale, approval, key));
+		BlockUtils.mintBlocks(repo, 11);
+		assertNull(releaseAfterPayment(sale, approval, key));
+
+		// Drop the payout while retaining the authorization message. Re-read the
+		// current chain before any disclosure, then remint the payment.
+		BlockUtils.orphanBlocks(repo, 12);
+		assertEquals(sale ? CLAIM_COMMITTED : READY, read(state()).mode());
+		assertNull(releaseAfterPayment(sale, approval, key));
+		BlockUtils.mintBlocks(repo, 13);
+		assertEquals(sale ? PAID : REFUNDED, read(state()).mode());
+		assertNull(releaseAfterPayment(!sale, approval, key));
+		for (int offset : new int[] { 0, 32 }) {
+			byte[] mismatch = approval.clone();
+			mismatch[offset] ^= 1;
+			assertNull(releaseAfterPayment(sale, mismatch, key));
+		}
+
+		// If the sender stops here, even a mature receipt supplies no opening key.
+		byte[] witness = read(state()).witness();
+		assertThrows(AEADBadTagException.class, () -> unseal(reader, packet));
+		assertThrows(AEADBadTagException.class, () -> unseal(reader, packet, witness));
+		byte[] delivered = releaseAfterPayment(sale, approval, key);
+		assertArrayEquals(key, delivered);
+		assertArrayEquals(joint, TestSpend.publicFromSeeds(sale ? sellerShare : buyerShare,
+				unseal(reader, packet, delivered)));
+
+		if (sale) {
+			// Rewind through the buyer approval after delivery. The old packet
+			// stays usable even after a fresh chain read denies another release.
+			BlockUtils.orphanBlocks(repo, repo.getBlockRepository().getBlockchainHeight() - readyHeight);
+			TransactionUtils.deleteUnconfirmedTransactions(repo);
+			assertEquals(READY, read(state()).mode());
+			idle(escrow, DEADLINE - readyHeight);
+			send(seller, refund);
+			assertEquals(REFUNDED, read(state()).mode());
+			assertSellerRefund();
+			BlockUtils.mintBlocks(repo, 12);
+			assertNull(releaseAfterPayment(true, approval, key));
+			assertArrayEquals(joint, TestSpend.publicFromSeeds(sellerShare, unseal(seller, packet, delivered)));
+		}
+	}
+
+	@Test
+	public void walletSaleReleaseSurvivesReversalAfterTwelveBlocks() throws Exception {
+		delayedWalletRelease(true);
+	}
+
+	@Test
+	public void walletRefundReleaseRequiresSellerAfterMatureRefund() throws Exception {
+		delayedWalletRelease(false);
+	}
+
 	// Keep the two AT witnesses independent of both synthetic wallet shares.
 	// These tests grant correct packet preparation and local storage before approval.
 	private void exerciseOutcomePackets(boolean sale) throws Exception {
