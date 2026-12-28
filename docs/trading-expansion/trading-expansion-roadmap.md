@@ -9,6 +9,14 @@ This consolidation integrates the Core branch histories, existing ACCTs and wall
 - Core manages foreign node selection, network validation, health, failover and chain reads. Hub retains primary wallet scanning and signing. Signed relay, protocol messages and public chain reads have distinct responsibilities. Never ask Q-Apps to carry raw signing material or wallet files.
 - Preserve QORT-funded AT settlement and use existing ACCT paths whenever compatible. Future encryption secures Core's sensitive trade material at rest; shared recovery and key ownership still need explicit design.
 
+## Network-wide dependency for XMR
+
+Run the [native finality study](../native-finality-plan.md) alongside the
+devnet and daemon transport work. Start with an observation-only prototype.
+For step 3, require evidence of one irreversible QORT history at both lock
+and settlement. Test unattended XMR recovery separately. Existing markets
+and wallet transport can continue independently of this research.
+
 ## Sequencing
 
 | Order | Deliverable and evidence |

@@ -29,3 +29,12 @@ PUT. Address publishing, reconstruction, mirroring and retention together.
   network again. Compare the final file tree byte-for-byte with a clean build.
   Repeat for a non-website multi-file service, a cold node, multiple updates,
   a deleted file, a rename, an interrupted transfer and an unavailable base.
+
+## Native finality research
+
+- [ ] Run the [native finality study](native-finality-plan.md) on an isolated
+  devnet. Compare two-, three- and five-block voting intervals independently
+  of reward distribution. Publish the safety assumptions, recovery results
+  and measured costs before proposing any consensus change.
+
+This backlog item covers research only. Activation has no assigned release.

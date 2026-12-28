@@ -12,6 +12,13 @@ records the later decision to retain autonomous Core tradebots with independent
 trade-specific keys. The protocol research and deployed wallet boundary below
 remain the starting evidence.
 
+## Next milestone · 28 December 2026
+
+The [native finality plan](native-finality-plan.md) takes the manual
+decision experiment below into an isolated network simulation. Its first
+goal is agreement on the QORT history. The separate requirement to recover
+XMR when a participant and its publisher disappear remains open.
+
 ## Can Core supply one settlement decision? 23 December 2026
 
 **No automatic final decision was found in the current branch.** The
