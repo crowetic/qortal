@@ -2,6 +2,31 @@
 
 This consolidation integrates the Core branch histories, existing ACCTs and wallet support, Monero research, and Siddi's private devnet. It adds no new trade features. The boundaries below apply to subsequent implementation and supersede the earlier suggestion that Hub must run the entire XMR trade state machine.
 
+## Handoff for 6.2.1 planning · 29 December 2026
+
+Keep `integration/trading-next` independent of the `master` and `develop`
+release lines. The last implementation commit at handoff is `8fa11a7c8`.
+The [integration report](integration-merge-report.md) records the older
+base and merged components. Resume here for trading and finality work.
+No XMR funding, finality enforcement or deployment is approved by this plan.
+
+| Area | Evidence at handoff | Next decision |
+| --- | --- | --- |
+| QORT/XMR | [Settlement experiments](../monero-crosschain-trades.md) exercised sale and refund in isolation. A staged publisher continued after wallet exit, but independent publishers could release conflicting packets after reversal. | Require one verified history at lock and settlement. Separately prove recovery if both the sender and its publisher disappear. |
+| Finality | The [offline simulator](../../tools/finality/README.md) ran 540 synthetic cases. A simulated split left height 36 pending until 52. | Build an observation-only devnet prototype. Test independent node views, voter handoffs, lost signing state and AT deadlines during stalls. |
+| Participation | The [first two windows](../native-finality-plan.md) on one Core showed 345 of 346 minters returning and 99.64% of level weight retained. These were announcements, not votes. | Compare effective and capped levels on multiple nodes across full payout cycles. Benchmark two-, three- and five-block rounds before choosing a schedule. |
+
+From the repository root on this branch, repeat the offline checks with
+
+```sh
+python3 -B -m unittest discover -s tools/finality
+python3 -B -m unittest discover -s tools/xmr-trading
+python3 -B tools/finality/simulator.py --scenario partition --trace
+```
+
+The Python suites cover the models and observer. They do not run the
+Java AT tests, private wallet trials or network consensus.
+
 ## Custody and autonomous execution
 
 - Hub derives, displays and signs with the primary wallet on-device. New trading APIs receive only the fully signed funding transaction and the public or explicitly authorized trade parameters. Primary wallet private spend keys, seeds, xprvs and private view keys stay with Hub.
