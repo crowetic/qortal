@@ -14,8 +14,8 @@ Finalizing a QDN publication record does not guarantee its files remain availabl
 
 The [offline simulator](../tools/finality/README.md) is ready for synthetic
 experiments and comparison of supplied account snapshots. It is a simplified
-two-phase model. The Core observer, historical data collection and devnet
-benchmarks are still outstanding. No real participation data was used.
+two-phase model. The first sweep used synthetic participation only. Historical replay,
+a devnet voting observer and performance benchmarks remain open.
 
 The first sweep covered 540 combinations across nine scenarios. In the
 default 60/40 partition the last finalized height stayed at 20 while the
@@ -32,6 +32,37 @@ It does not select a production interval or demonstrate a safe refund.
 | Resource costs | Compare voting against current batched rewards on low-powered nodes. Measure gossip, verification, storage and catch-up costs separately. |
 | Finalized software error | Rehearse a safe halt, investigation and coordinated recovery. A local rollback cannot recover assets already transferred on another network. |
 | Bootstrap and pruning | Show how a new node validates retained evidence from a documented starting point without relying on one bootstrap server. |
+
+## First participation observations · 29 December 2026
+
+The [read-only sampler](../tools/finality/README.md#observe-current-participation-on-one-core)
+compares public online announcements from one Core. The first two samples
+came through the configured Core connector. We replaced addresses with
+temporary labels and applied the same sampler calculations offline.
+Only aggregate figures are recorded here.
+
+The node reported 100% sync. Its 18:10 UTC bucket contained 346 distinct
+positive-level minters and the 18:20 bucket contained 345, all present
+in the first. These are bucket start times. The reads were only a few
+minutes apart, between reward windows, with status heights 2,849,828
+through 2,849,832. The second observation was early in its bucket.
+Membership used the underlying minter field. The level summary endpoint
+can group sponsored reward shares differently.
+
+| Policy | Initial weight | Votes needed by weight | Top 10 share | Weight seen again | Fewest highest-weight absences to miss quorum |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Equal | 346 | 231 | 2.89% | 99.71% | 116 |
+| Effective level | 2,220 | 1,481 | 3.87% | 99.64% | 98 |
+| Level capped at 5 | 1,683 | 1,123 | 2.97% | 99.70% | 113 |
+| Effective minted count | 536,743,271 | 357,828,848 | 4.85% | 99.58% | 78 |
+| Integer square root of count | 420,515 | 280,344 | 3.84% | 99.64% | 94 |
+
+All five hypothetical thresholds were reachable **if every returning
+minter voted**. That assumption remains untested. The comparison freezes
+the first observation's weights. It cannot identify independent operators,
+measure missed rounds or infer a safe voting interval. Prioritize comparing
+ordinary and capped levels across complete payout cycles and several nodes
+before selecting weights. Keep the other policies as controls.
 
 ## 1. Measure participation and simulate agreement
 

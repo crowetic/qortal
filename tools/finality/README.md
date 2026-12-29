@@ -114,3 +114,56 @@ policies independently of the simulator. Retention uses original weights
 and counts only minters present in both arrays. The quorum comparison assumes
 all retained accounts vote. Two observations cannot establish continuous
 availability, common ownership or actual votes between payouts.
+
+## Observe current participation on one Core
+
+[observer.py](observer.py) is a separate read-only sampler. It sends HTTP GET
+requests to a loopback Core only. It does not sign votes, read wallets or
+change node state. Use the HTTP port and blockchain configuration matching
+the local node. The default rules come from this checkout's
+[blockchain.json](../../src/main/resources/blockchain.json).
+
+```sh
+python3 -B tools/finality/observer.py --port 12391
+python3 -B tools/finality/observer.py --port 12391 --gap 610
+```
+
+The first command takes one observation. The second waits 610 seconds
+after the account reads and checks a later online timestamp. Adjust the
+gap to the network. The timestamp identifies a bucket, not the request
+time. Observations at different points in the bucket can differ. Repeated
+timestamps, empty windows, inconsistent levels, backward height movement
+and a reward boundary during the first account pass stop the run.
+A missing response does not establish zero participation.
+
+1. Read the height and current online entries. Collapse reward shares by
+   underlying minter address. Count level zero separately in the histogram
+   and use only positive effective levels in the comparison. Core can
+   also return zero on a failed effective-level lookup.
+2. Fetch one public account record per included minter, sequentially with
+   a 100 ms pause per call. Check effective level against Core's founder
+   rule. Use minted blocks plus penalty and include the adjustment only
+   through its configured removal height. The five policies use these
+   inputs directly. The square root policy rounds down. A policy with
+   zero total weight is marked unavailable.
+3. Report aggregate weights and the integer threshold strictly above two
+   thirds. The largest-first absence count is the minimum number of
+   highest-weight accounts whose absence would leave insufficient weight.
+   This assumes every remaining account votes. The ten largest weights
+   are ranked separately for each policy.
+4. For a later observation, count initial minters still present with a
+   positive level using their original weights. Newly seen accounts cannot
+   increase retention. Only aggregates go to stdout. No addresses or
+   signatures are written to disk by the sampler.
+
+Use a synchronized node and check its health independently. The API reads
+are sequential and cannot guarantee a consistent snapshot during a reorg.
+The candidate roster represents one node's online view. It does not check
+full minting eligibility, validate peer signatures or establish operator
+independence. Online announcements are not finality votes. The sampler
+cannot establish continuous participation or infer finalization times.
+
+Historical block decoding in [Blocks.java](../../src/main/java/org/qortal/utils/Blocks.java)
+consults current repository mappings and levels. Reconstructing old voter
+weights requires historical state or contemporaneous observations. Do not
+treat missing online-account data between reward windows as zero activity.
