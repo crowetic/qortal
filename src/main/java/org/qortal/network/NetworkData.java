@@ -715,7 +715,8 @@ public class NetworkData {
             Peer connectedPeer = connectedSnapshot.get(peerAddress);
 
             boolean isConnected = (connectedPeer != null);
-            boolean isHandshaked = this.getImmutableHandshakedPeers().contains(peerAddress);
+            // Check this exact peer, as another peer with the same host could be handshaked
+            boolean isHandshaked = this.getImmutableHandshakedPeers().stream().anyMatch(peer -> peer == connectedPeer);
 
             if (isConnected && isHandshaked) {
                 // Already connected
@@ -1749,6 +1750,11 @@ public class NetworkData {
             }
         }
 
+        if (peer.getConnectionEstablishedTime() > 0L) {
+            // It won't answer our chunk requests any more
+            ArbitraryDataFileManager.getInstance().onPeerDisconnected(peer);
+        }
+
         // Notify Controller
         Controller.getInstance().onPeerDisconnect(peer);
     }
@@ -1828,6 +1834,10 @@ public class NetworkData {
 
 			case ARBITRARY_DATA_FILE_LIST:
 				ArbitraryDataFileListManager.getInstance().onNetworkArbitraryDataFileListMessage(peer, message);
+				break;
+
+			case GENERIC_UNKNOWN:
+				ArbitraryDataFileManager.getInstance().onFileUnknown(peer, message.getId());
 				break;
 
 			case GET_ARBITRARY_DATA_FILE:

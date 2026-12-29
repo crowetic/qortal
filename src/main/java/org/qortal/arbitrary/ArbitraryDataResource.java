@@ -7,6 +7,7 @@ import org.qortal.arbitrary.exception.DataNotPublishedException;
 import org.qortal.arbitrary.metadata.ArbitraryDataTransactionMetadata;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.controller.arbitrary.ArbitraryDataBuildManager;
+import org.qortal.controller.arbitrary.ArbitraryDataFileRequestThread;
 import org.qortal.controller.arbitrary.ArbitraryDataManager;
 import org.qortal.controller.arbitrary.ArbitraryDataStorageManager;
 import org.qortal.data.arbitrary.ArbitraryResourceData;
@@ -16,6 +17,7 @@ import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
 import org.qortal.repository.RepositoryManager;
 import org.qortal.settings.Settings;
+import org.qortal.utils.Base58;
 import org.qortal.utils.FilesystemUtils;
 import org.qortal.utils.ListUtils;
 import org.qortal.utils.NTP;
@@ -181,6 +183,9 @@ public class ArbitraryDataResource {
             ArbitraryDataFile arbitraryDataFile = ArbitraryDataFile.fromTransactionData(this.transaction);
             if (arbitraryDataFile != null) {
 
+                // A download in progress would bring the data back
+                ArbitraryDataFileRequestThread.getInstance().cancelDownload(Base58.encode(this.transaction.getSignature()));
+
                 // Delete any chunks or complete files from each transaction
                 arbitraryDataFile.deleteAll(deleteMetadata);
             }
@@ -218,9 +223,9 @@ public class ArbitraryDataResource {
     }
 
     private boolean allFilesDownloaded(Repository repository) {
-        // Use chunk counts to speed things up if we can
+        // Use chunk counts to speed things up if we can (the total is 0 if they couldn't be calculated)
         if (this.localChunkCount != null && this.totalChunkCount != null &&
-            this.localChunkCount >= this.totalChunkCount) {
+            this.totalChunkCount > 0 && this.localChunkCount >= this.totalChunkCount) {
             return true;
         }
 
@@ -364,10 +369,9 @@ public class ArbitraryDataResource {
                 return true;
             }
 
-            // FUTURE: we may want to check for file hashes (including the metadata file hash) in
-            // ArbitraryDataManager.arbitraryDataFileRequests and return true if one is found.
-
-            return false;
+            // It goes on for as long as chunks arrive, without another request
+            return ArbitraryDataFileRequestThread.getInstance()
+                    .hasReceivedSince(Base58.encode(this.transaction.getSignature()), now - 30 * 1000L);
 
         } catch (DataException e) {
             return false;

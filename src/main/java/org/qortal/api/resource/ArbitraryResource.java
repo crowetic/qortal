@@ -38,6 +38,8 @@ import org.qortal.controller.arbitrary.ArbitraryDataHostMonitor;
 import org.qortal.controller.arbitrary.ArbitraryDataManager;
 import org.qortal.controller.arbitrary.ArbitraryDataRenderManager;
 import org.qortal.controller.arbitrary.ArbitraryDataStorageManager;
+import org.qortal.controller.arbitrary.ArbitraryDataStream;
+import org.qortal.controller.arbitrary.ArbitraryDataStreamManager;
 import org.qortal.controller.arbitrary.ArbitraryMetadataManager;
 import org.qortal.data.account.AccountData;
 import org.qortal.data.arbitrary.AdvancedStringMatcher;
@@ -51,7 +53,6 @@ import org.qortal.data.arbitrary.ArbitraryResourceRequest;
 import org.qortal.data.arbitrary.ArbitraryResourceStatus;
 import org.qortal.data.arbitrary.IndexCache;
 import org.qortal.data.naming.NameData;
-import org.qortal.data.network.PeerData;
 import org.qortal.data.transaction.ArbitraryHostedDataInfo;
 import org.qortal.data.transaction.ArbitraryHostedDataItemInfo;
 import org.qortal.data.transaction.ArbitraryTransactionData;
@@ -96,6 +97,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.concurrent.TimeUnit;
@@ -339,7 +341,7 @@ public class ArbitraryResource {
 		if (!Settings.getInstance().isQDNAuthBypassEnabled())
 			Security.requirePriorAuthorizationOrApiKey(request, name, service, null, null);
 
-		return ArbitraryTransactionUtils.getStatus(service, name, null, build, true);
+		return getStatus(service, name, null, build);
 	}
 
 	@GET
@@ -382,14 +384,36 @@ public class ArbitraryResource {
 		if (!Settings.getInstance().isQDNAuthBypassEnabled())
 			Security.requirePriorAuthorizationOrApiKey(request, name, service, identifier, null);
 
-		return ArbitraryTransactionUtils.getStatus(service, name, identifier, build, true);
+		return getStatus(service, name, identifier, build);
+	}
+
+	private static ArbitraryResourceStatus getStatus(Service service, String name, String identifier, Boolean build) {
+		ArbitraryDataStream stream = null;
+		try {
+			// Before the status, or a build that finishes in between would look like a stream that has ended
+			stream = ArbitraryDataStreamManager.getInstance().getRunning(service, name, identifier);
+		} catch (DataException e) {
+			LOGGER.debug("Unable to check the stream of {} {} {}: {}", service, name, identifier, e.getMessage());
+		}
+		ArbitraryResourceStatus status = ArbitraryTransactionUtils.getStatus(service, name, identifier, build, true);
+		if (stream != null && status != null && status.getStatus() != ArbitraryResourceStatus.Status.READY
+				&& status.getStatus() != ArbitraryResourceStatus.Status.BLOCKED) {
+			boolean canStart = stream.canStart();
+			status.setStreamable(canStart);
+			int[] startChunkCounts = canStart ? null : stream.getStartChunkCounts();
+			if (startChunkCounts != null) {
+				status.setStartChunkCounts(startChunkCounts[0], startChunkCounts[1]);
+			}
+			status.setLoadedParts(stream.getLoadedParts());
+		}
+		return status;
 	}
 
 	@GET
 	@Path("/resource/request/peers/{service}/{name}")
 	@Operation(
 			summary = "Get peer information for an active file request (default resource)",
-			description = "Returns detailed information about peers available for downloading chunks for the specified resource (default/latest). Each peer includes how many chunks they have available. Returns empty result if no active request is found.",
+			description = "Returns detailed information about connected peers that have chunks for the specified resource (default/latest), or have sent some. Each peer includes how many chunks they have available, and how many they have sent. Returns empty result if no active request is found.",
 			responses = {
 					@ApiResponse(
 							content = @Content(
@@ -410,7 +434,7 @@ public class ArbitraryResource {
 	@Path("/resource/request/peers/{service}/{name}/{identifier}")
 	@Operation(
 			summary = "Get peer information for an active file request",
-			description = "Returns detailed information about peers available for downloading chunks for the specified resource. Each peer includes how many chunks they have available. Returns empty result if no active request is found.",
+			description = "Returns detailed information about connected peers that have chunks for the specified resource, or have sent some. Each peer includes how many chunks they have available, and how many they have sent. Returns empty result if no active request is found.",
 			responses = {
 					@ApiResponse(
 							content = @Content(
@@ -438,18 +462,18 @@ public class ArbitraryResource {
 			String signature58 = Base58.encode(transactionData.getSignature());
 			
 			// Get detailed peer information
-			Map<PeerData, ArbitraryDataFileRequestThread.PeerDetails> peerDetailsMap = 
+			Collection<ArbitraryDataFileRequestThread.PeerDetails> peerDetailsList =
 				ArbitraryDataFileRequestThread.getInstance().getDetailedPeersForSignature(signature58);
 			
-			if (peerDetailsMap == null || peerDetailsMap.isEmpty()) {
+			if (peerDetailsList == null || peerDetailsList.isEmpty()) {
 				return new PeerCountInfo(0);
 			}
 			
 			// Convert to PeerInfo list
 			List<PeerInfo> peerInfoList = new ArrayList<>();
-			for (Map.Entry<PeerData, ArbitraryDataFileRequestThread.PeerDetails> entry : peerDetailsMap.entrySet()) {
-				Peer peer = entry.getValue().peer;
-				boolean isDirect = entry.getValue().isDirect;
+			for (ArbitraryDataFileRequestThread.PeerDetails details : peerDetailsList) {
+				Peer peer = details.peer;
+				boolean isDirect = details.isDirect;
 				
 				// Get last 10 digits of node ID
 				String nodeId = peer.getPeersNodeId();
@@ -471,7 +495,7 @@ public class ArbitraryResource {
 					}
 				}
 				
-				peerInfoList.add(new PeerInfo(id, speed, isDirect, entry.getValue().chunksAvailable));
+				peerInfoList.add(new PeerInfo(id, speed, isDirect, details.chunksAvailable, details.chunksReceived));
 			}
 			
 			// Sort by speed (HIGH first, then LOW, then IDLE) then by id for consistent ordering
@@ -1157,6 +1181,129 @@ public class ArbitraryResource {
 
 		return this.upload(Service.valueOf(serviceString), name, identifier, path, null, null, false,
 				fee, null, title, description, tags, category, preview);
+	}
+
+
+	// Edit metadata of an existing resource without re-uploading its data
+
+	@POST
+	@Path("/{service}/{name}/metadata")
+	@Operation(
+			summary = "Build raw, unsigned, ARBITRARY transaction that updates the metadata of an existing APP or WEBSITE",
+			description = "Rebuilds the latest version of the resource from data held on this node and republishes it " +
+					"with the supplied metadata. Fields that are not supplied keep their existing values.",
+			responses = {
+					@ApiResponse(
+							description = "raw, unsigned, ARBITRARY transaction encoded in Base58",
+							content = @Content(
+									mediaType = MediaType.TEXT_PLAIN,
+									schema = @Schema(
+											type = "string"
+									)
+							)
+					)
+			}
+	)
+	@SecurityRequirement(name = "apiKey")
+	public String postMetadata(@HeaderParam(Security.API_KEY_HEADER) String apiKey,
+							   @PathParam("service") String serviceString,
+							   @PathParam("name") String name,
+							   @QueryParam("title") String title,
+							   @QueryParam("description") String description,
+							   @QueryParam("tags") List<String> tags,
+							   @QueryParam("category") Category category,
+							   @QueryParam("fee") Long fee) {
+		Security.checkApiCallAllowed(request);
+
+		return this.editMetadata(serviceString, name, null, title, description, tags, category, fee);
+	}
+
+	@POST
+	@Path("/{service}/{name}/{identifier}/metadata")
+	@Operation(
+			summary = "Build raw, unsigned, ARBITRARY transaction that updates the metadata of an existing APP or WEBSITE",
+			description = "Rebuilds the latest version of the resource from data held on this node and republishes it " +
+					"with the supplied metadata. Fields that are not supplied keep their existing values.",
+			responses = {
+					@ApiResponse(
+							description = "raw, unsigned, ARBITRARY transaction encoded in Base58",
+							content = @Content(
+									mediaType = MediaType.TEXT_PLAIN,
+									schema = @Schema(
+											type = "string"
+									)
+							)
+					)
+			}
+	)
+	@SecurityRequirement(name = "apiKey")
+	public String postMetadata(@HeaderParam(Security.API_KEY_HEADER) String apiKey,
+							   @PathParam("service") String serviceString,
+							   @PathParam("name") String name,
+							   @PathParam("identifier") String identifier,
+							   @QueryParam("title") String title,
+							   @QueryParam("description") String description,
+							   @QueryParam("tags") List<String> tags,
+							   @QueryParam("category") Category category,
+							   @QueryParam("fee") Long fee) {
+		Security.checkApiCallAllowed(request);
+
+		return this.editMetadata(serviceString, name, identifier, title, description, tags, category, fee);
+	}
+
+	private String editMetadata(String serviceString, String name, String identifier,
+								String title, String description, List<String> tags, Category category, Long fee) {
+		Service service;
+		try {
+			service = Service.valueOf(serviceString);
+		} catch (IllegalArgumentException e) {
+			throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.INVALID_CRITERIA, "Invalid service");
+		}
+		if (service != Service.APP && service != Service.WEBSITE) {
+			throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.INVALID_CRITERIA,
+					"Metadata editing is only supported for APP and WEBSITE resources");
+		}
+
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			NameData nameData = repository.getNameRepository().fromName(name);
+			if (nameData == null) {
+				String error = String.format("Name not registered: %s", name);
+				throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.INVALID_CRITERIA, error);
+			}
+
+			final Long now = NTP.getTime();
+			if (now == null) {
+				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.NO_TIME_SYNC);
+			}
+			final Long minLatestBlockTimestamp = now - (60 * 60 * 1000L);
+			if (!Controller.getInstance().isUpToDate(minLatestBlockTimestamp)) {
+				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.BLOCKCHAIN_NEEDS_SYNC);
+			}
+
+			AccountData accountData = repository.getAccountRepository().getAccount(nameData.getOwner());
+			if (accountData == null) {
+				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.ADDRESS_UNKNOWN);
+			}
+			String publicKey58 = Base58.encode(accountData.getPublicKey());
+
+			try {
+				ArbitraryDataMetadataEditor editor = new ArbitraryDataMetadataEditor(repository, publicKey58,
+						fee != null ? fee : 0L, nameData.getName(), service, identifier,
+						title, description, tags, category);
+				editor.build();
+
+				// Don't compute nonce - this is done by the client (or via POST /arbitrary/compute)
+				ArbitraryTransactionData transactionData = editor.getArbitraryTransactionData();
+				return Base58.encode(ArbitraryTransactionTransformer.toBytes(transactionData));
+
+			} catch (DataException | TransformationException | IllegalStateException e) {
+				LOGGER.info("Unable to edit metadata: {}", e.getMessage());
+				throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.INVALID_DATA, e.getMessage());
+			}
+
+		} catch (DataException e) {
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
+		}
 	}
 
 
@@ -2161,7 +2308,12 @@ public String finalizeUpload(
 	
 			// Loop until we have data
 			if (async) {
-				// Asynchronous
+				// Asynchronous. If it can be streamed, the status tells when there is enough to play it
+				try {
+					ArbitraryDataStreamManager.getInstance().getOrStart(service, name, identifier);
+				} catch (DataException | RuntimeException e) {
+					LOGGER.debug("Unable to stream {} {} {}: {}", service, name, identifier, e.toString());
+				}
 				arbitraryDataReader.loadAsynchronously(false, 1);
 			} else {
 				// Synchronous
@@ -2206,6 +2358,10 @@ public String finalizeUpload(
 					// Need to validate or rebuild
 					// This includes: new data, stale cache, updates, or explicit rebuild
 					try {
+						if (!rebuild && encoding == null && !attachment && filepath == null
+								&& this.sendFromStream(service, name, identifier)) {
+							return;
+						}
 						loadWithRetries(arbitraryDataReader, rebuild, maxAttempts, 60_000L);
 					} catch (MissingDataException e) {
 						throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.INVALID_CRITERIA, "Data unavailable. Please try again later.");
@@ -2406,6 +2562,20 @@ public String finalizeUpload(
 	}
 	
 	
+	/** @return false if nothing was sent, so that the resource has to be loaded */
+	private boolean sendFromStream(Service service, String name, String identifier) throws InterruptedException, MissingDataException {
+		if (!MediaStreamResponse.isPlayerRequest(request)) {
+			return false;
+		}
+		try {
+			ArbitraryDataStream stream = ArbitraryDataStreamManager.getInstance().getOrStart(service, name, identifier, MediaStreamResponse.isFromStart(request));
+			return stream != null && MediaStreamResponse.send(request, response, context, stream);
+		} catch (DataException | RuntimeException e) {
+			LOGGER.debug("Unable to stream {} {} {}: {}", service, name, identifier, e.toString());
+			return response.isCommitted();
+		}
+	}
+
 	/** Bound retries and queued-build polling without spinning on HTTP worker threads.
 	 * An individual synchronous load still owns its existing I/O timeouts. */
 	static void loadWithRetries(ArbitraryDataReader reader, boolean rebuild, int maxRetries, long timeoutMillis)
