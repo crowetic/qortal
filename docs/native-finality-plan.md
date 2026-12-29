@@ -10,6 +10,29 @@ Q-Apps and tradebots could distinguish inclusion from finality. Synchronization,
 bootstrap and pruning could use the same evidence once recovery is proven.
 Finalizing a QDN publication record does not guarantee its files remain available.
 
+## First experiment and outstanding risks
+
+The [offline simulator](../tools/finality/README.md) is ready for synthetic
+experiments and comparison of supplied account snapshots. It is a simplified
+two-phase model. The Core observer, historical data collection and devnet
+benchmarks are still outstanding. No real participation data was used.
+
+The first sweep covered 540 combinations across nine scenarios. In the
+default 60/40 partition the last finalized height stayed at 20 while the
+clock reached the example AT deadline at 36. Height 36 finalized at 52.
+That result depends on the synthetic roster and zero message latency.
+It does not select a production interval or demonstrate a safe refund.
+
+| Risk | Evidence required before activation |
+| --- | --- |
+| Concentrated voting power | Compare account and operator weights across levels, founder treatment and reward shares. Report uncertainty in ownership. |
+| One minter on several nodes | Show that simultaneous installations and restored backups cannot authorize conflicting votes. Deduplicating a single tally is insufficient. |
+| Loss of quorum during a trade | Define what happens to each funded AT while blocks advance but finality stalls. Test expiry, recovery and both parties leaving. |
+| Membership changes | Specify who authorizes the next roster, when penalties and cancellations apply, and how an offline node verifies each transition. |
+| Resource costs | Compare voting against current batched rewards on low-powered nodes. Measure gossip, verification, storage and catch-up costs separately. |
+| Finalized software error | Rehearse a safe halt, investigation and coordinated recovery. A local rollback cannot recover assets already transferred on another network. |
+| Bootstrap and pruning | Show how a new node validates retained evidence from a documented starting point without relying on one bootstrap server. |
+
 ## 1. Measure participation and simulate agreement
 
 - [ ] Replay historical minting levels and reward-share ownership. Measure
