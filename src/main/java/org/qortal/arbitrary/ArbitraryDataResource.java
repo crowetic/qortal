@@ -268,8 +268,8 @@ public class ArbitraryDataResource {
                     return transactionMetadata;
                 }
 
-            } catch (DataException | IOException e) {
-                // Do nothing
+            } catch (DataException | IOException | RuntimeException e) {
+                // Invalid or unreadable metadata file - treat as no metadata
             }
         }
 

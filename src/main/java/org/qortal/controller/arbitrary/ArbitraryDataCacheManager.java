@@ -136,18 +136,30 @@ public class ArbitraryDataCacheManager extends Thread {
                     // process arbitrary transaction results
                     while (resultSet.next()) {
 
+                        String identifier = resultSet.getString(4);
+                        if (identifier == null || identifier.isEmpty() || identifier.equals("default")) {
+                            identifier = null;
+                        }
                         signatureByData.putIfAbsent(
                                 new ArbitraryTransactionDataHashWrapper(
                                         resultSet.getInt(2),
                                         resultSet.getString(3),
-                                        resultSet.getString(4)
+                                        identifier
                                 ),
                                 resultSet.getBytes(1));
                     }
 
                     LOGGER.info("Updating {} arbitrary resources with latest signatures", signatureByData.size());
 
-                    String populateSql = "UPDATE ArbitraryResourcesCache SET latest_signature = ? WHERE name = ? AND service = ? AND identifier = ?";
+                    // Ensure lower_case_name is populated before matching on it. This is also
+                    // needed on upgraded repositories where the column exists but is still null.
+                    try (Statement stmt = connection.createStatement()) {
+                        stmt.execute("UPDATE ArbitraryResourcesCache SET lower_case_name = LCASE(name)");
+                    }
+
+                    LOGGER.info("Updated arbitrary resources with lower case names for indexing purposes");
+
+                    String populateSql = "UPDATE ArbitraryResourcesCache SET latest_signature = ? WHERE lower_case_name = ? AND service = ? AND identifier = ?";
                     PreparedStatement preparedStatement = connection.prepareStatement(populateSql);
 
                     // preserve the auto commit enabling, so we can return to
@@ -159,7 +171,7 @@ public class ArbitraryDataCacheManager extends Thread {
                         preparedStatement.setBytes(1, entry.getValue());
 
                         ArbitraryTransactionDataHashWrapper wrapper = entry.getKey();
-                        preparedStatement.setString(2, wrapper.getName());
+                        preparedStatement.setString(2, wrapper.getName() == null ? null : wrapper.getName().toLowerCase(Locale.ROOT));
                         preparedStatement.setInt(3, entry.getKey().getService());
 
                         String identifier = entry.getKey().getIdentifier();
@@ -174,12 +186,6 @@ public class ArbitraryDataCacheManager extends Thread {
                         preparedStatement.executeBatch();
 
                     LOGGER.info("Updated arbitrary resources with latest signatures");
-
-                    try (Statement stmt = connection.createStatement()) {
-                        stmt.execute("UPDATE ArbitraryResourcesCache SET lower_case_name = LCASE(name)");
-                    }
-
-                    LOGGER.info("Updated arbitrary resources with lower case names for indexing purposes");
 
                     // update latest signature populated flag to database info
                     String updateFlagSql = "UPDATE DatabaseInfo SET latest_signature_populated = 1";
@@ -486,6 +492,15 @@ public class ArbitraryDataCacheManager extends Thread {
             return false;
         }
 
+        // Resolve the resource's canonical name so writes on a case-changed rename address the row
+        // that actually exists in ArbitraryResourcesCache.
+        ArbitraryResourceData existingResource = repository.getArbitraryRepository()
+                .getArbitraryResource(service, name, identifier);
+        if (existingResource != null) {
+            name = existingResource.name;
+            identifier = existingResource.identifier;
+        }
+
         // Re-run the standard write path for the latest transaction. It resolves the resource's
         // creation/update times and size, and writes the metadata row when the file is local.
         ArbitraryTransaction arbitraryTransaction =
@@ -494,12 +509,8 @@ public class ArbitraryDataCacheManager extends Thread {
                 repository, new HashSet<>(0), new HashMap<>(0));
 
         if (latestTransactionData.getMetadataHash() == null) {
-            // The latest transaction is authoritative, and it advertises no metadata. Any row left
-            // from an earlier version is now wrong - delete it. The write path above never writes
-            // one in this case, but it also never removes a pre-existing one.
-            ArbitraryResourceMetadata staleMetadata = new ArbitraryResourceMetadata();
-            staleMetadata.setArbitraryResourceData(new ArbitraryResourceData(service, name, identifier));
-            repository.getArbitraryRepository().delete(staleMetadata);
+            // The write path above deletes any stale metadata row when the latest transaction
+            // advertises no metadata. Log the withdrawal here for operators.
             LOGGER.info("Resync cleared withdrawn metadata for {}/{}/{}", name, service.value, identifier);
         }
 
@@ -733,7 +744,7 @@ public class ArbitraryDataCacheManager extends Thread {
                         arbitraryTransaction.updateArbitraryResourceCacheIncludingMetadata(repository, latestTransactionsWrapped, resourceByWrapper);
                     }
                     repository.saveChanges();
-                } catch (DataException e) {
+                } catch (DataException | RuntimeException e) {
                     repository.discardChanges();
 
                     LOGGER.error(e.getMessage(), e);

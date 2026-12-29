@@ -54,7 +54,7 @@ public class HSQLDBUpdateGroupTransactionRepository extends HSQLDBTransactionRep
 				.bind("new_min_block_delay", updateGroupTransactionData.getNewMinimumBlockDelay())
 				.bind("new_max_block_delay", updateGroupTransactionData.getNewMaximumBlockDelay())
 				.bind("group_reference", updateGroupTransactionData.getGroupReference())
-				.bind("new_join_fee", updateGroupTransactionData.getNewJoinFee());
+				.bind("new_join_fee", updateGroupTransactionData.getNewJoinFee() == null ? 0L : updateGroupTransactionData.getNewJoinFee());
 
 		try {
 			saveHelper.execute(this.repository);

@@ -3,6 +3,7 @@ package org.qortal.transaction;
 import com.google.common.base.Utf8;
 import org.qortal.account.Account;
 import org.qortal.asset.Asset;
+import org.qortal.block.BlockChain;
 import org.qortal.crypto.Crypto;
 import org.qortal.data.group.GroupData;
 import org.qortal.data.transaction.TransactionData;
@@ -66,9 +67,23 @@ public class UpdateGroupTransaction extends Transaction {
 		if (this.updateGroupTransactionData.getNewMaximumBlockDelay() < this.updateGroupTransactionData.getNewMinimumBlockDelay())
 			return ValidationResult.INVALID_GROUP_BLOCK_DELAY;
 
-		// Check new join fee is not negative
-		if (this.updateGroupTransactionData.getNewJoinFee() < 0)
-			return ValidationResult.INVALID_GROUP_JOIN_FEE;
+		// Check new join fee is present and within bounds.
+		// This rejects JSON requests that omit newJoinFee instead of silently clearing a fee
+		// once the field is part of the wire format. Historical transactions omit it and parse as 0.
+		Long newJoinFee = this.updateGroupTransactionData.getNewJoinFee();
+		boolean joinFeeWireFormat = this.updateGroupTransactionData.getTimestamp() >= BlockChain.getInstance().getGroupFeeTimestamp();
+		if (newJoinFee == null) {
+			if (joinFeeWireFormat)
+				return ValidationResult.INVALID_GROUP_JOIN_FEE;
+		} else {
+			if (newJoinFee < 0 || newJoinFee > Asset.MAX_QUANTITY)
+				return ValidationResult.INVALID_GROUP_JOIN_FEE;
+
+			// The field is not serialized before the wire-format trigger, so a non-zero
+			// value would diverge between the local transaction and the bytes seen by peers.
+			if (!joinFeeWireFormat && newJoinFee != 0)
+				return ValidationResult.INVALID_GROUP_JOIN_FEE;
+		}
 
 		// Check new description size bounds
 		int newDescriptionLength = Utf8.encodedLength(this.updateGroupTransactionData.getNewDescription());

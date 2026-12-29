@@ -86,13 +86,28 @@ public class GroupKickTransaction extends Transaction {
 
 		int blockchainHeight = this.repository.getBlockRepository().getBlockchainHeight();
 
-		// Before adminCanKickBan trigger: only the group owner can kick members (old behavior)
+		// Before adminCanKickBanHeight trigger: only the group owner can kick members (old behavior),
+		// except null-owned groups which require group approval.
 		if (blockchainHeight < BlockChain.getInstance().getAdminCanKickBanHeight()) {
-			// Can't kick if not group's current owner
-			if (!admin.getAddress().equals(groupData.getOwner()))
-				return ValidationResult.INVALID_GROUP_OWNER;
+			if (blockchainHeight < BlockChain.getInstance().getNullGroupMembershipHeight()) {
+				// Can't kick if not group's current owner
+				if (!admin.getAddress().equals(groupData.getOwner()))
+					return ValidationResult.INVALID_GROUP_OWNER;
+			} else {
+				String groupOwner = this.repository.getGroupRepository().getOwner(groupId);
+				boolean groupOwnedByNullAccount = Objects.equals(groupOwner, Group.NULL_OWNER_ADDRESS);
+
+				if (groupOwnedByNullAccount) {
+					// Require approval if transaction relates to a group owned by the null account
+					if (!this.needsGroupApproval())
+						return ValidationResult.GROUP_APPROVAL_REQUIRED;
+				} else if (!admin.getAddress().equals(groupData.getOwner())) {
+					// Can't kick if not group's current owner
+					return ValidationResult.INVALID_GROUP_OWNER;
+				}
+			}
 		}
-		// At/after adminCanKickBan trigger: any admin can kick regular members
+		// At/after adminCanKickBanHeight trigger: any admin can kick regular members
 		else {
 			// Null-ownership groups only exist after nullGroupMembershipHeight trigger.
 			// For those decentralized groups, kick operations require group approval.

@@ -129,7 +129,7 @@ public class UpdateGroupTransactionTransformer extends TransactionTransformer {
 			bytes.write(Ints.toByteArray(updateGroupTransactionData.getNewMaximumBlockDelay()));
 
 			if (updateGroupTransactionData.getTimestamp() >= BlockChain.getInstance().getGroupFeeTimestamp())
-				bytes.write(Longs.toByteArray(updateGroupTransactionData.getNewJoinFee()));
+				bytes.write(Longs.toByteArray(updateGroupTransactionData.getNewJoinFee() == null ? 0L : updateGroupTransactionData.getNewJoinFee()));
 
 			bytes.write(Longs.toByteArray(updateGroupTransactionData.getFee()));
 

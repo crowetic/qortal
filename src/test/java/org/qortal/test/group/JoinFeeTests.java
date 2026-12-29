@@ -10,6 +10,7 @@ import org.qortal.block.BlockChain;
 import org.qortal.data.group.GroupData;
 import org.qortal.data.transaction.CreateGroupTransactionData;
 import org.qortal.data.transaction.GroupInviteTransactionData;
+import org.qortal.data.transaction.GroupKickTransactionData;
 import org.qortal.data.transaction.JoinGroupTransactionData;
 import org.qortal.data.transaction.LeaveGroupTransactionData;
 import org.qortal.data.transaction.UpdateGroupTransactionData;
@@ -21,6 +22,7 @@ import org.qortal.test.common.BlockUtils;
 import org.qortal.test.common.Common;
 import org.qortal.test.common.TransactionUtils;
 import org.qortal.test.common.transaction.TestTransaction;
+import org.qortal.transaction.Transaction;
 import org.qortal.transaction.Transaction.ValidationResult;
 
 import static org.junit.Assert.*;
@@ -34,11 +36,14 @@ import static org.junit.Assert.*;
  */
 public class JoinFeeTests extends Common {
 
-	private static final int GROUP_FEE_HEIGHT = BlockChain.getInstance().getGroupFeeHeight();
+	private int GROUP_FEE_HEIGHT;
 
 	@Before
 	public void beforeTest() throws DataException {
 		Common.useDefaultSettings();
+		// Read after settings are loaded: test classes that use a different blockchain
+		// config (such as the wire-format tests) can otherwise leave stale static values.
+		GROUP_FEE_HEIGHT = BlockChain.getInstance().getGroupFeeHeight();
 	}
 
 	@After
@@ -52,7 +57,7 @@ public class JoinFeeTests extends Common {
 	}
 
 	/** Advance to at/after the join fee trigger height. */
-	private static void reachGroupFeeHeight(Repository repository) throws DataException {
+	private void reachGroupFeeHeight(Repository repository) throws DataException {
 		while (repository.getBlockRepository().getBlockchainHeight() < GROUP_FEE_HEIGHT)
 			mintBlock(repository);
 	}
@@ -187,7 +192,7 @@ public class JoinFeeTests extends Common {
 			long ownerBefore = chloe.getConfirmedBalance(Asset.QORT);
 			long joinerBefore = bob.getConfirmedBalance(Asset.QORT);
 
-			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId);
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
 			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
 			assertEquals("Join should be valid after the trigger", ValidationResult.OK, result);
 			mintBlock(repository);
@@ -212,7 +217,7 @@ public class JoinFeeTests extends Common {
 
 			assertTrue("Joiner should have insufficient balance", bob.getConfirmedBalance(Asset.QORT) < hugeFee);
 
-			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId);
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, hugeFee);
 			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
 			assertEquals("Join should fail on insufficient balance", ValidationResult.NO_BALANCE, result);
 			assertFalse("Joiner should not be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
@@ -272,7 +277,7 @@ public class JoinFeeTests extends Common {
 			long ownerBefore = chloe.getConfirmedBalance(Asset.QORT);
 			long joinerBefore = bob.getConfirmedBalance(Asset.QORT);
 
-			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId);
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
 			result = TransactionUtils.signAndImport(repository, join, bob);
 			assertEquals("Accepting an invite should be valid after the trigger", ValidationResult.OK, result);
 			mintBlock(repository);
@@ -392,7 +397,7 @@ public class JoinFeeTests extends Common {
 			long ownerBefore = chloe.getConfirmedBalance(Asset.QORT);
 			long joinerBefore = bob.getConfirmedBalance(Asset.QORT);
 
-			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId);
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
 			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
 			assertEquals("Join request should be valid", ValidationResult.OK, result);
 			mintBlock(repository);
@@ -422,7 +427,7 @@ public class JoinFeeTests extends Common {
 			TransactionUtils.signAndMint(repository, create, chloe);
 			int groupId = repository.getGroupRepository().fromGroupName("test-group-closed-invite-fee").getGroupId();
 
-			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId);
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
 			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
 			assertEquals("Join request should be valid", ValidationResult.OK, result);
 			mintBlock(repository);
@@ -464,7 +469,7 @@ public class JoinFeeTests extends Common {
 			long ownerBefore = chloe.getConfirmedBalance(Asset.QORT);
 			long joinerBefore = bob.getConfirmedBalance(Asset.QORT);
 
-			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId);
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
 			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
 			assertEquals("Join request should be valid", ValidationResult.OK, result);
 			mintBlock(repository);
@@ -499,7 +504,7 @@ public class JoinFeeTests extends Common {
 			int groupId = createGroup(repository, chloe, "test-group-leave-no-refund", 500L);
 
 			// Bob joins and pays the join fee.
-			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId);
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
 			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
 			assertEquals("Join should be valid after the trigger", ValidationResult.OK, result);
 			mintBlock(repository);
@@ -520,6 +525,178 @@ public class JoinFeeTests extends Common {
 					leaverBefore - leave.getFee(), bob.getConfirmedBalance(Asset.QORT));
 			assertEquals("Owner must keep the join fee",
 					ownerBefore, chloe.getConfirmedBalance(Asset.QORT));
+		}
+	}
+
+	/**
+		* A join transaction signed before the owner raises the fee must not be processable
+		* afterwards: the signed fee is what the joiner agreed to, and it no longer matches.
+		*/
+	// 19
+	@Test
+	public void testStaleSignedJoinFeeRejectedAfterOwnerRaisesFee() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+
+			reachGroupFeeHeight(repository);
+			int groupId = createGroup(repository, chloe, "test-group-stale-fee", 500L);
+
+			// Bob signs a join for 500 before the owner changes the fee, but does not submit it yet.
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
+			Transaction.fromData(repository, join).sign(bob);
+
+			UpdateGroupTransactionData update = buildUpdateGroup(chloe, groupId, "raised fee", 700L);
+			ValidationResult updateResult = TransactionUtils.signAndImport(repository, update, chloe);
+			assertEquals("Owner update should be valid", ValidationResult.OK, updateResult);
+			mintBlock(repository);
+			assertEquals("Group fee should be raised", 700L, repository.getGroupRepository().fromGroupId(groupId).getJoinFee());
+
+			ValidationResult joinResult = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Stale signed join fee must be rejected", ValidationResult.INVALID_GROUP_JOIN_FEE, joinResult);
+			assertFalse("Joiner must not be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+		}
+	}
+
+	/**
+		* An API request that omits newJoinFee must not silently clear an existing fee once the
+		* field is part of the signed transaction wire format.
+		*/
+	// 20
+	@Test
+	public void testUpdateWithMissingNewJoinFeeRejected() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+			int groupId = createGroup(repository, alice, "test-group-missing-fee", 100L);
+
+			UpdateGroupTransactionData update = buildUpdateGroup(alice, groupId, "missing fee", 0L);
+			update.setNewJoinFee(null);
+			ValidationResult result = TransactionUtils.signAndImport(repository, update, alice);
+
+			assertEquals("Missing newJoinFee must be rejected", ValidationResult.INVALID_GROUP_JOIN_FEE, result);
+			assertEquals("Existing join fee must be preserved", 100L, repository.getGroupRepository().fromGroupId(groupId).getJoinFee());
+		}
+	}
+
+	/**
+		* Join fees above Asset.MAX_QUANTITY must be rejected on create, update and join.
+		*/
+	// 21
+	@Test
+	public void testJoinFeeAboveMaximumRejected() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+			long aboveMax = Asset.MAX_QUANTITY + 1;
+
+			CreateGroupTransactionData create = buildCreateGroup(alice, "test-group-over-max-create", true, aboveMax);
+			assertEquals("Over-max create join fee must be rejected",
+					ValidationResult.INVALID_GROUP_JOIN_FEE, TransactionUtils.signAndImport(repository, create, alice));
+
+			int groupId = createGroup(repository, alice, "test-group-over-max", 0L);
+
+			UpdateGroupTransactionData update = buildUpdateGroup(alice, groupId, "over max", aboveMax);
+			assertEquals("Over-max update join fee must be rejected",
+					ValidationResult.INVALID_GROUP_JOIN_FEE, TransactionUtils.signAndImport(repository, update, alice));
+
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, aboveMax);
+			assertEquals("Over-max signed join fee must be rejected",
+					ValidationResult.INVALID_GROUP_JOIN_FEE, TransactionUtils.signAndImport(repository, join, bob));
+		}
+	}
+
+	/**
+		* A non-zero signed join fee must be rejected before the feature height trigger.
+		*/
+	// 22
+	@Test
+	public void testNonZeroJoinFeeRejectedBeforeHeightTrigger() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+
+			assertTrue("Chain should start below the height trigger", repository.getBlockRepository().getBlockchainHeight() < GROUP_FEE_HEIGHT);
+			int groupId = createGroup(repository, chloe, "test-group-join-early-fee", 500L);
+			assertTrue("Group creation must still be below the height trigger",
+					repository.getBlockRepository().getBlockchainHeight() + 1 < GROUP_FEE_HEIGHT);
+
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
+			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Non-zero join fee must be rejected before the height trigger",
+					ValidationResult.INVALID_GROUP_JOIN_FEE, result);
+			assertFalse("Joiner must not be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+		}
+	}
+
+	/**
+		* Orphaning a block that confirmed an open-group paid membership must return the exact
+		* signed join fee to the joiner and take it back from the owner.
+		*/
+	// 23
+	@Test
+	public void testOrphaningPaidMembershipReversesJoinFee() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+
+			reachGroupFeeHeight(repository);
+			int groupId = createGroup(repository, chloe, "test-group-open-orphan", 500L);
+
+			long ownerBefore = chloe.getConfirmedBalance(Asset.QORT);
+			long joinerBefore = bob.getConfirmedBalance(Asset.QORT);
+
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
+			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Join should be valid", ValidationResult.OK, result);
+			mintBlock(repository);
+			assertTrue("Joiner should be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+			assertEquals("Owner should receive the join fee", ownerBefore + 500L, chloe.getConfirmedBalance(Asset.QORT));
+
+			BlockUtils.orphanLastBlock(repository);
+
+			assertFalse("Orphaning should remove membership", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+			assertEquals("Orphaning must return the join fee to the joiner", joinerBefore, bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Orphaning must take the join fee back from the owner", ownerBefore, chloe.getConfirmedBalance(Asset.QORT));
+		}
+	}
+
+	/**
+		* Denying a pending join request on a closed group (via kick) does not refund the join fee:
+		* the fee is paid up-front for join requests and is intentionally non-refundable on refusal.
+		*/
+	// 24
+	@Test
+	public void testDeniedClosedGroupJoinRequestKeepsJoinFee() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+
+			reachGroupFeeHeight(repository);
+			CreateGroupTransactionData create = buildCreateGroup(chloe, "test-group-closed-deny-fee", false, 500L);
+			TransactionUtils.signAndMint(repository, create, chloe);
+			int groupId = repository.getGroupRepository().fromGroupName("test-group-closed-deny-fee").getGroupId();
+
+			long ownerBefore = chloe.getConfirmedBalance(Asset.QORT);
+			long joinerBefore = bob.getConfirmedBalance(Asset.QORT);
+
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
+			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Join request should be valid", ValidationResult.OK, result);
+			mintBlock(repository);
+			assertTrue("Join request should exist", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+
+			GroupKickTransactionData kick = new GroupKickTransactionData(
+					TestTransaction.generateBase(chloe), groupId, bob.getAddress(), "denied");
+			result = TransactionUtils.signAndImport(repository, kick, chloe);
+			assertEquals("Owner should be able to deny the join request", ValidationResult.OK, result);
+			mintBlock(repository);
+
+			assertFalse("Join request should be removed", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+			assertFalse("Joiner must not be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+			assertEquals("Denied join request must not refund the join fee to the joiner",
+					joinerBefore - 500L - join.getFee(), bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Owner must keep the join fee but pay the kick transaction fee",
+					ownerBefore + 500L - kick.getFee(), chloe.getConfirmedBalance(Asset.QORT));
 		}
 	}
 }

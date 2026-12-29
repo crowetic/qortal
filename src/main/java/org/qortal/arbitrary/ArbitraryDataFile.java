@@ -1017,7 +1017,9 @@ public class ArbitraryDataFile {
         try {
             this.metadata.read();
 
-        } catch (DataException | IOException e) {
+        } catch (DataException | IOException | RuntimeException e) {
+            // Malformed metadata can throw a RuntimeException (for example NumberFormatException
+            // from an invalid Base58 chunk hash), so normalise every parse failure to DataException.
             throw new DataException(e);
         }
     }
@@ -1115,8 +1117,18 @@ public class ArbitraryDataFile {
         }
         this.metadataFile = ArbitraryDataFile.fromHash(hash, this.signature);
         if (metadataFile.exists()) {
-            this.setMetadata(new ArbitraryDataTransactionMetadata(this.metadataFile.getFilePath()));
-            this.addChunkHashes(this.metadata.getChunks());
+            try {
+                this.setMetadata(new ArbitraryDataTransactionMetadata(this.metadataFile.getFilePath()));
+                this.chunks.clear();
+                this.addChunkHashes(this.metadata.getChunks());
+            } catch (DataException | RuntimeException e) {
+                // The metadata hash is still valid transaction data, but a damaged local metadata
+                // file must not make the whole transaction data object unloadable. Treat it as
+                // unreadable metadata and let callers see no local chunks; fetchMetadata() deletes
+                // the damaged file when it next encounters it.
+                this.metadata = null;
+                this.chunks.clear();
+            }
         }
     }
 

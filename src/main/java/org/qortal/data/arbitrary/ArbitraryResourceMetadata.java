@@ -53,7 +53,15 @@ public class ArbitraryResourceMetadata {
             files = transactionMetadata.getFiles();
         }
 
-        if (title == null && description == null && tags == null && category == null && files == null && mimeType == null) {
+        // Unlike hasMetadata(), this API-facing helper also considers file lists and MIME type:
+        // a resource with only those fields still has metadata to return to clients.
+        boolean hasAnyMetadata = (title != null && !title.isEmpty())
+                || (description != null && !description.isEmpty())
+                || (tags != null && !tags.isEmpty())
+                || category != null
+                || (files != null && !files.isEmpty())
+                || (mimeType != null && !mimeType.isEmpty());
+        if (!hasAnyMetadata) {
             return null;
         }
 
@@ -101,8 +109,17 @@ public class ArbitraryResourceMetadata {
         return this.category;
     }
 
+    /**
+     * Whether this metadata has any field that the metadata cache can store and search.
+     * <p>
+     * The cache table only holds title, description, category and tags; file lists and MIME type
+     * are transaction metadata fields that are never persisted in {@code ArbitraryMetadataCache}.
+     */
     public boolean hasMetadata() {
-        return title != null || description != null || tags != null || category != null || files != null || mimeType != null;
+        return (title != null && !title.isEmpty())
+                || (description != null && !description.isEmpty())
+                || (tags != null && !tags.isEmpty())
+                || category != null;
     }
 
     public void setArbitraryResourceData(ArbitraryResourceData arbitraryResourceData) {

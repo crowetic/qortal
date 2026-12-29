@@ -9,6 +9,7 @@ import javax.xml.bind.Unmarshaller;
 import javax.xml.bind.annotation.XmlAccessType;
 import javax.xml.bind.annotation.XmlAccessorType;
 import javax.xml.bind.annotation.XmlTransient;
+import javax.xml.bind.annotation.adapters.XmlJavaTypeAdapter;
 
 // All properties to be converted to JSON via JAXB
 @XmlAccessorType(XmlAccessType.FIELD)
@@ -59,8 +60,9 @@ public class UpdateGroupTransactionData extends TransactionData {
 	@Schema(description = "new maximum block delay before which transaction approval must be reached")
 	private int newMaximumBlockDelay;
 
-	@Schema(description = "new fee required to join the group", example = "0")
-	private long newJoinFee;
+	@Schema(description = "new fee required to join the group; required in JSON so an omitted field cannot silently clear an existing fee. The fee is stored on the group and encoded in the signed transaction's wire layout after the join-fee trigger.", example = "0", required = true)
+	@XmlJavaTypeAdapter(value = org.qortal.api.AmountTypeAdapter.class)
+	private Long newJoinFee;
 
 	/** Reference to CREATE_GROUP or UPDATE_GROUP transaction, used to rebuild group during orphaning. */
 	// For internal use when orphaning
@@ -147,11 +149,11 @@ public class UpdateGroupTransactionData extends TransactionData {
 		return this.newMaximumBlockDelay;
 	}
 
-	public long getNewJoinFee() {
+	public Long getNewJoinFee() {
 		return this.newJoinFee;
 	}
 
-	public void setNewJoinFee(long newJoinFee) {
+	public void setNewJoinFee(Long newJoinFee) {
 		this.newJoinFee = newJoinFee;
 	}
 

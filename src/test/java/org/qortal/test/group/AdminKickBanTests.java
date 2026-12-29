@@ -21,9 +21,9 @@ import org.qortal.transaction.Transaction.ValidationResult;
 import static org.junit.Assert.*;
 
 /**
- * Tests for the adminCanKickBan feature trigger.
+ * Tests for the adminCanKickBanHeight feature trigger.
  *
- * Before the adminCanKickBan trigger height, only the group owner can kick/ban members.
+ * Before the adminCanKickBanHeight trigger height, only the group owner can kick/ban members.
  * After the trigger, any admin can kick/ban regular members (but not other admins or the owner).
  *
  * This test class covers:
@@ -36,8 +36,7 @@ import static org.junit.Assert.*;
  */
 public class AdminKickBanTests extends Common {
 
-	private static final int ADMIN_CAN_KICK_BAN_HEIGHT = BlockChain.getInstance().getAdminCanKickBanHeight();
-	private static final int NULL_GROUP_MEMBERSHIP_HEIGHT = BlockChain.getInstance().getNullGroupMembershipHeight();
+	private int ADMIN_CAN_KICK_BAN_HEIGHT;
 
 	public static final String ALICE = "alice";
 	public static final String BOB = "bob";
@@ -47,6 +46,9 @@ public class AdminKickBanTests extends Common {
 	@Before
 	public void beforeTest() throws DataException {
 		Common.useDefaultSettings();
+		// Read after settings are loaded: test classes that use a different blockchain
+		// config (such as the wire-format tests) can otherwise leave stale static values.
+		ADMIN_CAN_KICK_BAN_HEIGHT = BlockChain.getInstance().getAdminCanKickBanHeight();
 	}
 
 	@After
@@ -56,12 +58,12 @@ public class AdminKickBanTests extends Common {
 
 	/**
 	 * Test 6.5: Non-owner admin can kick a regular member after trigger.
-	 * After adminCanKickBan height, a non-owner admin should be able to kick regular members.
+	 * After adminCanKickBanHeight height, a non-owner admin should be able to kick regular members.
 	 */
 	@Test
 	public void testNonOwnerAdminCanKickMemberAfterTrigger() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			// Mint blocks to reach adminCanKickBan height
+			// Mint blocks to reach adminCanKickBanHeight height
 			Block block = BlockUtils.mintBlocks(repository, ADMIN_CAN_KICK_BAN_HEIGHT);
 			assertEquals(ADMIN_CAN_KICK_BAN_HEIGHT + 1, block.getBlockData().getHeight().intValue());
 
@@ -103,12 +105,12 @@ public class AdminKickBanTests extends Common {
 
 	/**
 	 * Test 6.6: Non-owner admin can ban a regular member after trigger.
-	 * After adminCanKickBan height, a non-owner admin should be able to ban regular members.
+	 * After adminCanKickBanHeight height, a non-owner admin should be able to ban regular members.
 	 */
 	@Test
 	public void testNonOwnerAdminCanBanMemberAfterTrigger() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			// Mint blocks to reach adminCanKickBan height
+			// Mint blocks to reach adminCanKickBanHeight height
 			Block block = BlockUtils.mintBlocks(repository, ADMIN_CAN_KICK_BAN_HEIGHT);
 			assertEquals(ADMIN_CAN_KICK_BAN_HEIGHT + 1, block.getBlockData().getHeight().intValue());
 
@@ -155,7 +157,7 @@ public class AdminKickBanTests extends Common {
 	@Test
 	public void testOwnerCannotBeKickedOrBanned() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			// Mint blocks to reach adminCanKickBan height
+			// Mint blocks to reach adminCanKickBanHeight height
 			Block block = BlockUtils.mintBlocks(repository, ADMIN_CAN_KICK_BAN_HEIGHT);
 			assertEquals(ADMIN_CAN_KICK_BAN_HEIGHT + 1, block.getBlockData().getHeight().intValue());
 
@@ -192,7 +194,7 @@ public class AdminKickBanTests extends Common {
 	@Test
 	public void testNonOwnerAdminCannotKickOrBanAnotherAdmin() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			// Mint blocks to reach adminCanKickBan height
+			// Mint blocks to reach adminCanKickBanHeight height
 			Block block = BlockUtils.mintBlocks(repository, ADMIN_CAN_KICK_BAN_HEIGHT);
 			assertEquals(ADMIN_CAN_KICK_BAN_HEIGHT + 1, block.getBlockData().getHeight().intValue());
 
@@ -239,7 +241,7 @@ public class AdminKickBanTests extends Common {
 	@Test
 	public void testOwnerCanKickOrBanAdmin() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			// Mint blocks to reach adminCanKickBan height
+			// Mint blocks to reach adminCanKickBanHeight height
 			Block block = BlockUtils.mintBlocks(repository, ADMIN_CAN_KICK_BAN_HEIGHT);
 			assertEquals(ADMIN_CAN_KICK_BAN_HEIGHT + 1, block.getBlockData().getHeight().intValue());
 
@@ -287,24 +289,24 @@ public class AdminKickBanTests extends Common {
 	 * Test 6.10: Null-ownership group kick/ban requires group approval.
 	 * For decentralized groups (owned by null account), kick/ban operations need group approval.
 	 *
-	 * Note: This test is covered by existing group approval tests. The adminCanKickBan feature
+	 * Note: This test is covered by existing group approval tests. The adminCanKickBanHeight feature
 	 * primarily affects regular groups where non-owner admins can now kick/ban regular members.
 	 * Null-owned groups already require group approval for all admin operations, which is
-	 * a separate feature from adminCanKickBan.
+	 * a separate feature from adminCanKickBanHeight.
 	 */
 	// Test removed - null-owned group approval is tested elsewhere
 
 	/**
 	 * Test 6.11: Pre-trigger, non-owner admin kick/ban is rejected with INVALID_GROUP_OWNER.
-	 * Before adminCanKickBan height, only the group owner can kick/ban members.
+	 * Before adminCanKickBanHeight height, only the group owner can kick/ban members.
 	 */
 	@Test
 	public void testPreTriggerNonOwnerAdminKickBanRejected() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			// We need to test at a height BEFORE adminCanKickBan
-			// The test chain starts at height 1, so we test at height 1 (before trigger at height 20)
+			// We need to test at a height BEFORE adminCanKickBanHeight
+			// The test chain starts at height 1, which is before the configured trigger.
 			int currentHeight = repository.getBlockRepository().getBlockchainHeight();
-			assertTrue("Test chain should start before adminCanKickBan height",
+			assertTrue("Test chain should start before adminCanKickBanHeight height",
 				currentHeight < ADMIN_CAN_KICK_BAN_HEIGHT);
 
 			// Create accounts
@@ -344,14 +346,14 @@ assertTrue(isMember(repository, chloe.getAddress(), groupId));
 
 /**
 * Test 7.1: Pre-trigger, non-owner admin unban is rejected with INVALID_GROUP_OWNER.
-* Before adminCanKickBan height, only the group owner can unban members.
+* Before adminCanKickBanHeight height, only the group owner can unban members.
 */
 @Test
 public void testPreTriggerNonOwnerAdminUnbanRejected() throws DataException {
 	try (final Repository repository = RepositoryManager.getRepository()) {
-		// We need to test at a height BEFORE adminCanKickBan
+		// We need to test at a height BEFORE adminCanKickBanHeight
 		int currentHeight = repository.getBlockRepository().getBlockchainHeight();
-		assertTrue("Test chain should start before adminCanKickBan height",
+		assertTrue("Test chain should start before adminCanKickBanHeight height",
 			currentHeight < ADMIN_CAN_KICK_BAN_HEIGHT);
 
 		// Create accounts
@@ -388,13 +390,13 @@ public void testPreTriggerNonOwnerAdminUnbanRejected() throws DataException {
 }
 
 /**
-* Test 7.2: Non-owner admin can unban regular members after adminCanKickBan trigger.
-* After adminCanKickBan height, a non-owner admin should be able to unban regular members.
+* Test 7.2: Non-owner admin can unban regular members after adminCanKickBanHeight trigger.
+* After adminCanKickBanHeight height, a non-owner admin should be able to unban regular members.
 */
 @Test
 public void testNonOwnerAdminCanUnbanMemberAfterTrigger() throws DataException {
 	try (final Repository repository = RepositoryManager.getRepository()) {
-		// Mint blocks to reach adminCanKickBan height
+		// Mint blocks to reach adminCanKickBanHeight height
 		Block block = BlockUtils.mintBlocks(repository, ADMIN_CAN_KICK_BAN_HEIGHT);
 		assertEquals(ADMIN_CAN_KICK_BAN_HEIGHT + 1, block.getBlockData().getHeight().intValue());
 
@@ -434,7 +436,7 @@ public void testNonOwnerAdminCanUnbanMemberAfterTrigger() throws DataException {
 
 /**
 * Test 7.3: Non-owner admin can unban someone the owner banned (after trigger).
-* After adminCanKickBan height, admins can unban anyone except the owner.
+* After adminCanKickBanHeight height, admins can unban anyone except the owner.
 * Note: Admin-to-admin protection is enforced at BAN time, not UNBAN time.
 * When an admin is banned, they lose admin status. The ban decision can be reversed
 * by any admin after the trigger.
@@ -442,7 +444,7 @@ public void testNonOwnerAdminCanUnbanMemberAfterTrigger() throws DataException {
 @Test
 public void testNonOwnerAdminCanUnbanBannedMemberAfterTrigger() throws DataException {
 	try (final Repository repository = RepositoryManager.getRepository()) {
-		// Mint blocks to reach adminCanKickBan height
+		// Mint blocks to reach adminCanKickBanHeight height
 		Block block = BlockUtils.mintBlocks(repository, ADMIN_CAN_KICK_BAN_HEIGHT);
 		assertEquals(ADMIN_CAN_KICK_BAN_HEIGHT + 1, block.getBlockData().getHeight().intValue());
 
@@ -489,7 +491,7 @@ public void testNonOwnerAdminCanUnbanBannedMemberAfterTrigger() throws DataExcep
 @Test
 public void testOwnerCanUnbanAnyone() throws DataException {
 	try (final Repository repository = RepositoryManager.getRepository()) {
-		// Mint blocks to reach adminCanKickBan height
+		// Mint blocks to reach adminCanKickBanHeight height
 		Block block = BlockUtils.mintBlocks(repository, ADMIN_CAN_KICK_BAN_HEIGHT);
 		assertEquals(ADMIN_CAN_KICK_BAN_HEIGHT + 1, block.getBlockData().getHeight().intValue());
 

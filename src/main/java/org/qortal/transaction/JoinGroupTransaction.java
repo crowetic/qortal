@@ -62,22 +62,40 @@ public class JoinGroupTransaction extends Transaction {
 		if (this.repository.getGroupRepository().joinRequestExists(groupId, joiner.getAddress()))
 			return ValidationResult.JOIN_REQUEST_EXISTS;
 
-		// Check joiner has enough funds
-		if (joiner.getConfirmedBalance(Asset.QORT) < this.joinGroupTransactionData.getFee())
+		// The join fee is part of the signed transaction, so the joiner's accepted fee
+		// can never be increased by a concurrent UPDATE_GROUP.
+		long joinFee = this.joinGroupTransactionData.getJoinFee();
+		if (joinFee < 0 || joinFee > Asset.MAX_QUANTITY)
+			return ValidationResult.INVALID_GROUP_JOIN_FEE;
+
+		// Before the wire-format trigger the fee is not serialized, so only zero is valid.
+		if (joinFee != 0 && this.joinGroupTransactionData.getTimestamp() < BlockChain.getInstance().getGroupFeeTimestamp())
+			return ValidationResult.INVALID_GROUP_JOIN_FEE;
+
+		long fee = this.joinGroupTransactionData.getFee();
+		long joinerBalance = joiner.getConfirmedBalance(Asset.QORT);
+
+		// Check joiner has enough funds for the transaction fee
+		if (joinerBalance < fee)
 			return ValidationResult.NO_BALANCE;
 
-		// Check for join fee if feature trigger is active
 		// Use current height + 1 since this transaction will be in the next block
 		int currentHeight = this.repository.getBlockRepository().getBlockchainHeight();
 		int nextHeight = currentHeight + 1;
 		if (nextHeight >= BlockChain.getInstance().getGroupFeeHeight()) {
 			GroupData groupData = this.repository.getGroupRepository().fromGroupId(groupId);
-			if (groupData != null && groupData.getJoinFee() > 0) {
-				// Check joiner has enough funds to pay join fee
-				long totalRequired = this.joinGroupTransactionData.getFee() + groupData.getJoinFee();
-				if (joiner.getConfirmedBalance(Asset.QORT) < totalRequired)
-					return ValidationResult.NO_BALANCE;
-			}
+
+			// The signed join fee must exactly match the group's current join fee
+			if (joinFee != groupData.getJoinFee())
+				return ValidationResult.INVALID_GROUP_JOIN_FEE;
+
+			// Balance already covers the transaction fee, so check the join fee separately
+			// to avoid overflowing when summing both amounts.
+			if (joinFee > 0 && joinerBalance - fee < joinFee)
+				return ValidationResult.NO_BALANCE;
+		} else if (joinFee != 0) {
+			// Before the feature trigger, join fees must not be charged or accepted
+			return ValidationResult.INVALID_GROUP_JOIN_FEE;
 		}
 
 		return ValidationResult.OK;

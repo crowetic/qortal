@@ -8,6 +8,7 @@ import javax.xml.bind.Unmarshaller;
 import javax.xml.bind.annotation.XmlAccessType;
 import javax.xml.bind.annotation.XmlAccessorType;
 import javax.xml.bind.annotation.XmlTransient;
+import javax.xml.bind.annotation.adapters.XmlJavaTypeAdapter;
 
 // All properties to be converted to JSON via JAXB
 @XmlAccessorType(XmlAccessType.FIELD)
@@ -21,7 +22,8 @@ public class JoinGroupTransactionData extends TransactionData {
 	private byte[] joinerPublicKey;
 	@Schema(description = "which group to join", example = "my-group")
 	private int groupId;
-	@Schema(description = "join fee paid when joining the group", example = "0")
+	@Schema(description = "join fee accepted and paid when joining the group; must equal the group's current join fee when join fees are active. For closed groups the fee is paid up-front when the join request is submitted and is non-refundable if the request is rejected.", example = "0")
+	@XmlJavaTypeAdapter(value = org.qortal.api.AmountTypeAdapter.class)
 	private long joinFee;
 	/** Reference to GROUP_INVITE transaction, used to rebuild invite during orphaning. */
 	// No need to ever expose this via API

@@ -106,10 +106,11 @@ public interface ArbitraryRepository {
 	 * row of the previous page as {@code before} on the next call. That is keyset pagination, so it
 	 * stays cheap no matter how deep into the backlog the caller walks.
 	 * <p>
-	 * The cursor is the full primary key {@code (created, name, identifier)}, not {@code created}
-	 * alone. {@code created_when} is a block timestamp, so a busy block publishes many resources
-	 * with an identical value; a single-column bound either skips every row tied at a page boundary
-	 * or, with {@code <=}, re-reads a whole tie group forever once it exceeds a page.
+	 * The cursor is keyed on {@code (created, name, identifier, service)}, not {@code created}
+	 * alone. {@code created_when} is the transaction timestamp, so many resources can share one
+	 * value; a single-column bound either skips every row tied at a page boundary or, with
+	 * {@code <=}, re-reads a whole tie group forever once it exceeds a page. Including the service
+	 * ensures the same name and identifier under two services are not conflated at a page edge.
 	 *
 	 * @param limit maximum number of resource rows to examine (the page size), or {@code null} for
 	 *              no limit
@@ -150,8 +151,9 @@ public interface ArbitraryRepository {
 	 * resource row and its status are already correct - so a whole batch can be written and
 	 * committed in one go.
 	 * <p>
-	 * Rows with no title are ignored, matching the resource search API, which only surfaces a
-	 * {@code metadata} object when it has content.
+	 * Rows with no metadata content (no title, description, category or tags) are ignored,
+	 * matching the resource search API, which only surfaces a {@code metadata} object when it has
+	 * content.
 	 *
 	 * @param metadataRows rows to upsert; {@code null} or empty is a no-op
 	 * @return the number of rows written

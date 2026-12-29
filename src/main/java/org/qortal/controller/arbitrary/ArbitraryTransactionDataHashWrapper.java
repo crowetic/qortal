@@ -1,8 +1,9 @@
 package org.qortal.controller.arbitrary;
 
-import org.qortal.arbitrary.misc.Service;
+import org.qortal.data.arbitrary.ArbitraryResourceCache;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 
+import java.util.Locale;
 import java.util.Objects;
 
 public class ArbitraryTransactionDataHashWrapper {
@@ -81,11 +82,19 @@ public class ArbitraryTransactionDataHashWrapper {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
         ArbitraryTransactionDataHashWrapper that = (ArbitraryTransactionDataHashWrapper) o;
-        return service == that.service && name.equals(that.name) && Objects.equals(identifier, that.identifier);
+        if (service != that.service) return false;
+        String thisName = name == null ? null : name.toLowerCase(Locale.ROOT);
+        String thatName = that.name == null ? null : that.name.toLowerCase(Locale.ROOT);
+        if (!Objects.equals(thisName, thatName)) return false;
+        // A null identifier and the stored literal "default" name the same resource.
+        return Objects.equals(ArbitraryResourceCache.toStoredIdentifier(identifier),
+                ArbitraryResourceCache.toStoredIdentifier(that.identifier));
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(service, name, identifier);
+        String normalizedName = name == null ? null : name.toLowerCase(Locale.ROOT);
+        return Objects.hash(service, normalizedName,
+                ArbitraryResourceCache.toStoredIdentifier(identifier));
     }
 }

@@ -8,12 +8,14 @@ import org.qortal.arbitrary.ArbitraryDataDigest;
 import org.qortal.arbitrary.ArbitraryDataFile;
 import org.qortal.arbitrary.ArbitraryDataFile.ResourceIdType;
 import org.qortal.arbitrary.ArbitraryDataReader;
+import org.qortal.arbitrary.ArbitraryDataResource;
 import org.qortal.arbitrary.exception.MissingDataException;
 import org.qortal.arbitrary.misc.Category;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.block.BlockChain;
 import org.qortal.controller.arbitrary.ArbitraryDataCacheManager;
 import org.qortal.controller.arbitrary.ArbitraryDataManager;
+import org.qortal.controller.arbitrary.ArbitraryMetadataManager;
 import org.qortal.data.arbitrary.ArbitraryResourceCursor;
 import org.qortal.data.arbitrary.ArbitraryResourceData;
 import org.qortal.data.arbitrary.ArbitraryResourceMetadata;
@@ -34,6 +36,7 @@ import org.qortal.utils.NTP;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -676,8 +679,9 @@ public class ArbitraryTransactionMetadataTests extends Common {
      * Paging must step over every resource exactly once, including rows that share a
      * {@code created_when} value.
      * <p>
-     * This guards a specific regression class. {@code created_when} is a block timestamp, so every
-     * resource published in one block shares it. Paging with {@code created_when < cursor} silently
+     * This guards a specific regression class. {@code created_when} is the transaction timestamp
+     * (not the block timestamp), so transactions sharing a timestamp form tie groups. Paging with
+     * {@code created_when < cursor} silently
      * skips the rest of a tie group; paging with {@code <= cursor} and no tie-breaker re-reads one
      * forever. A previous version of the sweep also advanced its cursor by a single row per batch,
      * which was correct but quadratic, so it could never finish a real backlog.
@@ -735,7 +739,7 @@ public class ArbitraryTransactionMetadataTests extends Common {
                 }
 
                 ArbitraryResourceData last = page.get(page.size() - 1).resource;
-                cursor = new ArbitraryResourceCursor(last.created, last.name, last.identifier);
+                cursor = new ArbitraryResourceCursor(last.created, last.name, last.identifier, last.service.value);
 
                 assertTrue("Page walk did not terminate", ++pages < 1000);
             }
@@ -746,6 +750,69 @@ public class ArbitraryTransactionMetadataTests extends Common {
     }
 
     /**
+     * Regression test for the metadata page-blocking bug.
+     * <p>
+     * Metadata JSON is parsed into a {@code chunks} list by Base58-decoding each entry. A corrupt
+     * file containing invalid Base58 therefore raises a {@code NumberFormatException}, not a
+     * checked exception. That runtime exception used to escape the fetch path and abort the whole
+     * page/batch, blocking metadata fetching for every healthy resource behind it.
+     * <p>
+     * The fetch path must treat the file as invalid, delete it, and return {@code null} without
+     * throwing. The read-only resource accessor must also return {@code null} rather than throw.
+     */
+    @Test
+    public void testCorruptMetadataFileIsHandledWithoutAbortingPageFetch() throws DataException, IOException {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            String publicKey58 = Base58.encode(alice.getPublicKey());
+            String name = "CORRUPTMETA";
+            String identifier = null;
+            Service service = Service.ARBITRARY_DATA;
+            int chunkSize = 10000;
+            int dataLength = 1000;
+
+            RegisterNameTransactionData transactionData = new RegisterNameTransactionData(TestTransaction.generateBase(alice), name, "");
+            transactionData.setFee(new RegisterNameTransaction(null, null).getUnitFee(transactionData.getTimestamp()));
+            TransactionUtils.signAndMint(repository, transactionData, alice);
+
+            Path path = ArbitraryUtils.generateRandomDataPath(dataLength);
+            long fee = BlockChain.getInstance().getUnitFeeAtTimestamp(NTP.getTime());
+            ArbitraryUtils.createAndMintTxn(repository, publicKey58, path, name, identifier,
+                    ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                    "Corrupt metadata", "Corrupt metadata description",
+                    Arrays.asList("corrupt"), Category.QORTAL);
+            flushCacheUpdates();
+
+            ArbitraryTransactionData latestTransactionData = repository.getArbitraryRepository()
+                    .getLatestTransaction(name, service, null, identifier);
+            assertNotNull(latestTransactionData);
+            assertNotNull(latestTransactionData.getMetadataHash());
+
+            ArbitraryDataFile metadataFile = ArbitraryDataFile.fromHash(
+                    latestTransactionData.getMetadataHash(), latestTransactionData.getSignature());
+            assertTrue("Metadata file should exist locally", metadataFile.exists());
+
+            // Overwrite the metadata with valid JSON whose chunks contain invalid Base58.
+            // "0OIl" contains characters excluded from the Base58 alphabet.
+            String corruptJson = "{\"title\":\"Corrupt metadata\",\"chunks\":[\"0OIl\"]}";
+            Files.write(metadataFile.getFilePath(), corruptJson.getBytes(StandardCharsets.UTF_8));
+
+            ArbitraryDataResource resource = new ArbitraryDataResource(
+                    name, ResourceIdType.NAME, service, identifier);
+
+            // The read-only accessor must not propagate the runtime parse error.
+            assertNull("Corrupt metadata must read as absent",
+                    resource.getLatestTransactionMetadata());
+            assertTrue("Read-only accessor must not delete the file", metadataFile.exists());
+
+            // The metadata fetch path must delete the invalid file and return null.
+            assertNull("Corrupt metadata fetch must return null",
+                    ArbitraryMetadataManager.getInstance().fetchMetadata(resource, false));
+            assertFalse("Corrupt metadata file must be deleted by the fetch path",
+                    metadataFile.exists());
+        }
+    }
+
     /**
      * Compare the payload a resource serves against the payload that was uploaded.
      * <p>
@@ -787,13 +854,6 @@ public class ArbitraryTransactionMetadataTests extends Common {
     }
 
     /**
-     * Whether the targeted query reports this resource as needing repair.
-     * <p>
-     * The query deliberately returns a whole page of resources with each row flagged, rather than
-     * filtering to the repairable ones: the sweeper needs an unfiltered page to advance its cursor.
-     * So the flag, not mere presence in the page, is what decides candidacy here.
-     */
-    /**
      * Drain the QDN cache update queue.
      * <p>
      * Arbitrary transaction processing marks a resource dirty and defers the cache and metadata
@@ -805,6 +865,13 @@ public class ArbitraryTransactionMetadataTests extends Common {
         ArbitraryDataCacheManager.getInstance().flushDirtyResources();
     }
 
+    /**
+     * Whether the targeted query reports this resource as needing repair.
+     * <p>
+     * The query deliberately returns a whole page of resources with each row flagged, rather than
+     * filtering to the repairable ones: the sweeper needs an unfiltered page to advance its cursor.
+     * So the flag, not mere presence in the page, is what decides candidacy here.
+     */
     private static boolean containsResource(Repository repository, Service service, String name, String identifier)
             throws DataException {
         ArbitraryResourceRepairCandidate entry = findInPage(repository, service, name, identifier);

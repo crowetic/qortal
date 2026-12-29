@@ -155,16 +155,22 @@ public class ArbitraryMetadataManager {
                 ArbitraryDataTransactionMetadata transactionMetadata = new ArbitraryDataTransactionMetadata(metadataFile.getFilePath());
                 try {
                     transactionMetadata.read();
-                } catch (DataException e) {
-                    // Invalid file, so delete it
+                } catch (DataException | RuntimeException e) {
+                    // Invalid file (malformed JSON, bad Base58 in chunks, etc.), so delete it.
+                    // A RuntimeException must not escape: one damaged file would otherwise abort
+                    // the caller's whole page/batch and block metadata fetching for other resources.
                     LOGGER.info("Deleting invalid metadata file due to exception: {}", e.getMessage());
-                    transactionMetadata.delete();
+                    try {
+                        transactionMetadata.delete();
+                    } catch (IOException deleteException) {
+                        LOGGER.warn("Unable to delete invalid metadata file {}: {}", metadataFile.getFilePath(), deleteException.getMessage());
+                    }
                     return null;
                 }
                 return transactionMetadata;
             }
 
-        } catch (DataException | IOException e) {
+        } catch (DataException | IOException | RuntimeException e) {
             LOGGER.error("Repository issue when fetching arbitrary transaction metadata", e);
         }
 

@@ -91,7 +91,7 @@ public class BlockChain {
 		fixBatchRewardHeight,
 		adminsReplaceFoundersHeight,
 		nullGroupMembershipHeight,
-		adminCanKickBan,
+		adminCanKickBanHeight,
 		ignoreLevelForRewardShareHeight,
 		adminQueryFixHeight,
 		multipleNamesPerAccountHeight,
@@ -361,13 +361,14 @@ public class BlockChain {
         // Load in the default feature triggers
 		defaultFeatureTriggerHeight.put(FeatureTrigger.multipleNamesPerAccountHeight, 2206300L);
 		defaultFeatureTriggerHeight.put(FeatureTrigger.mintedBlocksAdjustmentRemovalHeight, 2206300L);
+		defaultFeatureTriggerHeight.put(FeatureTrigger.atValidateHeight, 9999999999999L);
 		defaultFeatureTriggerHeight.put(FeatureTrigger.onlineAccountsSignatureV2Height, 9999999999999L);
 		defaultFeatureTriggerHeight.put(FeatureTrigger.assetOrderBoundsHeight, 9999999999999L);
 		// Carried-over configs (testnet, most test chains) omit this trigger. Default it to
 		// "never" so the pre-existing owner-only behaviour is preserved instead of the chain
 		// failing validation with a missing-feature-trigger error. Must fit in an int because
 		// getAdminCanKickBanHeight() reads it with intValue().
-		defaultFeatureTriggerHeight.put(FeatureTrigger.adminCanKickBan, (long) Integer.MAX_VALUE);
+		defaultFeatureTriggerHeight.put(FeatureTrigger.adminCanKickBanHeight, (long) Integer.MAX_VALUE);
 		// Same reasoning for the join fee: absent from configs means the fee is never charged.
 		// Must fit an int because getGroupFeeHeight() reads it with intValue().
 		defaultFeatureTriggerHeight.put(FeatureTrigger.groupFeeHeight, (long) Integer.MAX_VALUE);
@@ -715,7 +716,7 @@ public class BlockChain {
 	}
 
 	public int getAdminCanKickBanHeight() {
-		return this.featureTriggers.get(FeatureTrigger.adminCanKickBan.name()).intValue();
+		return this.featureTriggers.get(FeatureTrigger.adminCanKickBanHeight.name()).intValue();
 	}
 
 	public int getIgnoreLevelForRewardShareHeight() {

@@ -303,7 +303,7 @@ public class Group {
 		this.groupData.setDescription(updateGroupTransactionData.getNewDescription());
 		this.groupData.setIsOpen(updateGroupTransactionData.getNewIsOpen());
 		this.groupData.setApprovalThreshold(updateGroupTransactionData.getNewApprovalThreshold());
-		this.groupData.setJoinFee(updateGroupTransactionData.getNewJoinFee());
+		this.groupData.setJoinFee(updateGroupTransactionData.getNewJoinFee() == null ? 0L : updateGroupTransactionData.getNewJoinFee());
 		this.groupData.setUpdated(updateGroupTransactionData.getTimestamp());
 
 		// Save updated group data
@@ -380,7 +380,7 @@ public class Group {
 				this.groupData.setDescription(previousUpdateGroupTransactionData.getNewDescription());
 				this.groupData.setIsOpen(previousUpdateGroupTransactionData.getNewIsOpen());
 				this.groupData.setApprovalThreshold(previousUpdateGroupTransactionData.getNewApprovalThreshold());
-				this.groupData.setJoinFee(previousUpdateGroupTransactionData.getNewJoinFee());
+				this.groupData.setJoinFee(previousUpdateGroupTransactionData.getNewJoinFee() == null ? 0L : previousUpdateGroupTransactionData.getNewJoinFee());
 				this.groupData.setUpdated(previousUpdateGroupTransactionData.getTimestamp());
 				break;
 			}
@@ -735,6 +735,8 @@ public class Group {
 
 		// Charge up-front, including for pending join requests on closed groups, so the
 		// invite that later converts a request to membership cannot bypass the fee.
+		// The fee is part of the signed transaction, so it cannot be altered by a
+		// concurrent UPDATE_GROUP and orphaning can reverse the exact amount.
 		this.transferJoinFee(joiner, joinGroupTransactionData);
 
 		// Any pending invite?
@@ -775,27 +777,34 @@ public class Group {
 		}
 	}
 
-	/** Charges the group's join fee from the joiner to the owner, once the feature trigger is active. */
+	/** Charges the join fee accepted in the signed join transaction from the joiner to the owner, once the feature trigger is active. */
 	private void transferJoinFee(Account joiner, JoinGroupTransactionData joinGroupTransactionData) throws DataException {
 		// Use current height + 1 since this transaction will be in the next block.
 		int nextHeight = this.repository.getBlockRepository().getBlockchainHeight() + 1;
 		if (nextHeight < BlockChain.getInstance().getGroupFeeHeight())
 			return;
 
-		long joinFee = this.groupData.getJoinFee();
+		// Use the fee signed into the transaction, never the group's current fee,
+		// so a fee update cannot change what the joiner agreed to pay.
+		long joinFee = joinGroupTransactionData.getJoinFee();
 		if (joinFee <= 0)
 			return;
 
 		Account groupOwner = new Account(this.repository, this.groupData.getOwner());
 		joiner.setConfirmedBalance(Asset.QORT, joiner.getConfirmedBalance(Asset.QORT) - joinFee);
 		groupOwner.setConfirmedBalance(Asset.QORT, groupOwner.getConfirmedBalance(Asset.QORT) + joinFee);
-		// Record the fee actually paid so orphaning can reverse the exact amount.
-		// joinFee is not part of the JOIN_GROUP wire format, so this does not affect signatures.
-		joinGroupTransactionData.setJoinFee(joinFee);
 	}
 
-	/** Reverses the fee recorded on the join transaction, during orphaning. */
+	/** Reverses the fee recorded in the signed join transaction, during orphaning. */
 	private void reverseJoinFee(Account joiner, JoinGroupTransactionData joinGroupTransactionData) throws DataException {
+		// While orphaning, the block being reverted is still the current chain tip,
+		// so the current blockchain height is the height of that block.
+		int blockHeight = this.repository.getBlockRepository().getBlockchainHeight();
+		if (blockHeight < BlockChain.getInstance().getGroupFeeHeight())
+			return;
+
+		// The signed join fee is immutable, so orphaning reverses exactly what was paid
+		// even if the group's fee has changed since the transaction was processed.
 		long joinFee = joinGroupTransactionData.getJoinFee();
 		if (joinFee <= 0)
 			return;

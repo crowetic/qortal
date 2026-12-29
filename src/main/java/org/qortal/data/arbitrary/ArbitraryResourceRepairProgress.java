@@ -89,16 +89,4 @@ public class ArbitraryResourceRepairProgress {
 	public long getLastRepairTime() {
 		return this.lastRepairTime;
 	}
-
-	/**
-	 * The gap between what the sweep has looked at and what it has fixed.
-	 * <p>
-	 * A non-zero value is normal: a candidate can only be repaired when its metadata file is
-	 * already on disk, so a backlog of not-yet-fetched files shows up here. What matters is
-	 * whether this number is falling across cycles. If it is not, the sweep is walking faster than
-	 * it can repair and the missing files - not the sweep - are the problem.
-	 */
-	public long getUnrepairedBacklog() {
-		return this.totalExamined - this.totalRepaired;
-	}
 }

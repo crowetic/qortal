@@ -6,6 +6,7 @@ import org.qortal.group.Group.ApprovalThreshold;
 import javax.xml.bind.annotation.XmlAccessType;
 import javax.xml.bind.annotation.XmlAccessorType;
 import javax.xml.bind.annotation.XmlTransient;
+import javax.xml.bind.annotation.adapters.XmlJavaTypeAdapter;
 
 // All properties to be converted to JSON via JAX-RS
 @XmlAccessorType(XmlAccessType.FIELD)
@@ -23,6 +24,7 @@ public class GroupData {
 	private int minimumBlockDelay;
 	private int maximumBlockDelay;
 	/** Fee (in QORT) that a member must pay the group owner when joining. Zero means free. */
+	@XmlJavaTypeAdapter(value = org.qortal.api.AmountTypeAdapter.class)
 	private long joinFee;
 	public int memberCount;
 

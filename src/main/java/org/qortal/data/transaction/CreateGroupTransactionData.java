@@ -13,6 +13,7 @@ import javax.xml.bind.annotation.XmlAccessType;
 import javax.xml.bind.annotation.XmlAccessorType;
 import javax.xml.bind.annotation.XmlElement;
 import javax.xml.bind.annotation.XmlTransient;
+import javax.xml.bind.annotation.adapters.XmlJavaTypeAdapter;
 
 // All properties to be converted to JSON via JAXB
 @XmlAccessorType(XmlAccessType.FIELD)
@@ -48,7 +49,8 @@ public class CreateGroupTransactionData extends TransactionData {
 	@Schema(description = "maximum block delay before which transaction approval must be reached")
 	private int maximumBlockDelay;
 
-	@Schema(description = "fee required to join the group", example = "0")
+	@Schema(description = "fee required to join the group (charged to joiners, paid to the owner); encoded as an eight-byte integer in the signed transaction whose wire layout includes it", example = "0")
+	@XmlJavaTypeAdapter(value = org.qortal.api.AmountTypeAdapter.class)
 	private long joinFee;
 
 	// For internal use
