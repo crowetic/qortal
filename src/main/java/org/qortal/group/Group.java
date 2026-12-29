@@ -654,6 +654,12 @@ public class Group {
 		// If there is a pending "join request" then add new group member
 		GroupJoinRequestData groupJoinRequestData = this.getJoinRequest(invitee);
 		if (groupJoinRequestData != null) {
+			// The join fee is charged when membership is granted, so charge the fee signed in
+			// the join request that is now being converted into membership.
+			JoinGroupTransactionData joinRequestTxData = this.getJoinRequestTransaction(groupJoinRequestData);
+			if (joinRequestTxData != null)
+				this.transferJoinFee(new PublicKeyAccount(this.repository, joinRequestTxData.getJoinerPublicKey()), joinRequestTxData);
+
 			this.addMember(invitee, groupInviteTransactionData);
 
 			// Save reference to transaction that created join request so we can rebuild join request during orphaning.
@@ -681,6 +687,14 @@ public class Group {
 
 		// If member exists and the join request is present then they were added when invite matched join request
 		if (this.memberExists(invitee) && groupInviteTransactionData.getJoinReference() != null) {
+			// Orphaning an invite that converted a pending join request reverses the charged join fee.
+			TransactionData joinTransactionData = this.repository.getTransactionRepository()
+					.fromSignature(groupInviteTransactionData.getJoinReference());
+			if (joinTransactionData instanceof JoinGroupTransactionData) {
+				JoinGroupTransactionData joinRequestTxData = (JoinGroupTransactionData) joinTransactionData;
+				this.reverseJoinFee(new PublicKeyAccount(this.repository, joinRequestTxData.getJoinerPublicKey()), joinRequestTxData);
+			}
+
 			// Rebuild join request using cached reference to transaction that created join request.
 			this.rebuildJoinRequest(invitee, groupInviteTransactionData.getJoinReference());
 
@@ -733,17 +747,12 @@ public class Group {
 	public void join(JoinGroupTransactionData joinGroupTransactionData) throws DataException {
 		Account joiner = new PublicKeyAccount(this.repository, joinGroupTransactionData.getJoinerPublicKey());
 
-		// Charge up-front, including for pending join requests on closed groups, so the
-		// invite that later converts a request to membership cannot bypass the fee.
-		// The fee is part of the signed transaction, so it cannot be altered by a
-		// concurrent UPDATE_GROUP and orphaning can reverse the exact amount.
-		this.transferJoinFee(joiner, joinGroupTransactionData);
-
 		// Any pending invite?
 		GroupInviteData groupInviteData = this.getInvite(joiner.getAddress());
 
 		// If there is no invites and this group is "closed" (i.e. invite-only) then
-		// this is now a pending "join request"
+		// this is now a pending "join request" and membership (and the join fee) wait
+		// until an admin invite accepts the request.
 		if (groupInviteData == null && !groupData.isOpen()) {
 			// Save join request
 			this.addJoinRequest(joiner.getAddress(), joinGroupTransactionData.getSignature());
@@ -753,6 +762,11 @@ public class Group {
 
 			return;
 		}
+
+		// Membership is granted now (open group or invite present), so charge the signed join fee.
+		// The fee is part of the signed transaction, so it cannot be altered by a concurrent
+		// UPDATE_GROUP and orphaning can reverse the exact amount.
+		this.transferJoinFee(joiner, joinGroupTransactionData);
 
 		// Any invite?
 		if (groupInviteData != null) {
@@ -775,6 +789,15 @@ public class Group {
 			// Reflect that this has happened in joinGroupTransactionData
 			joinGroupTransactionData.setPreviousGroupId(Group.NO_GROUP);
 		}
+	}
+
+	private JoinGroupTransactionData getJoinRequestTransaction(GroupJoinRequestData groupJoinRequestData) throws DataException {
+		if (groupJoinRequestData == null || groupJoinRequestData.getReference() == null)
+			return null;
+
+		TransactionData transactionData = this.repository.getTransactionRepository()
+				.fromSignature(groupJoinRequestData.getReference());
+		return transactionData instanceof JoinGroupTransactionData ? (JoinGroupTransactionData) transactionData : null;
 	}
 
 	/** Charges the join fee accepted in the signed join transaction from the joiner to the owner, once the feature trigger is active. */
@@ -819,14 +842,14 @@ public class Group {
 
 		byte[] inviteReference = joinGroupTransactionData.getInviteReference();
 
-		// Reverse the fee for both the join-request-only and membership paths.
-		this.reverseJoinFee(joiner, joinGroupTransactionData);
-
 		// Was this a join-request only?
 		if (inviteReference == null && !groupData.isOpen()) {
-			// Delete join request
+			// Delete join request. No fee was charged for a pending request.
 			this.deleteJoinRequest(joiner.getAddress());
 		} else {
+			// Membership was granted, so reverse the fee charged when joining.
+			this.reverseJoinFee(joiner, joinGroupTransactionData);
+
 			// Any invite to rebuild?
 			if (inviteReference != null) {
 				// Rebuild invite using cache reference to invite transaction

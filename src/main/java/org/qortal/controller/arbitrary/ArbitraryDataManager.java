@@ -921,15 +921,15 @@ public class ArbitraryDataManager extends Thread {
 		}
 		try {
 			if (!repository.getArbitraryRepository()
-					.hasArbitraryMetadata(serviceEnum, name, identifier)) {
+					.hasArbitraryMetadata(serviceEnum, name, identifier, metadataHash)) {
 				return false;
 			}
 		} catch (DataException e) {
 			LOGGER.error("Repository issue when checking arbitrary metadata cache row", e);
 			return true; // Assume true for now, to avoid network spam on error
 		}
-		// Row exists, but it may have been built from an older metadata hash. Only treat it as
-		// up to date when the file for the latest hash is also on disk.
+		// Row exists and matches the latest hash, but the file may still need to be on disk for
+		// readers that use the local metadata file. Only treat it as up to date when both match.
 		return hasLocalMetadata(signature, metadataHash);
 	}
 
@@ -1036,10 +1036,10 @@ public class ArbitraryDataManager extends Thread {
 
 			final List<ArbitraryResourceRepairCandidate> candidates = new ArrayList<>();
 			for (ArbitraryResourceRepairCandidate candidate : page) {
-				// A row is only repairable if the metadata row is actually missing and the latest
-				// transaction advertises a hash to rebuild it from. Everything else is already
-				// correct or not ours to repair.
-				if (candidate.needsRepair && candidate.latestMetadataHash != null) {
+				// A row is repairable when it is missing/empty/stale and the latest transaction
+				// advertises a hash to rebuild it from, or when the latest transaction withdrew
+				// metadata and an old row needs removing.
+				if ((candidate.needsRepair && candidate.latestMetadataHash != null) || candidate.needsRemoval) {
 					candidates.add(candidate);
 				}
 			}
@@ -1108,6 +1108,7 @@ public class ArbitraryDataManager extends Thread {
 	 */
 	private int repairCandidatesInline(List<ArbitraryResourceRepairCandidate> candidates) {
 		final List<ArbitraryResourceMetadata> metadataRows = new ArrayList<>();
+		final List<ArbitraryResourceMetadata> metadataRowsToDelete = new ArrayList<>();
 
 		// Build the batch with no database access at all. The metadata hash arrives with the
 		// candidate row, and everything else this loop needs is a file read, so the repository is
@@ -1118,12 +1119,22 @@ public class ArbitraryDataManager extends Thread {
 				break;
 			}
 
+			final ArbitraryResourceData resource = candidate.resource;
+
+			if (candidate.needsRemoval) {
+				if (resource.service != null && resource.name != null) {
+					ArbitraryResourceMetadata staleMetadata = new ArbitraryResourceMetadata();
+					staleMetadata.setArbitraryResourceData(resource);
+					metadataRowsToDelete.add(staleMetadata);
+				}
+				continue;
+			}
+
 			final byte[] metadataHash = candidate.latestMetadataHash;
 			if (metadataHash == null) {
 				continue;
 			}
 
-			final ArbitraryResourceData resource = candidate.resource;
 			if (resource.service == null || resource.name == null || resource.latestSignature == null) {
 				continue;
 			}
@@ -1142,6 +1153,7 @@ public class ArbitraryDataManager extends Thread {
 
 				final ArbitraryResourceMetadata metadata = new ArbitraryResourceMetadata();
 				metadata.setArbitraryResourceData(resource);
+				metadata.setMetadataHash(metadataHash);
 				metadata.setTitle(transactionMetadata.getTitle());
 				metadata.setDescription(transactionMetadata.getDescription());
 				metadata.setCategory(transactionMetadata.getCategory());
@@ -1149,9 +1161,10 @@ public class ArbitraryDataManager extends Thread {
 
 				// A row with no metadata at all is invisible to the resource search API, so writing
 				// one would neither fix the symptom nor stop the resource reappearing in the next
-				// batch. Resources with only a description, tags or category are valid and must be
-				// repaired too.
+				// batch. Any existing stale row must be removed instead. Resources with only a
+				// description, tags or category are valid and must be repaired too.
 				if (!metadata.hasMetadata()) {
+					metadataRowsToDelete.add(metadata);
 					continue;
 				}
 
@@ -1162,12 +1175,19 @@ public class ArbitraryDataManager extends Thread {
 			}
 		}
 
-		if (metadataRows.isEmpty()) {
+		if (metadataRows.isEmpty() && metadataRowsToDelete.isEmpty()) {
 			return 0;
 		}
 
 		try (final Repository repository = RepositoryManager.getRepository()) {
-			return repository.getArbitraryRepository().saveArbitraryMetadataBatch(metadataRows);
+			int written = 0;
+			if (!metadataRows.isEmpty()) {
+				written = repository.getArbitraryRepository().saveArbitraryMetadataBatch(metadataRows);
+			}
+			if (!metadataRowsToDelete.isEmpty()) {
+				repository.getArbitraryRepository().deleteArbitraryMetadataBatch(metadataRowsToDelete);
+			}
+			return written;
 		} catch (DataException e) {
 			LOGGER.error("Repository issue when repairing resources missing metadata cache rows", e);
 			return 0;
@@ -1279,6 +1299,7 @@ public class ArbitraryDataManager extends Thread {
 
 			final ArbitraryResourceMetadata metadata = new ArbitraryResourceMetadata();
 			metadata.setArbitraryResourceData(resource);
+			metadata.setMetadataHash(metadataHash);
 			metadata.setTitle(transactionMetadata.getTitle());
 			metadata.setDescription(transactionMetadata.getDescription());
 			metadata.setCategory(transactionMetadata.getCategory());
@@ -1287,7 +1308,9 @@ public class ArbitraryDataManager extends Thread {
 			if (!metadata.hasMetadata()) {
 				// The latest metadata file is local but carries no searchable fields. Any old row
 				// is stale and must go, otherwise the previous title stays in search results.
-				repository.getArbitraryRepository().delete(metadata);
+				// Batch delete checks for an existing row and commits only when it removed one.
+				repository.getArbitraryRepository()
+						.deleteArbitraryMetadataBatch(Collections.singletonList(metadata));
 				return false;
 			}
 
@@ -1296,8 +1319,8 @@ public class ArbitraryDataManager extends Thread {
 
 			return written > 0;
 		} catch (DataException | IOException | RuntimeException e) {
-			LOGGER.warn("Unable to repair metadata cache row for resource {}/{}/{}", wrapper.getName(),
-					wrapper.getService(), wrapper.getIdentifier(), e);
+			LOGGER.warn("Unable to repair metadata cache row for resource {}/{}/{}: {}", wrapper.getName(),
+					wrapper.getService(), wrapper.getIdentifier(), e.getMessage());
 			return false;
 		}
 	}

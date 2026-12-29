@@ -89,9 +89,16 @@ public class JoinGroupTransaction extends Transaction {
 			if (joinFee != groupData.getJoinFee())
 				return ValidationResult.INVALID_GROUP_JOIN_FEE;
 
+			// The join fee is only charged when this transaction grants membership now:
+			// open groups, or closed groups where an invite already exists. A closed-group
+			// join request without an invite is pending and pays nothing until an invite
+			// accepts it, so do not require the join fee balance here.
+			boolean grantsMembershipImmediately = groupData.isOpen()
+					|| this.repository.getGroupRepository().getInvite(groupId, joiner.getAddress()) != null;
+
 			// Balance already covers the transaction fee, so check the join fee separately
 			// to avoid overflowing when summing both amounts.
-			if (joinFee > 0 && joinerBalance - fee < joinFee)
+			if (grantsMembershipImmediately && joinFee > 0 && joinerBalance - fee < joinFee)
 				return ValidationResult.NO_BALANCE;
 		} else if (joinFee != 0) {
 			// Before the feature trigger, join fees must not be charged or accepted

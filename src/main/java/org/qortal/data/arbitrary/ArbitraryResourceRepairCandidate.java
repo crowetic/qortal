@@ -29,8 +29,9 @@ public class ArbitraryResourceRepairCandidate {
 	public final byte[] latestMetadataHash;
 
 	/**
-	 * Whether the resource needs a metadata row rewritten - either it has no row at all, or it has
-	 * one that the read path would discard because it holds no content.
+	 * Whether the resource needs a metadata row rewritten - either it has no row at all, it has
+	 * one that the read path would discard because it holds no content, or it was built from a
+	 * different metadata hash than the latest transaction.
 	 * <p>
 	 * The query returns a whole page rather than only its repairable rows, because the caller needs
 	 * an unfiltered page to advance its keyset cursor. This flag is what lets it select the
@@ -38,9 +39,21 @@ public class ArbitraryResourceRepairCandidate {
 	 */
 	public final boolean needsRepair;
 
-	public ArbitraryResourceRepairCandidate(ArbitraryResourceData resource, byte[] latestMetadataHash, boolean needsRepair) {
+	/**
+	 * Whether an existing metadata row must be removed because the latest transaction advertises
+	 * no metadata hash, so the publisher withdrew metadata.
+	 */
+	public final boolean needsRemoval;
+
+	public ArbitraryResourceRepairCandidate(ArbitraryResourceData resource, byte[] latestMetadataHash,
+			boolean needsRepair, boolean needsRemoval) {
 		this.resource = resource;
 		this.latestMetadataHash = latestMetadataHash;
 		this.needsRepair = needsRepair;
+		this.needsRemoval = needsRemoval;
+	}
+
+	public ArbitraryResourceRepairCandidate(ArbitraryResourceData resource, byte[] latestMetadataHash, boolean needsRepair) {
+		this(resource, latestMetadataHash, needsRepair, false);
 	}
 }

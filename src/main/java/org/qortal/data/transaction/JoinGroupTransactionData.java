@@ -22,7 +22,7 @@ public class JoinGroupTransactionData extends TransactionData {
 	private byte[] joinerPublicKey;
 	@Schema(description = "which group to join", example = "my-group")
 	private int groupId;
-	@Schema(description = "join fee accepted and paid when joining the group; must equal the group's current join fee when join fees are active. For closed groups the fee is paid up-front when the join request is submitted and is non-refundable if the request is rejected.", example = "0")
+	@Schema(description = "join fee accepted when joining the group; must equal the group's current join fee when join fees are active. Charged only when membership is granted (including when an admin invite accepts a pending request). Pending or refused join requests for closed groups pay no fee.", example = "0")
 	@XmlJavaTypeAdapter(value = org.qortal.api.AmountTypeAdapter.class)
 	private long joinFee;
 	/** Reference to GROUP_INVITE transaction, used to rebuild invite during orphaning. */

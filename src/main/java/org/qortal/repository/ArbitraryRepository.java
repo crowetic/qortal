@@ -117,7 +117,8 @@ public interface ArbitraryRepository {
 	 * @param before the position of the last row already walked, or {@code null} to start from the
 	 *               newest resource. Pass the last entry of the previous page.
 	 * @return the whole page, newest first, each entry flagged via
-	 *         {@link ArbitraryResourceRepairCandidate#needsRepair}
+	 *         {@link ArbitraryResourceRepairCandidate#needsRepair} and
+	 *         {@link ArbitraryResourceRepairCandidate#needsRemoval}
 	 */
 	List<ArbitraryResourceRepairCandidate> getResourcesMissingMetadataCacheRow(Integer limit, ArbitraryResourceCursor before) throws DataException;
 
@@ -135,6 +136,19 @@ public interface ArbitraryRepository {
 	 * @return true if a metadata cache row exists for this resource
 	 */
 	public boolean hasArbitraryMetadata(Service service, String name, String identifier) throws DataException;
+
+	/**
+	 * Whether a usable metadata cache row exists for this resource and was built from the given
+	 * metadata hash. A row built from an older hash must not hide a newer metadata file on disk.
+	 *
+	 * @param service the resource service
+	 * @param name the resource name (as stored, not lower-cased)
+	 * @param identifier the resource identifier, or {@code null} for the default resource
+	 * @param metadataHash the metadata hash advertised by the latest transaction, or {@code null}
+	 *                     to accept any hash
+	 * @return true if a usable metadata cache row exists and matches the supplied hash
+	 */
+	public boolean hasArbitraryMetadata(Service service, String name, String identifier, byte[] metadataHash) throws DataException;
 
 	/**
 	 * Writes {@code ArbitraryMetadataCache} rows in a single batch, committing once.
@@ -159,6 +173,18 @@ public interface ArbitraryRepository {
 	 * @return the number of rows written
 	 */
 	int saveArbitraryMetadataBatch(List<ArbitraryResourceMetadata> metadataRows) throws DataException;
+
+	/**
+	 * Deletes {@code ArbitraryMetadataCache} rows in a single batch, committing once.
+	 * <p>
+	 * Only rows that currently exist are deleted, so calling this for an already-clean resource is
+	 * a no-op and does not leave an uncommitted repository transaction behind. The in-memory search
+	 * cache is updated for rows that were actually removed.
+	 *
+	 * @param metadataRows rows to delete, each carrying its resource key
+	 * @return the number of rows deleted
+	 */
+	int deleteArbitraryMetadataBatch(List<ArbitraryResourceMetadata> metadataRows) throws DataException;
 
 	public List<ArbitraryResourceData> getArbitraryResources(Integer limit, Integer offset, Boolean reverse) throws DataException;
 

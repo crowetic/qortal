@@ -85,6 +85,12 @@ public class UpdateGroupTransaction extends Transaction {
 				return ValidationResult.INVALID_GROUP_JOIN_FEE;
 		}
 
+		// A null-owned group can never be updated again, so a non-zero join fee would
+		// send every future joiner's fee to the null account. Refuse that transfer.
+		if (Group.NULL_OWNER_ADDRESS.equals(this.updateGroupTransactionData.getNewOwner())
+				&& newJoinFee != null && newJoinFee != 0)
+			return ValidationResult.INVALID_GROUP_JOIN_FEE;
+
 		// Check new description size bounds
 		int newDescriptionLength = Utf8.encodedLength(this.updateGroupTransactionData.getNewDescription());
 		if (newDescriptionLength < 1 || newDescriptionLength > Group.MAX_DESCRIPTION_SIZE)

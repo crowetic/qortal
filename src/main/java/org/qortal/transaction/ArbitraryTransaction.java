@@ -491,6 +491,7 @@ public class ArbitraryTransaction extends Transaction {
 
 					metadata = new ArbitraryResourceMetadata();
 					metadata.setArbitraryResourceData(arbitraryResourceData);
+					metadata.setMetadataHash(latestTransactionData.getMetadataHash());
 					metadata.setTitle(transactionMetadata.getTitle());
 					metadata.setDescription(transactionMetadata.getDescription());
 					metadata.setCategory(transactionMetadata.getCategory());

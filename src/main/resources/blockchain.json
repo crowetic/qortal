@@ -126,7 +126,7 @@
 		"onlineAccountsSignatureV2Height": 2618180,
 		"assetOrderBoundsHeight": 2618180,
 		"adminCanKickBanHeight": 3000000,
-		"groupFeeHeight": 3000000,
+		"groupFeeHeight": 2900000,
 		"groupFeeTimestamp": 1807833600000
 	},
 	"checkpoints": [

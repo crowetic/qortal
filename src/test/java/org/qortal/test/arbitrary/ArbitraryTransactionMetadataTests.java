@@ -36,12 +36,14 @@ import org.qortal.utils.NTP;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -814,6 +816,244 @@ public class ArbitraryTransactionMetadataTests extends Common {
     }
 
     /**
+     * A row built from an older metadata hash must not count as up to date merely because a
+     * non-empty row exists and the newer metadata file is already on disk.
+     * <p>
+     * This is the bootstrap case behind review point 9: the cache row still holds the previous
+     * title, while the latest transaction points at a new hash whose file is local. The
+     * hash-aware check and the repair sweep must both recognise the row as stale.
+     */
+    @Test
+    public void testStaleMetadataHashWithNewerLocalFileIsRepaired() throws Exception {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            String publicKey58 = Base58.encode(alice.getPublicKey());
+            String name = "STALEHASH";
+            String identifier = null;
+            Service service = Service.ARBITRARY_DATA;
+            int chunkSize = 10000;
+            int dataLength = 100;
+
+            RegisterNameTransactionData transactionData = new RegisterNameTransactionData(TestTransaction.generateBase(alice), name, "");
+            transactionData.setFee(new RegisterNameTransaction(null, null).getUnitFee(transactionData.getTimestamp()));
+            TransactionUtils.signAndMint(repository, transactionData, alice);
+
+            long fee = BlockChain.getInstance().getUnitFeeAtTimestamp(NTP.getTime());
+            Path path1 = ArbitraryUtils.generateRandomDataPath(dataLength);
+            ArbitraryUtils.createAndMintTxn(repository, publicKey58, path1, name, identifier,
+                    ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                    "Old title", "Old description", Arrays.asList("old"), Category.QORTAL);
+            flushCacheUpdates();
+
+            ArbitraryTransactionData oldTransactionData = repository.getArbitraryRepository()
+                    .getLatestTransaction(name, service, null, identifier);
+            assertNotNull(oldTransactionData);
+            assertNotNull(oldTransactionData.getMetadataHash());
+
+            // Ensure distinct transaction timestamps so "latest" is unambiguous.
+            Thread.sleep(20L);
+            Path path2 = ArbitraryUtils.generateRandomDataPath(dataLength);
+            ArbitraryUtils.createAndMintTxn(repository, publicKey58, path2, name, identifier,
+                    ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                    "New title", "New description", Arrays.asList("new"), Category.TECHNOLOGY);
+            flushCacheUpdates();
+
+            ArbitraryTransactionData latestTransactionData = repository.getArbitraryRepository()
+                    .getLatestTransaction(name, service, null, identifier);
+            assertNotNull(latestTransactionData);
+            assertNotNull(latestTransactionData.getMetadataHash());
+            assertFalse("The two versions must have different metadata hashes",
+                    Arrays.equals(oldTransactionData.getMetadataHash(), latestTransactionData.getMetadataHash()));
+
+            // Leave a row that still records the older hash and title, while the newer metadata
+            // file is already local - the stale state a bootstrap can produce.
+            ArbitraryResourceData resourceData = new ArbitraryResourceData();
+            resourceData.service = service;
+            resourceData.name = name;
+            resourceData.identifier = "default";
+
+            ArbitraryResourceMetadata staleMetadata = new ArbitraryResourceMetadata();
+            staleMetadata.setArbitraryResourceData(resourceData);
+            staleMetadata.setMetadataHash(oldTransactionData.getMetadataHash());
+            staleMetadata.setTitle("Old title");
+            staleMetadata.setDescription("Old description");
+            staleMetadata.setTags(Arrays.asList("old"));
+            staleMetadata.setCategory(Category.QORTAL);
+            repository.getArbitraryRepository().save(staleMetadata);
+            repository.saveChanges();
+
+            // A non-empty row still exists, yet it does not match the latest metadata hash.
+            assertTrue("Non-empty metadata row should still exist",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier));
+            assertFalse("Old row must not match the latest metadata hash",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier,
+                            latestTransactionData.getMetadataHash()));
+
+            ArbitraryResourceRepairCandidate candidate = findInPage(repository, service, name, identifier);
+            assertNotNull(candidate);
+            assertTrue("Stale metadata hash must be reported for repair", candidate.needsRepair);
+            assertFalse(candidate.needsRemoval);
+            assertArrayEquals(latestTransactionData.getMetadataHash(), candidate.latestMetadataHash);
+
+            // Repair through the sweep's inline path, which reads the newer local metadata file.
+            assertEquals(1, invokeRepairCandidatesInline(Collections.singletonList(candidate)));
+
+            assertFalse("Repaired row must no longer be reported",
+                    containsResource(repository, service, name, identifier));
+            assertTrue("Repaired row must record the latest metadata hash",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier,
+                            latestTransactionData.getMetadataHash()));
+
+            ArbitraryResourceData repaired = repository.getArbitraryRepository()
+                    .getArbitraryResource(service, name, identifier);
+            assertNotNull(repaired);
+            assertNotNull(repaired.metadata);
+            assertEquals("New title", repaired.metadata.getTitle());
+        }
+    }
+
+    /**
+     * A node that already has a metadata row from an earlier version, where the latest version
+     * withdrew metadata, must report and remove the stale row during the repair sweep.
+     * <p>
+     * New writes already delete the row when the latest transaction has no metadata hash; this
+     * test covers the legacy rows that predate that fix.
+     */
+    @Test
+    public void testWithdrawnMetadataLegacyRowIsRemovedBySweep() throws Exception {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            String publicKey58 = Base58.encode(alice.getPublicKey());
+            String name = "WITHDRAWN";
+            String identifier = null;
+            Service service = Service.ARBITRARY_DATA;
+            int chunkSize = 10000;
+            int dataLength = 100;
+
+            RegisterNameTransactionData transactionData = new RegisterNameTransactionData(TestTransaction.generateBase(alice), name, "");
+            transactionData.setFee(new RegisterNameTransaction(null, null).getUnitFee(transactionData.getTimestamp()));
+            TransactionUtils.signAndMint(repository, transactionData, alice);
+
+            long fee = BlockChain.getInstance().getUnitFeeAtTimestamp(NTP.getTime());
+            Path path1 = ArbitraryUtils.generateRandomDataPath(dataLength);
+            ArbitraryUtils.createAndMintTxn(repository, publicKey58, path1, name, identifier,
+                    ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                    "Withdraw me", "Withdrawn description", Arrays.asList("withdrawn"), Category.QORTAL);
+            flushCacheUpdates();
+
+            ArbitraryTransactionData versionWithMetadata = repository.getArbitraryRepository()
+                    .getLatestTransaction(name, service, null, identifier);
+            assertNotNull(versionWithMetadata);
+            assertNotNull(versionWithMetadata.getMetadataHash());
+            assertTrue("Metadata row should exist before withdrawal",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier));
+
+            // Publish a single-chunk version with no title/description/tags/category, which
+            // advertises a null metadata hash (metadata withdrawn).
+            Thread.sleep(20L);
+            Path path2 = ArbitraryUtils.generateRandomDataPath(dataLength);
+            ArbitraryUtils.createAndMintTxn(repository, publicKey58, path2, name, identifier,
+                    ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                    null, null, null, null);
+            flushCacheUpdates();
+
+            ArbitraryTransactionData latestTransactionData = repository.getArbitraryRepository()
+                    .getLatestTransaction(name, service, null, identifier);
+            assertNotNull(latestTransactionData);
+            assertNull("Latest version should withdraw metadata", latestTransactionData.getMetadataHash());
+
+            // Simulate a legacy database that still holds the old metadata row.
+            ArbitraryResourceData resourceData = new ArbitraryResourceData();
+            resourceData.service = service;
+            resourceData.name = name;
+            resourceData.identifier = "default";
+
+            ArbitraryResourceMetadata legacyStaleMetadata = new ArbitraryResourceMetadata();
+            legacyStaleMetadata.setArbitraryResourceData(resourceData);
+            legacyStaleMetadata.setMetadataHash(versionWithMetadata.getMetadataHash());
+            legacyStaleMetadata.setTitle("Withdraw me");
+            repository.getArbitraryRepository().save(legacyStaleMetadata);
+            repository.saveChanges();
+
+            assertTrue("Legacy stale metadata row exists",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier));
+
+            ArbitraryResourceRepairCandidate candidate = findInPage(repository, service, name, identifier);
+            assertNotNull(candidate);
+            assertTrue("Withdrawn metadata with an existing row must be flagged for removal",
+                    candidate.needsRemoval);
+            assertFalse(candidate.needsRepair);
+            assertNull(candidate.latestMetadataHash);
+
+            invokeRepairCandidatesInline(Collections.singletonList(candidate));
+
+            assertFalse("Stale metadata row must be removed by the sweep",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier));
+
+            ArbitraryResourceData resource = repository.getArbitraryRepository()
+                    .getArbitraryResource(service, name, identifier);
+            assertNotNull(resource);
+            assertNull("Resource search must no longer expose withdrawn metadata", resource.metadata);
+        }
+    }
+
+    /**
+     * Batch deletion must commit when a row was removed, and must leave the repository clean
+     * when every requested row is already absent.
+     * <p>
+     * The existence check is what prevents a batch of already-clean rows from opening a
+     * repository transaction that is then rolled back on close with the "CRITICAL BUG" warning.
+     */
+    @Test
+    public void testDeleteArbitraryMetadataBatchCommitsAndSkipsMissingRows() throws Exception {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            String publicKey58 = Base58.encode(alice.getPublicKey());
+            String name = "BATCHDELETE";
+            String identifier = null;
+            Service service = Service.ARBITRARY_DATA;
+            int chunkSize = 10000;
+            int dataLength = 100;
+
+            RegisterNameTransactionData transactionData = new RegisterNameTransactionData(TestTransaction.generateBase(alice), name, "");
+            transactionData.setFee(new RegisterNameTransaction(null, null).getUnitFee(transactionData.getTimestamp()));
+            TransactionUtils.signAndMint(repository, transactionData, alice);
+
+            long fee = BlockChain.getInstance().getUnitFeeAtTimestamp(NTP.getTime());
+            Path path = ArbitraryUtils.generateRandomDataPath(dataLength);
+            ArbitraryUtils.createAndMintTxn(repository, publicKey58, path, name, identifier,
+                    ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                    "Batch delete", "Batch delete description", Arrays.asList("batch"), Category.QORTAL);
+            flushCacheUpdates();
+
+            assertTrue("Metadata row should exist before deletion",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier));
+
+            ArbitraryResourceData resourceData = new ArbitraryResourceData();
+            resourceData.service = service;
+            resourceData.name = name;
+            resourceData.identifier = "default";
+
+            ArbitraryResourceMetadata metadata = new ArbitraryResourceMetadata();
+            metadata.setArbitraryResourceData(resourceData);
+
+            int deleted = repository.getArbitraryRepository()
+                    .deleteArbitraryMetadataBatch(Collections.singletonList(metadata));
+            assertEquals("Existing row must be deleted", 1, deleted);
+            assertFalse("Delete must be committed",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier));
+            assertFalse("Successful batch delete must not leave an open transaction",
+                    (Boolean) FieldUtils.readField(repository, "inTransaction", true));
+
+            int deletedAgain = repository.getArbitraryRepository()
+                    .deleteArbitraryMetadataBatch(Collections.singletonList(metadata));
+            assertEquals("Missing row must be ignored", 0, deletedAgain);
+            assertFalse("Skipping a missing row must not open a transaction",
+                    (Boolean) FieldUtils.readField(repository, "inTransaction", true));
+        }
+    }
+
+    /**
      * Compare the payload a resource serves against the payload that was uploaded.
      * <p>
      * The two are not byte-identical, and cannot be: {@link ArbitraryDataReader} serves a single
@@ -898,6 +1138,13 @@ public class ArbitraryTransactionMetadataTests extends Common {
             }
         }
         return null;
+    }
+
+    /** Invoke the sweep's private inline repair path directly against a prepared candidate list. */
+    private static int invokeRepairCandidatesInline(List<ArbitraryResourceRepairCandidate> candidates) throws Exception {
+        Method method = ArbitraryDataManager.class.getDeclaredMethod("repairCandidatesInline", List.class);
+        method.setAccessible(true);
+        return (Integer) method.invoke(ArbitraryDataManager.getInstance(), candidates);
     }
 
 }

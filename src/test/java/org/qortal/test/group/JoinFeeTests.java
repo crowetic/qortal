@@ -14,6 +14,7 @@ import org.qortal.data.transaction.GroupKickTransactionData;
 import org.qortal.data.transaction.JoinGroupTransactionData;
 import org.qortal.data.transaction.LeaveGroupTransactionData;
 import org.qortal.data.transaction.UpdateGroupTransactionData;
+import org.qortal.group.Group;
 import org.qortal.group.Group.ApprovalThreshold;
 import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
@@ -379,12 +380,12 @@ public class JoinFeeTests extends Common {
 	}
 
 	/**
-	 * Closed group: a join request must pay the join fee up-front. Otherwise an admin invite
-	 * that converts the pending request into membership would bypass the fee entirely.
+	 * Closed group: a join request is only a pending request, so no join fee is charged until
+	 * membership is actually granted.
 	 */
 	// 16
 	@Test
-	public void testClosedGroupJoinRequestPaysJoinFee() throws DataException {
+	public void testClosedGroupJoinRequestDoesNotPayJoinFee() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
 			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
 			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
@@ -404,20 +405,20 @@ public class JoinFeeTests extends Common {
 
 			assertFalse("Pending join request must not be a member yet", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
 			assertTrue("Join request should exist", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
-			assertEquals("Joiner must pay the join fee for a join request",
-					joinerBefore - 500L - join.getFee(), bob.getConfirmedBalance(Asset.QORT));
-			assertEquals("Owner must receive the join fee for a join request",
-					ownerBefore + 500L, chloe.getConfirmedBalance(Asset.QORT));
+			assertEquals("Pending join request must only pay the transaction fee",
+					joinerBefore - join.getFee(), bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Owner must not receive the join fee for a pending request",
+					ownerBefore, chloe.getConfirmedBalance(Asset.QORT));
 		}
 	}
 
 	/**
-	 * An admin invite that converts a pending join request into membership must not charge the
-	 * fee a second time: the request already paid it.
+	 * An admin invite that converts a pending join request into membership charges the signed
+	 * join fee once, at the moment membership is granted.
 	 */
 	// 17
 	@Test
-	public void testInviteAfterJoinRequestDoesNotChargeFeeTwice() throws DataException {
+	public void testInviteConvertingJoinRequestChargesJoinFee() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
 			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
 			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
@@ -444,19 +445,20 @@ public class JoinFeeTests extends Common {
 
 			assertTrue("Invitee should be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
 			assertFalse("Join request should be consumed", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
-			assertEquals("Invite must not charge the joiner a second join fee",
-					joinerAfterJoin, bob.getConfirmedBalance(Asset.QORT));
-			assertEquals("Invite must not pay the owner a second join fee",
-					ownerAfterJoin - invite.getFee(), chloe.getConfirmedBalance(Asset.QORT));
+			assertEquals("Invite must charge the joiner the signed join fee on joining",
+					joinerAfterJoin - 500L, bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Invite must pay the owner the signed join fee on joining",
+					ownerAfterJoin - invite.getFee() + 500L, chloe.getConfirmedBalance(Asset.QORT));
 		}
 	}
 
 	/**
-	 * Orphaning the block that created a join request must reverse the join fee paid for it.
+	 * Orphaning a join request block must not reverse a fee that was never charged: only the
+	 * transaction fee is returned.
 	 */
 	// 18
 	@Test
-	public void testOrphaningJoinRequestReversesJoinFee() throws DataException {
+	public void testOrphaningJoinRequestReversesOnlyTransactionFee() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
 			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
 			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
@@ -478,9 +480,9 @@ public class JoinFeeTests extends Common {
 			BlockUtils.orphanLastBlock(repository);
 
 			assertFalse("Orphaning should remove the join request", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
-			assertEquals("Orphaning a join request must return the join fee to the joiner",
+			assertEquals("Orphaning a join request must restore the joiner's transaction fee",
 					joinerBefore, bob.getConfirmedBalance(Asset.QORT));
-			assertEquals("Orphaning a join request must take the join fee back from the owner",
+			assertEquals("Orphaning a join request must not take an uncharged join fee from the owner",
 					ownerBefore, chloe.getConfirmedBalance(Asset.QORT));
 		}
 	}
@@ -661,12 +663,12 @@ public class JoinFeeTests extends Common {
 	}
 
 	/**
-		* Denying a pending join request on a closed group (via kick) does not refund the join fee:
-		* the fee is paid up-front for join requests and is intentionally non-refundable on refusal.
+		* Denying a pending join request on a closed group (via kick) never charges the join fee,
+		* because membership was never granted.
 		*/
 	// 24
 	@Test
-	public void testDeniedClosedGroupJoinRequestKeepsJoinFee() throws DataException {
+	public void testDeniedClosedGroupJoinRequestChargesNoJoinFee() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
 			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
 			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
@@ -693,10 +695,136 @@ public class JoinFeeTests extends Common {
 
 			assertFalse("Join request should be removed", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
 			assertFalse("Joiner must not be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
-			assertEquals("Denied join request must not refund the join fee to the joiner",
-					joinerBefore - 500L - join.getFee(), bob.getConfirmedBalance(Asset.QORT));
-			assertEquals("Owner must keep the join fee but pay the kick transaction fee",
-					ownerBefore + 500L - kick.getFee(), chloe.getConfirmedBalance(Asset.QORT));
+			assertEquals("Denied join request must charge no join fee, only transaction fees",
+					joinerBefore - join.getFee(), bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Owner must receive no join fee, only pay the kick transaction fee",
+					ownerBefore - kick.getFee(), chloe.getConfirmedBalance(Asset.QORT));
+		}
+	}
+
+	/**
+	 * Orphaning an invite that converted a pending join request must reverse the join fee that
+	 * the invite charged when it granted membership.
+	 */
+	// 25
+	@Test
+	public void testOrphaningInviteConversionReversesJoinFee() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+
+			reachGroupFeeHeight(repository);
+			CreateGroupTransactionData create = buildCreateGroup(chloe, "test-group-closed-invite-orphan", false, 500L);
+			TransactionUtils.signAndMint(repository, create, chloe);
+			int groupId = repository.getGroupRepository().fromGroupName("test-group-closed-invite-orphan").getGroupId();
+
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
+			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Join request should be valid", ValidationResult.OK, result);
+			mintBlock(repository);
+			assertTrue("Join request should exist", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+
+			long ownerBeforeInvite = chloe.getConfirmedBalance(Asset.QORT);
+			long joinerBeforeInvite = bob.getConfirmedBalance(Asset.QORT);
+
+			GroupInviteTransactionData invite = new GroupInviteTransactionData(
+					TestTransaction.generateBase(chloe), groupId, bob.getAddress(), 1440);
+			result = TransactionUtils.signAndImport(repository, invite, chloe);
+			assertEquals("Invite should be valid", ValidationResult.OK, result);
+			mintBlock(repository);
+			assertTrue("Invitee should be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+			assertEquals("Invite should charge the joiner", joinerBeforeInvite - 500L, bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Invite should pay the owner", ownerBeforeInvite - invite.getFee() + 500L, chloe.getConfirmedBalance(Asset.QORT));
+
+			BlockUtils.orphanLastBlock(repository);
+
+			assertFalse("Orphaning invite should remove membership", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+			assertTrue("Orphaning invite should restore the join request", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+			assertEquals("Orphaning invite must return the join fee to the joiner", joinerBeforeInvite, bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Orphaning invite must take the join fee back from the owner", ownerBeforeInvite, chloe.getConfirmedBalance(Asset.QORT));
+		}
+	}
+
+	/**
+	 * A closed-group pending join request does not need the join fee balance when submitted;
+	 * the fee is checked when an admin invite grants membership.
+	 */
+	// 26
+	@Test
+	public void testPendingJoinRequestAllowedWithoutJoinFeeBalance() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+
+			reachGroupFeeHeight(repository);
+			long hugeFee = 1_000_000_000_000_000L;
+			CreateGroupTransactionData create = buildCreateGroup(chloe, "test-group-closed-pending-poor", false, hugeFee);
+			TransactionUtils.signAndMint(repository, create, chloe);
+			int groupId = repository.getGroupRepository().fromGroupName("test-group-closed-pending-poor").getGroupId();
+
+			assertTrue("Joiner should not be able to pay the join fee", bob.getConfirmedBalance(Asset.QORT) < hugeFee);
+
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, hugeFee);
+			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Pending join request should not require the join fee balance", ValidationResult.OK, result);
+			mintBlock(repository);
+
+			assertTrue("Join request should exist", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+			assertFalse("Joiner should still not be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+		}
+	}
+
+	/**
+	 * An admin invite that converts a pending join request must fail if the invitee cannot pay
+	 * the signed join fee at that time.
+	 */
+	// 27
+	@Test
+	public void testInviteConversionRejectedWhenInviteeCannotPayJoinFee() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+
+			reachGroupFeeHeight(repository);
+			long hugeFee = 1_000_000_000_000_000L;
+			CreateGroupTransactionData create = buildCreateGroup(chloe, "test-group-closed-invite-poor", false, hugeFee);
+			TransactionUtils.signAndMint(repository, create, chloe);
+			int groupId = repository.getGroupRepository().fromGroupName("test-group-closed-invite-poor").getGroupId();
+
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, hugeFee);
+			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Pending join request should be valid", ValidationResult.OK, result);
+			mintBlock(repository);
+			assertTrue("Join request should exist", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+
+			GroupInviteTransactionData invite = new GroupInviteTransactionData(
+					TestTransaction.generateBase(chloe), groupId, bob.getAddress(), 1440);
+			result = TransactionUtils.signAndImport(repository, invite, chloe);
+			assertEquals("Invite conversion should fail without join fee balance", ValidationResult.NO_BALANCE, result);
+			assertFalse("Invitee must not become a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+			assertTrue("Pending join request should remain", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+		}
+	}
+
+	/**
+	 * A group cannot be handed to the null owner with a non-zero join fee, because the fee would
+	 * be sent to an account that can never spend it.
+	 */
+	// 28
+	@Test
+	public void testNullOwnerUpdateWithJoinFeeRejected() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+			int groupId = createGroup(repository, alice, "test-group-null-owner-fee", 0L);
+
+			UpdateGroupTransactionData update = new UpdateGroupTransactionData(TestTransaction.generateBase(alice),
+					groupId, Group.NULL_OWNER_ADDRESS, "handover with fee", true,
+					ApprovalThreshold.ONE, 10, 1440, 500L);
+			ValidationResult result = TransactionUtils.signAndImport(repository, update, alice);
+			assertEquals("Null-owner update with a join fee must be rejected",
+					ValidationResult.INVALID_GROUP_JOIN_FEE, result);
+			assertEquals("Group owner must remain unchanged", alice.getAddress(),
+					repository.getGroupRepository().fromGroupId(groupId).getOwner());
 		}
 	}
 }

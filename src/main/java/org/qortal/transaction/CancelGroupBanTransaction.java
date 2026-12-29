@@ -112,13 +112,13 @@ public class CancelGroupBanTransaction extends Transaction {
 			}
 			// For regular groups, any admin can unban regular members.
 			// Owner and fellow-admin protections are enforced below.
+
+			// Can't unban group owner
+			if (getMember().getAddress().equals(groupData.getOwner()))
+				return ValidationResult.INVALID_GROUP_OWNER;
 		}
 
 		Account member = getMember();
-
-		// Can't unban group owner
-		if (member.getAddress().equals(groupData.getOwner()))
-			return ValidationResult.INVALID_GROUP_OWNER;
 
 		// Note: We don't check if the banned person was an admin because:
 		// 1. Non-owner admins can't ban other admins (protected in GroupBanTransaction)

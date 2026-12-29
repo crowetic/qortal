@@ -1,10 +1,13 @@
 package org.qortal.data.arbitrary;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import io.swagger.v3.oas.annotations.media.Schema;
 import org.qortal.arbitrary.metadata.ArbitraryDataTransactionMetadata;
 import org.qortal.arbitrary.misc.Category;
 
 import javax.xml.bind.annotation.XmlAccessType;
 import javax.xml.bind.annotation.XmlAccessorType;
+import javax.xml.bind.annotation.XmlTransient;
 import java.util.List;
 
 @XmlAccessorType(XmlAccessType.FIELD)
@@ -20,6 +23,15 @@ public class ArbitraryResourceMetadata {
 
     // Only included when updating database
     private ArbitraryResourceData arbitraryResourceData;
+
+    /**
+     * Metadata hash the cached row was built from. Internal bookkeeping only: the cache uses it
+     * to tell whether a row is current for the latest transaction's metadata file.
+     */
+    @XmlTransient
+    @JsonIgnore
+    @Schema(hidden = true)
+    private byte[] metadataHash;
 
     public ArbitraryResourceMetadata() {
     }
@@ -127,5 +139,13 @@ public class ArbitraryResourceMetadata {
     }
     public ArbitraryResourceData getArbitraryResourceData() {
         return this.arbitraryResourceData;
+    }
+
+    public byte[] getMetadataHash() {
+        return this.metadataHash;
+    }
+
+    public void setMetadataHash(byte[] metadataHash) {
+        this.metadataHash = metadataHash;
     }
 }

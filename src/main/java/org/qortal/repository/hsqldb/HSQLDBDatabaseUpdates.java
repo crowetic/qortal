@@ -1120,6 +1120,7 @@ public class HSQLDBDatabaseUpdates {
 							+ "name RegisteredName NOT NULL, identifier VARCHAR(64), "
 							+ "title VARCHAR(80), description VARCHAR(240), category VARCHAR(64), "
 							+ "tag1 VARCHAR(20), tag2 VARCHAR(20), tag3 VARCHAR(20), tag4 VARCHAR(20), tag5 VARCHAR(20), "
+							+ "metadata_hash VARBINARY(32), "
 							+ "PRIMARY KEY (service, name, identifier), FOREIGN KEY (service, name, identifier) "
 							+ "REFERENCES ArbitraryResourcesCache (service, name, identifier) ON DELETE CASCADE)");
 					// For finding metadata by title.
@@ -1225,6 +1226,15 @@ public class HSQLDBDatabaseUpdates {
 					stmt.execute("ALTER TABLE CreateGroupTransactions ADD COLUMN IF NOT EXISTS join_fee QortalAmount NOT NULL DEFAULT 0");
 					stmt.execute("ALTER TABLE UpdateGroupTransactions ADD COLUMN IF NOT EXISTS new_join_fee QortalAmount NOT NULL DEFAULT 0");
 					stmt.execute("ALTER TABLE JoinGroupTransactions ADD COLUMN IF NOT EXISTS join_fee QortalAmount NOT NULL DEFAULT 0");
+					break;
+
+				case 59:
+					// Metadata rows record the metadata hash they were built from, so a stale row
+					// cannot hide a newer metadata file. The repair sweep also pages by service, so
+					// replace the three-column cursor index with the matching four-column one.
+					stmt.execute("ALTER TABLE ArbitraryMetadataCache ADD COLUMN IF NOT EXISTS metadata_hash VARBINARY(32)");
+					stmt.execute("DROP INDEX IF EXISTS ArbitraryResourcesCreatedNameIdIndex");
+					stmt.execute("CREATE INDEX IF NOT EXISTS ArbitraryResourcesCreatedNameIdIndex ON ArbitraryResourcesCache (created_when, name, identifier, service)");
 					break;
 
 				default:

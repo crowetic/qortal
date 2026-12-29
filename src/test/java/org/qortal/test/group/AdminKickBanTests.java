@@ -18,6 +18,9 @@ import org.qortal.test.common.transaction.TestTransaction;
 import org.qortal.transaction.Transaction;
 import org.qortal.transaction.Transaction.ValidationResult;
 
+import org.qortal.group.Group;
+import org.qortal.group.Group.ApprovalThreshold;
+
 import static org.junit.Assert.*;
 
 /**
@@ -526,7 +529,63 @@ public void testOwnerCanUnbanAnyone() throws DataException {
 	}
 }
 
+/**
+* Test 7.5: Pre-trigger, an unban dated inside a ban window remains valid after the banned
+* member receives ownership once the ban has expired.
+* The owner-unban restriction only applies from adminCanKickBanHeight onward; before that the
+* only requirement is that the unban creator is the group's current owner.
+*/
+@Test
+public void testPreTriggerOwnerHandoverUnbanInsideBanWindow() throws DataException {
+	try (final Repository repository = RepositoryManager.getRepository()) {
+		int currentHeight = repository.getBlockRepository().getBlockchainHeight();
+		assertTrue("Test chain should start before adminCanKickBanHeight height",
+			currentHeight < ADMIN_CAN_KICK_BAN_HEIGHT);
+
+		PrivateKeyAccount alice = Common.getTestAccount(repository, ALICE);
+		PrivateKeyAccount bob = Common.getTestAccount(repository, BOB);
+
+		// Alice creates an open group (she becomes owner), Bob joins and becomes an admin.
+		int groupId = createGroup(repository, alice, "test-pre-trigger-handover-unban", true);
+		joinGroup(repository, bob, groupId);
+		addAdmin(repository, alice, groupId, bob.getAddress());
+		assertTrue(isAdmin(repository, bob.getAddress(), groupId));
+
+		// Alice (owner) bans Bob for 10 seconds.
+		BaseTransactionData banBase = TestTransaction.generateBase(alice);
+		long banTimestamp = banBase.getTimestamp();
+		GroupBanTransactionData banTransactionData = new GroupBanTransactionData(banBase, groupId,
+			bob.getAddress(), "temporary ban", 10);
+		TransactionUtils.signAndMint(repository, banTransactionData, alice);
+		assertTrue(isBanned(repository, bob.getAddress(), groupId));
+
+		// Once the ban has expired, Alice transfers ownership to Bob.
+		long handoverTimestamp = banTimestamp + 11_000L;
+		UpdateGroupTransactionData updateTransactionData = new UpdateGroupTransactionData(
+			baseWithTimestamp(alice, handoverTimestamp), groupId, bob.getAddress(), "handover", true,
+			ApprovalThreshold.ONE, 10, 1440, 0L);
+		TransactionUtils.signAndMint(repository, updateTransactionData, alice);
+		assertEquals(bob.getAddress(), repository.getGroupRepository().getOwner(groupId));
+
+		// Bob's unban is dated inside the 10-second ban window but arrives in a later block.
+		long unbanTimestamp = banTimestamp + 5_000L;
+		CancelGroupBanTransactionData unbanTransactionData = new CancelGroupBanTransactionData(
+			baseWithTimestamp(bob, unbanTimestamp), groupId, bob.getAddress());
+		ValidationResult result = TransactionUtils.signAndImport(repository, unbanTransactionData, bob);
+		assertEquals(ValidationResult.OK, result);
+		BlockUtils.mintBlock(repository);
+
+		// Ban should be cleared.
+		assertFalse(isBanned(repository, bob.getAddress(), groupId));
+	}
+}
+
 // Helper methods
+
+	private BaseTransactionData baseWithTimestamp(PrivateKeyAccount account, long timestamp) throws DataException {
+		return new BaseTransactionData(timestamp, Group.NO_GROUP, account.getLastReference(),
+			account.getPublicKey(), BlockChain.getInstance().getUnitFeeAtTimestamp(timestamp), null);
+	}
 
 	private int createGroup(Repository repository, PrivateKeyAccount owner, String groupName, boolean isOpen) throws DataException {
 		return GroupUtils.createGroup(repository, owner, groupName, isOpen);
