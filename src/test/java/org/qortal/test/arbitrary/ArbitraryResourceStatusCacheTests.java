@@ -47,7 +47,7 @@ public class ArbitraryResourceStatusCacheTests extends Common {
     private static void save(Repository repository, Service service, String name, String identifier) throws DataException {
         ArbitraryResourceData resource = new ArbitraryResourceData(service, name, identifier);
         resource.created = 1L;
-        resource.size = 1;
+        resource.size = 1L;
         repository.getArbitraryRepository().save(resource);
         repository.saveChanges();
     }
