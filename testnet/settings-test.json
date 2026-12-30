@@ -11,25 +11,23 @@
   "dogecoinNet": "TEST3",
   "digibyteNet": "TEST3",
   "ravencoinNet": "TEST3",
+  "pirateChainNet": "TEST3",
+  "wallets": {
+    "ARRR": false
+  },
+  "autoUpdateEnabled": false,
   "repositoryPath": "db-testnet",
   "blockchainConfig": "testchain.json",
   "minBlockchainPeers": 1,
-  "apiDocumentationEnabled": true,
-  "apiRestricted": false,
+  "apiDocumentationEnabled": false,
+  "apiRestricted": true,
   "bootstrap": false,
   "maxPeerConnectionTime": 999999999,
-  "localAuthBypassEnabled": true,
+  "localAuthBypassEnabled": false,
   "recoveryModeTimeout": 0,
-  "uiLocalServers": [
-    "localhost",
-    "127.0.0.1",
-    "0.0.0.0/0",
-    "::/0"
-  ],
+  "apiWhitelistEnabled": true,
   "apiWhitelist": [
-    "localhost",
     "127.0.0.1",
-    "0.0.0.0/0",
-    "::/0"
+    "::1"
   ]
 }

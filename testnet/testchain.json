@@ -81,6 +81,7 @@
 		"minutesPerBlock": 1
 	},
 	"featureTriggers": {
+		"atValidateHeight": 0,
 		"atFindNextTransactionFix": 0,
 		"newBlockSigHeight": 0,
 		"shareBinFix": 0,
