@@ -15,11 +15,13 @@ import org.qortal.arbitrary.misc.Category;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.block.BlockChain;
 import org.qortal.controller.arbitrary.ArbitraryDataManager;
+import org.qortal.crypto.Crypto;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.RegisterNameTransactionData;
 import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
 import org.qortal.repository.RepositoryManager;
+import org.qortal.settings.Settings;
 import org.qortal.test.common.ArbitraryUtils;
 import org.qortal.test.common.BlockUtils;
 import org.qortal.test.common.Common;
@@ -31,6 +33,7 @@ import org.qortal.utils.Base58;
 import org.qortal.utils.NTP;
 
 import java.io.IOException;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -38,6 +41,8 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.Assert.*;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.when;
 
 public class ArbitraryMetadataEditTests extends Common {
 
@@ -105,6 +110,107 @@ public class ArbitraryMetadataEditTests extends Common {
             assertEquals(Category.QORTAL, metadata.getCategory());
 
             assertContentMatches(sitePath, null);
+        }
+    }
+
+    @Test
+    public void testPartialEditRequiresOriginalMetadata() throws Exception {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            registerName(repository, alice);
+            ArbitraryTransactionData original = publish(repository, alice, generateWebsite(), null,
+                    "Original", "Keep this", null, Category.QORTAL);
+            Path file = ArbitraryDataFile.fromHash(original.getMetadataHash(), original.getSignature()).getFilePath();
+            byte[] saved = Files.readAllBytes(file);
+            ArbitraryDataMetadataEditor editor = newEditor(repository, alice, null, "New title", null, null, null);
+
+            editor.build();
+            assertNotNull(editor.getArbitraryTransactionData());
+            assertNotNull(editor.getArbitraryDataFile());
+            try {
+                Files.delete(file);
+                assertMetadataUnavailable(editor);
+                Files.writeString(file, "{");
+                assertMetadataUnavailable(editor);
+                Files.writeString(file, "{}");
+                assertMetadataUnavailable(editor);
+            } finally {
+                Files.write(file, saved);
+            }
+            editor.build();
+            assertNotNull(editor.getArbitraryTransactionData());
+        }
+    }
+
+    @Test
+    public void testVerifiedMetadataStillRequiresValidJson() throws IOException {
+        Path file = Files.createTempFile("metadata", ".json");
+        try {
+            byte[] incomplete = "{".getBytes(StandardCharsets.UTF_8);
+            Files.write(file, incomplete);
+            new ArbitraryDataTransactionMetadata(file).readVerified(Crypto.digest(incomplete));
+            fail("Expected an incomplete JSON document to be rejected");
+        } catch (DataException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("Invalid transaction metadata"));
+        } finally {
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void testVerifiedMetadataRejectsInvalidUtf8() throws IOException, DataException {
+        Path file = Files.createTempFile("metadata", ".json");
+        try {
+            byte[] bytes = "{\"title\":\"x\"}".getBytes(StandardCharsets.UTF_8);
+            bytes[bytes.length - 3] = (byte) 0xff;
+            Files.write(file, bytes);
+            new ArbitraryDataTransactionMetadata(file).readVerified(Crypto.digest(bytes));
+            fail("Expected invalid UTF-8 to be rejected");
+        } catch (CharacterCodingException expected) {
+            // Do not replace the original title with a replacement character.
+        } finally {
+            Files.deleteIfExists(file);
+        }
+    }
+
+    private static void assertMetadataUnavailable(ArbitraryDataMetadataEditor editor) {
+        try {
+            editor.build();
+            fail("Expected edit to wait for original metadata");
+        } catch (DataException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("existing metadata"));
+        }
+        assertNull(editor.getArbitraryTransactionData());
+        assertNull(editor.getArbitraryDataFile());
+    }
+
+    @Test
+    public void testEmptyCopyCleansOnlyItsOwnWorkspace() throws Exception {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            registerName(repository, alice);
+            publish(repository, alice, generateWebsite(), null, "Original", null, null, null);
+            Path base = Path.of(Settings.getInstance().getTempDataPath(), "metadata-edit");
+            Path empty = Files.createTempDirectory(Files.createDirectories(base), "other-");
+            try (var readers = mockConstruction(ArbitraryDataReader.class,
+                    (reader, context) -> when(reader.getFilePath()).thenReturn(empty))) {
+                long before;
+                try (var paths = Files.list(base)) {
+                    before = paths.count();
+                }
+                try {
+                    newEditor(repository, alice, null, "Changed", null, null, null).build();
+                    fail("Expected empty copy to fail");
+                } catch (DataException e) {
+                    assertTrue(e.getMessage(), e.getMessage().contains("no data"));
+                }
+                assertTrue(Files.isDirectory(empty));
+                try (var paths = Files.list(base)) {
+                    assertEquals(before, paths.count());
+                }
+            } finally {
+                Files.deleteIfExists(empty);
+            }
         }
     }
 

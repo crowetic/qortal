@@ -4,10 +4,14 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.qortal.arbitrary.misc.Category;
+import org.qortal.crypto.Crypto;
 import org.qortal.repository.DataException;
 import org.qortal.utils.Base58;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -32,6 +36,20 @@ public class ArbitraryDataTransactionMetadata extends ArbitraryDataMetadata {
     public ArbitraryDataTransactionMetadata(Path filePath) {
         super(filePath);
 
+    }
+
+    /** Parse only the bytes referenced by the transaction, without reopening the file. */
+    public void readVerified(byte[] expectedHash) throws IOException, DataException {
+        byte[] bytes = Files.readAllBytes(this.filePath);
+        if (!Arrays.equals(expectedHash, Crypto.digest(bytes))) {
+            throw new DataException("Metadata hash mismatch");
+        }
+        this.jsonString = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        try {
+            this.readJson();
+        } catch (JSONException e) {
+            throw new DataException("Invalid transaction metadata", e);
+        }
     }
 
     @Override

@@ -33,6 +33,7 @@ import java.util.stream.Stream;
  * node must hold (or be able to fetch) the resource's data.
  *
  * Any metadata field passed as null (or empty) keeps its existing value.
+ * An edit requires a readable copy of any metadata referenced by the latest transaction.
  */
 public class ArbitraryDataMetadataEditor {
 
@@ -76,6 +77,7 @@ public class ArbitraryDataMetadataEditor {
     }
 
     public void build() throws DataException {
+        this.transactionBuilder = null;
         if (this.name == null || this.service == null) {
             throw new DataException("Missing name or service");
         }
@@ -120,9 +122,13 @@ public class ArbitraryDataMetadataEditor {
             throw new DataException("Unable to build existing resource");
         }
 
-        Path workingPath = null;
+        Path tempDir = null;
         try {
-            workingPath = this.copyWithoutQortalDirectory(builtPath);
+            Path baseDir = Paths.get(Settings.getInstance().getTempDataPath(), "metadata-edit");
+            Files.createDirectories(baseDir);
+            tempDir = Files.createTempDirectory(baseDir, "edit-");
+            Path workingPath = tempDir.resolve("data");
+            this.copyWithoutQortalDirectory(builtPath, workingPath);
 
             ArbitraryDataTransactionBuilder builder = new ArbitraryDataTransactionBuilder(this.repository,
                     this.publicKey58, this.fee, workingPath, this.name, Method.PUT, this.service, this.identifier,
@@ -134,44 +140,35 @@ public class ArbitraryDataMetadataEditor {
         } catch (IOException e) {
             throw new DataException(String.format("Unable to prepare resource for republishing: %s", e.getMessage()));
         } finally {
-            if (workingPath != null) {
+            if (tempDir != null) {
                 try {
-                    FilesystemUtils.safeDeleteDirectory(workingPath.getParent(), true);
+                    if (!FilesystemUtils.safeDeleteDirectory(tempDir, false)) {
+                        LOGGER.warn("Could not remove metadata edit directory {}", tempDir);
+                    }
                 } catch (IOException e) {
-                    LOGGER.info("Unable to delete temporary directory {}: {}", workingPath, e.getMessage());
+                    LOGGER.warn("Unable to delete temporary directory {}: {}", tempDir, e.getMessage());
                 }
             }
         }
     }
 
-    private ArbitraryDataTransactionMetadata loadExistingMetadata(ArbitraryTransactionData transactionData) {
+    private ArbitraryDataTransactionMetadata loadExistingMetadata(ArbitraryTransactionData transactionData) throws DataException {
         byte[] metadataHash = transactionData.getMetadataHash();
         if (metadataHash == null) {
             return null;
         }
         try {
             ArbitraryDataFile metadataFile = ArbitraryDataFile.fromHash(metadataHash, transactionData.getSignature());
-            if (!metadataFile.exists()) {
-                return null;
-            }
             ArbitraryDataTransactionMetadata metadata = new ArbitraryDataTransactionMetadata(metadataFile.getFilePath());
-            metadata.read();
+            metadata.readVerified(metadataHash);
             return metadata;
         } catch (DataException | IOException e) {
-            LOGGER.info("Unable to read existing metadata: {}", e.getMessage());
-            return null;
+            throw new DataException("Unable to verify existing metadata. Reload the resource and try again.", e);
         }
     }
 
-    /**
-     * Copies the built resource into a new temporary directory, excluding the
-     * internal .qortal folder, and returns the path of the copy.
-     */
-    private Path copyWithoutQortalDirectory(Path source) throws IOException, DataException {
-        Path baseDir = Paths.get(Settings.getInstance().getTempDataPath(), "metadata-edit");
-        Files.createDirectories(baseDir);
-        Path tempDir = Files.createTempDirectory(baseDir, "edit-");
-        Path dest = tempDir.resolve("data");
+    /** The caller owns the temporary directory even when copying fails. */
+    private void copyWithoutQortalDirectory(Path source, Path dest) throws IOException, DataException {
         Files.createDirectories(dest);
 
         Path qortalDir = source.resolve(".qortal");
@@ -196,7 +193,6 @@ public class ArbitraryDataMetadataEditor {
         if (FilesystemUtils.isDirectoryEmpty(dest)) {
             throw new DataException("Existing resource has no data");
         }
-        return dest;
     }
 
     public void computeNonce() throws DataException {
