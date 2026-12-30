@@ -1664,8 +1664,6 @@ public class Synchronizer extends Thread {
 
                 LOGGER.trace(String.format("Processed block height %d, sig %.8s", newBlock.getBlockData().getHeight(), Base58.encode(newBlock.getBlockData().getSignature())));
 
-                Controller.getInstance().onNewBlock(newBlock.getBlockData());
-
                 // Update latestPeerSignature so that subsequent batches start requesting from the correct block
                 latestPeerSignature = newBlock.getSignature();
             }
@@ -1674,9 +1672,11 @@ public class Synchronizer extends Thread {
                 repository.rollbackToSavepoint();
                 return errorCode;
             }
-            else{
-                repository.saveChanges();
-            }
+
+            repository.saveChanges();
+            // Make the batch visible to listeners only after every block has committed.
+            for (Block committedBlock : blocks)
+                Controller.getInstance().onNewBlock(committedBlock.getBlockData());
         }
         return SynchronizationResult.OK;
     }
