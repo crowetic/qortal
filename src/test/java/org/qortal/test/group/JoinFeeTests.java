@@ -64,12 +64,6 @@ public class JoinFeeTests extends Common {
 			mintBlock(repository);
 	}
 
-	/** Advance until the chain is at the requested height. */
-	private static void reachHeight(Repository repository, int targetHeight) throws DataException {
-		while (repository.getBlockRepository().getBlockchainHeight() < targetHeight)
-			mintBlock(repository);
-	}
-
 	private static CreateGroupTransactionData buildCreateGroup(PrivateKeyAccount owner, String groupName, boolean isOpen,
 			long joinFee) throws DataException {
 		return new CreateGroupTransactionData(TestTransaction.generateBase(owner), groupName,
