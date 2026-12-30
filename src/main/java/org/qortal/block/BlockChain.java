@@ -97,7 +97,9 @@ public class BlockChain {
 		mintedBlocksAdjustmentRemovalHeight,
 		atValidateHeight,
 		onlineAccountsSignatureV2Height,
-		assetOrderBoundsHeight
+		assetOrderBoundsHeight,
+		paymentValidationHeight,
+		multiPaymentBalanceHeight
 	}
 
     // V5.5 Default List of Historic Triggers
@@ -360,6 +362,8 @@ public class BlockChain {
 		defaultFeatureTriggerHeight.put(FeatureTrigger.mintedBlocksAdjustmentRemovalHeight, 2206300L);
 		defaultFeatureTriggerHeight.put(FeatureTrigger.onlineAccountsSignatureV2Height, 9999999999999L);
 		defaultFeatureTriggerHeight.put(FeatureTrigger.assetOrderBoundsHeight, 9999999999999L);
+		defaultFeatureTriggerHeight.put(FeatureTrigger.paymentValidationHeight, Long.MAX_VALUE);
+		defaultFeatureTriggerHeight.put(FeatureTrigger.multiPaymentBalanceHeight, Long.MAX_VALUE);
 
 		try  {
 			// Attempt to unmarshal JSON stream to BlockChain config
@@ -717,6 +721,14 @@ public class BlockChain {
 
 	public int getAtValidateHeight() {
 		return this.featureTriggers.get(FeatureTrigger.atValidateHeight.name()).intValue();
+	}
+
+	public long getPaymentValidationHeight() {
+		return this.featureTriggers.get(FeatureTrigger.paymentValidationHeight.name());
+	}
+
+	public long getMultiPaymentBalanceHeight() {
+		return this.featureTriggers.get(FeatureTrigger.multiPaymentBalanceHeight.name());
 	}
 
 	public long getAssetOrderBoundsHeight() {

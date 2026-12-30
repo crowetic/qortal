@@ -2,6 +2,7 @@ package org.qortal.transaction;
 
 import org.qortal.account.Account;
 import org.qortal.asset.Asset;
+import org.qortal.block.BlockChain;
 import org.qortal.data.PaymentData;
 import org.qortal.data.transaction.MultiPaymentTransactionData;
 import org.qortal.data.transaction.TransactionData;
@@ -51,10 +52,12 @@ public class MultiPaymentTransaction extends Transaction {
 		if (payments.isEmpty() || payments.size() > MAX_PAYMENTS_COUNT)
 			return ValidationResult.INVALID_PAYMENTS_COUNT;
 
-		Account sender = getSender();
-
-		// Check sender has enough funds for fee
-		if (sender.getConfirmedBalance(Asset.QORT) > this.multiPaymentTransactionData.getFee())
+		// Keep historical acceptance until multi-payment storage is ready and
+		// the shared validator checks the full QORT total (including the fee).
+		BlockChain chain = BlockChain.getInstance();
+		long activation = Math.max(chain.getPaymentValidationHeight(), chain.getMultiPaymentBalanceHeight());
+		boolean legacy = activation == Long.MAX_VALUE || this.repository.getBlockRepository().getBlockchainHeight() + 1L < activation;
+		if (legacy && getSender().getConfirmedBalance(Asset.QORT) > this.multiPaymentTransactionData.getFee())
 			return ValidationResult.NO_BALANCE;
 
 		return new Payment(this.repository).isValid(this.multiPaymentTransactionData.getSenderPublicKey(), payments, this.multiPaymentTransactionData.getFee());

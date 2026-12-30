@@ -3,6 +3,7 @@ package org.qortal.payment;
 import org.qortal.account.Account;
 import org.qortal.account.PublicKeyAccount;
 import org.qortal.asset.Asset;
+import org.qortal.block.BlockChain;
 import org.qortal.crypto.Crypto;
 import org.qortal.data.PaymentData;
 import org.qortal.data.asset.AssetData;
@@ -29,6 +30,12 @@ public class Payment {
 
 	// Processing
 
+
+	/** Use the candidate block height for both unconfirmed and block validation. */
+	private boolean isPaymentValidationFixActive() throws DataException {
+		long activation = BlockChain.getInstance().getPaymentValidationHeight();
+		return activation != Long.MAX_VALUE && this.repository.getBlockRepository().getBlockchainHeight() + 1L >= activation;
+	}
 
 	// isValid
 
@@ -94,8 +101,12 @@ public class Payment {
 			if (!assetData.isDivisible() && paymentData.getAmount() % Amounts.MULTIPLIER != 0)
 				return ValidationResult.INVALID_AMOUNT;
 
-			// Set or add amount into amounts-by-asset map
-			amountsByAssetId.compute(paymentData.getAssetId(), (assetId, amount) -> amount == null ? paymentData.getAmount() : amount + paymentData.getAmount());
+			// After activation the running total and each amount are nonnegative.
+			long previous = amountsByAssetId.getOrDefault(paymentData.getAssetId(), 0L);
+			if (paymentData.getAmount() > Long.MAX_VALUE - previous && isPaymentValidationFixActive())
+				return ValidationResult.NO_BALANCE;
+
+			amountsByAssetId.put(paymentData.getAssetId(), previous + paymentData.getAmount());
 		}
 
 		// Check sender has enough of each asset
