@@ -29,6 +29,20 @@ Building the future one block at a time. Welcome to Qortal.
 - Wrap in shell script, add JVM flags, redirection, backgrounding, etc. as necessary.
 - Or use supplied example shell script: *start.sh*
 
+## Node-local JSON backups
+
+Core saves `TradeBotStates.json`, `TradeBotStatesArchive.json` and `MintingAccounts.json`
+in `qortal-backup` by default. Set `exportPath` to choose another directory.
+Use a filesystem that supports atomic replacement within that directory.
+Core writes and flushes each file separately before replacing its previous copy.
+If one export fails, the other files may already have been updated.
+
+If Core detects a malformed trade archive, it saves the original bytes as
+`TradeBotStatesArchive.damaged-<UUID>.json` before rebuilding from current trade records.
+If that copy fails, Core leaves the archive in place. Trades present only in the damaged
+file require manual recovery. Keep the entire directory private, including damaged
+copies and temporary files. These files can contain private keys.
+
 ## Docker Build / Run
 
 - Copy env template: `cp .env.example .env`

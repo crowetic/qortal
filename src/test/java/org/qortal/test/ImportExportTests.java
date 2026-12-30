@@ -18,6 +18,8 @@ import org.qortal.crosschain.SupportedBlockchain;
 import org.qortal.crypto.Crypto;
 import org.qortal.data.account.MintingAccountData;
 import org.qortal.data.crosschain.TradeBotData;
+import org.qortal.repository.AccountRepository;
+import org.qortal.repository.CrossChainRepository;
 import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
 import org.qortal.repository.RepositoryManager;
@@ -29,6 +31,8 @@ import org.qortal.utils.Triple;
 
 import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -37,6 +41,8 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.Assert.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class ImportExportTests extends Common {
 
@@ -51,6 +57,107 @@ public class ImportExportTests extends Common {
         this.deleteExportDirectory();
     }
 
+
+    @Test
+    public void invalidTextInsideJsonIsPreserved() throws Exception {
+        org.junit.Assume.assumeTrue(Charset.defaultCharset().equals(StandardCharsets.UTF_8));
+        Path directory = HSQLDBImportExport.getExportDirectory(true);
+        Path archive = directory.resolve("TradeBotStatesArchive.json");
+        byte[] original = "[{\"tradePrivateKey\":\"fixture\"}]".getBytes(StandardCharsets.UTF_8);
+        original[original.length - 4] = (byte) 0xff;
+        Files.write(archive, original);
+        try (Repository repository = RepositoryManager.getRepository()) {
+            HSQLDBImportExport.backupTradeBotStates(repository, null);
+        }
+        try (var files = Files.newDirectoryStream(directory, "TradeBotStatesArchive.damaged-*.json")) {
+            assertArrayEquals(original, Files.readAllBytes(files.iterator().next()));
+        }
+    }
+
+    @Test
+    public void slowerExportCannotReplaceNewerTradeOrMintingSnapshots() throws Exception {
+        Path directory = HSQLDBImportExport.getExportDirectory(true);
+        Repository slow = mock(Repository.class);
+        CrossChainRepository trades = mock(CrossChainRepository.class);
+        AccountRepository accounts = mock(AccountRepository.class);
+        when(slow.getCrossChainRepository()).thenReturn(trades);
+        when(slow.getAccountRepository()).thenReturn(accounts);
+
+        try (Repository newer = RepositoryManager.getRepository()) {
+            TradeBotData latest = createTradeBotData(newer);
+            TradeBotData historical = createTradeBotData(newer);
+            // The newer snapshot omits the historical trade, so the slower read should
+            // still replace its archived version, but not the newer active trade.
+            TradeBotData prior = mock(TradeBotData.class);
+            when(prior.toJson()).thenReturn(historical.toJson().put("stale", true));
+            HSQLDBImportExport.backupTradeBotStates(newer, List.of(prior));
+            TradeBotData old = mock(TradeBotData.class);
+            when(old.toJson()).thenReturn(latest.toJson().put("stale", true));
+
+            // Finish a second export during the first read, without relying on thread timing.
+            when(trades.getAllTradeBotData()).thenAnswer(call -> {
+                HSQLDBImportExport.backupTradeBotStates(newer, List.of(latest));
+                return List.of(old, historical);
+            });
+            HSQLDBImportExport.backupTradeBotStates(slow, null);
+            JSONArray current = new JSONObject(Files.readString(directory.resolve("TradeBotStates.json"))).getJSONArray("data");
+            assertEquals(1, current.length());
+            assertFalse(current.getJSONObject(0).has("stale"));
+            JSONArray archive = new JSONObject(Files.readString(directory.resolve("TradeBotStatesArchive.json"))).getJSONArray("data");
+            assertEquals(2, archive.length());
+            assertFalse(archive.getJSONObject(0).has("stale"));
+            assertFalse(archive.getJSONObject(1).has("stale"));
+
+            when(accounts.getMintingAccounts()).thenAnswer(call -> {
+                HSQLDBImportExport.backupMintingAccounts(newer);
+                return List.of(createMintingAccountData());
+            });
+            HSQLDBImportExport.backupMintingAccounts(slow);
+            JSONObject minting = new JSONObject(Files.readString(directory.resolve("MintingAccounts.json")));
+            assertEquals(0, minting.getJSONArray("data").length());
+        }
+    }
+
+    @Test
+    public void damagedArchiveIsPreservedBeforeRebuilding() throws Exception {
+        Path directory = HSQLDBImportExport.getExportDirectory(true);
+        Path archive = directory.resolve("TradeBotStatesArchive.json");
+        byte[] damaged = "{\"data\":[".getBytes(StandardCharsets.UTF_8);
+        Files.write(archive, damaged);
+        try (Repository repository = RepositoryManager.getRepository()) {
+            TradeBotData trade = createTradeBotData(repository);
+            HSQLDBImportExport.backupTradeBotStates(repository, List.of(trade));
+            repository.exportNodeLocalData();
+            assertTrue(Files.isRegularFile(directory.resolve("MintingAccounts.json")));
+            JSONObject rebuilt = new JSONObject(Files.readString(archive));
+            assertEquals("archive", rebuilt.getString("dataset"));
+            assertEquals(1, rebuilt.getJSONArray("data").length());
+            assertEquals(0, new JSONObject(Files.readString(directory.resolve("TradeBotStates.json")))
+                    .getJSONArray("data").length());
+            try (var files = Files.newDirectoryStream(directory, "TradeBotStatesArchive.damaged-*.json")) {
+                var iterator = files.iterator();
+                assertTrue(iterator.hasNext());
+                assertArrayEquals(damaged, Files.readAllBytes(iterator.next()));
+                assertFalse(iterator.hasNext());
+            }
+        }
+    }
+
+    @Test
+    public void legacyArchiveSurvivesConversionAndDuplicateExports() throws Exception {
+        Path archive = HSQLDBImportExport.getExportDirectory(true).resolve("TradeBotStatesArchive.json");
+        try (Repository repository = RepositoryManager.getRepository()) {
+            TradeBotData previous = createTradeBotData(repository);
+            TradeBotData current = createTradeBotData(repository);
+            Files.writeString(archive, new JSONArray().put(previous.toJson()).toString());
+            HSQLDBImportExport.backupTradeBotStates(repository, List.of(current));
+            HSQLDBImportExport.backupTradeBotStates(repository, List.of(current));
+            JSONArray data = new JSONObject(Files.readString(archive)).getJSONArray("data");
+            assertEquals(2, data.length());
+            assertTrue(previous.toJson().getString("tradePrivateKey")
+                    .equals(data.getJSONObject(1).getString("tradePrivateKey")));
+        }
+    }
 
     @Test
     public void testExportAndImportTradeBotStates() throws DataException, IOException {

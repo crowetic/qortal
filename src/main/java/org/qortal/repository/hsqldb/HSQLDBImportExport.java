@@ -7,195 +7,160 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import org.qortal.data.account.MintingAccountData;
 import org.qortal.data.crosschain.TradeBotData;
-import org.qortal.repository.Bootstrap;
 import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
 import org.qortal.settings.Settings;
 import org.qortal.utils.Base58;
 import org.qortal.utils.Triple;
 
-import java.io.File;
 import java.io.FileNotFoundException;
-import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class HSQLDBImportExport {
 
-    private static final Logger LOGGER = LogManager.getLogger(Bootstrap.class);
+    private static final Logger LOGGER = LogManager.getLogger(HSQLDBImportExport.class);
+
+    // Sequence snapshots without holding a file lock during database reads.
+    private static final AtomicLong EXPORT_SEQUENCE = new AtomicLong();
+    private static final Object TRADE_BACKUP_LOCK = new Object();
+    private static final Object MINTING_BACKUP_LOCK = new Object();
+    private static long lastCurrentExport;
+    // Only retain per-trade ordering while snapshots overlap.
+    private static final Map<String, Long> archiveVersions = new HashMap<>();
+    private static int activeTradeExports;
+    private static long lastMintingExport;
 
     public static void backupTradeBotStates(Repository repository, List<TradeBotData> additional) throws DataException {
-        HSQLDBImportExport.backupCurrentTradeBotStates(repository, additional);
-        HSQLDBImportExport.backupArchivedTradeBotStates(repository, additional);
+        long sequence;
+        synchronized (TRADE_BACKUP_LOCK) {
+            sequence = EXPORT_SEQUENCE.incrementAndGet();
+            activeTradeExports++;
+        }
+        try {
+            Path directory = getExportDirectory(true);
+            JSONArray current = new JSONArray();
+            for (TradeBotData state : repository.getCrossChainRepository().getAllTradeBotData())
+                current.put(state.toJson());
+            if (additional != null) {
+                for (TradeBotData state : additional)
+                    current.put(state.toJson());
+            }
 
+            synchronized (TRADE_BACKUP_LOCK) {
+                if (sequence > lastCurrentExport) {
+                    writeBackup(directory.resolve("TradeBotStates.json"), "tradeBotStates", "current", current);
+                    lastCurrentExport = sequence;
+                }
+
+                // An older export may still contain a trade that was never stored in the database.
+                Path archive = directory.resolve("TradeBotStatesArchive.json");
+                updateArchive(archive, current, sequence);
+            }
+        } catch (IOException e) {
+            throw new DataException("Unable to export trade bot states from repository", e);
+        } finally {
+            synchronized (TRADE_BACKUP_LOCK) {
+                if (--activeTradeExports == 0)
+                    archiveVersions.clear();
+            }
+        }
         LOGGER.info("Exported sensitive/node-local data: trade bot states");
     }
 
-    public static void backupMintingAccounts(Repository repository) throws DataException {
-        HSQLDBImportExport.backupCurrentMintingAccounts(repository);
+    private static void writeBackup(Path path, String type, String dataset, JSONArray data) throws IOException {
+        JSONObject wrapper = new JSONObject();
+        wrapper.put("type", type);
+        wrapper.put("dataset", dataset);
+        wrapper.put("data", data);
+        // Match the existing importer and legacy FileWriter encoding.
+        AtomicBackup.replace(path, wrapper.toString(2).getBytes(Charset.defaultCharset()));
+    }
 
+    private static void updateArchive(Path archive, JSONArray current, long sequence) throws IOException {
+        JSONArray previous = readArchive(archive);
+        JSONArray merged = new JSONArray();
+        Set<String> updated = new HashSet<>();
+        for (int i = 0; i < current.length(); i++) {
+            JSONObject state = current.getJSONObject(i);
+            String key = state.getString("tradePrivateKey");
+            if (sequence > archiveVersions.getOrDefault(key, 0L)) {
+                updated.add(key);
+                merged.put(state);
+            }
+        }
+        for (int i = 0; i < previous.length(); i++) {
+            JSONObject state = previous.getJSONObject(i);
+            if (!updated.contains(state.getString("tradePrivateKey")))
+                merged.put(state);
+        }
+
+        writeBackup(archive, "tradeBotStates", "archive", merged);
+        if (activeTradeExports > 1)
+            for (String key : updated)
+                archiveVersions.put(key, sequence);
+    }
+
+    private static JSONArray readArchive(Path archive) throws IOException {
+        byte[] original;
+        try {
+            original = Files.readAllBytes(archive);
+        } catch (NoSuchFileException missing) {
+            return new JSONArray();
+        }
+
+        try {
+            String json = Charset.defaultCharset().newDecoder().decode(ByteBuffer.wrap(original)).toString();
+            Triple<String, String, JSONArray> parsed = parseJSONString(json);
+            if (!"tradeBotStates".equals(parsed.getA()) || !"archive".equals(parsed.getB()))
+                throw new DataException("Unexpected trade archive format");
+
+            JSONArray previous = parsed.getC();
+            for (int i = 0; i < previous.length(); i++)
+                previous.getJSONObject(i).getString("tradePrivateKey");
+            return previous;
+        } catch (CharacterCodingException | DataException | JSONException invalid) {
+            // Keep the exact bytes for manual recovery. Never log the JSON or its values.
+            Path preserved = archive.resolveSibling("TradeBotStatesArchive.damaged-" + UUID.randomUUID() + ".json");
+            AtomicBackup.replace(preserved, original);
+            LOGGER.warn("Invalid trade archive preserved at {}. Rebuilding from current states only.", preserved);
+            return new JSONArray();
+        }
+    }
+
+    public static void backupMintingAccounts(Repository repository) throws DataException {
+        long sequence = EXPORT_SEQUENCE.incrementAndGet();
+        Path directory = getExportDirectory(true);
+        JSONArray current = new JSONArray();
+        for (MintingAccountData account : repository.getAccountRepository().getMintingAccounts())
+            current.put(account.toJson());
+
+        try {
+            synchronized (MINTING_BACKUP_LOCK) {
+                if (sequence <= lastMintingExport)
+                    return;
+                writeBackup(directory.resolve("MintingAccounts.json"), "mintingAccounts", "current", current);
+                lastMintingExport = sequence;
+            }
+        } catch (IOException e) {
+            throw new DataException("Unable to export minting accounts from repository", e);
+        }
         LOGGER.info("Exported sensitive/node-local data: minting accounts");
     }
-
-
-    /* Trade bot states */
-
-    /**
-     * Backs up the trade bot states currently in the repository, without combining them with past ones
-     * @param repository
-     * @param additional - any optional extra trade bot states to include in the backup
-     * @throws DataException
-     */
-    private static void backupCurrentTradeBotStates(Repository repository, List<TradeBotData> additional) throws DataException {
-        try {
-            Path backupDirectory = HSQLDBImportExport.getExportDirectory(true);
-
-            // Load current trade bot data
-            List<TradeBotData> allTradeBotData = repository.getCrossChainRepository().getAllTradeBotData();
-
-
-            // Add any additional entries if specified
-            if (additional != null && !additional.isEmpty()) {
-                allTradeBotData.addAll(additional);
-            }
-
-            // Convert them to JSON objects
-            JSONArray currentTradeBotDataJson = new JSONArray();
-            for (TradeBotData tradeBotData : allTradeBotData) {
-                JSONObject tradeBotDataJson = tradeBotData.toJson();
-                currentTradeBotDataJson.put(tradeBotDataJson);
-            }
-
-            // Wrap current trade bot data in an object to indicate the type
-            JSONObject currentTradeBotDataJsonWrapper = new JSONObject();
-            currentTradeBotDataJsonWrapper.put("type", "tradeBotStates");
-            currentTradeBotDataJsonWrapper.put("dataset", "current");
-            currentTradeBotDataJsonWrapper.put("data", currentTradeBotDataJson);
-
-            // Write current trade bot data (just the ones currently in the database)
-            String fileName = Paths.get(backupDirectory.toString(), "TradeBotStates.json").toString();
-            FileWriter writer = new FileWriter(fileName);
-            writer.write(currentTradeBotDataJsonWrapper.toString(2));
-            writer.close();
-
-        } catch (DataException | IOException e) {
-            throw new DataException("Unable to export trade bot states from repository");
-        }
-    }
-
-    /**
-     * Backs up the trade bot states currently in the repository to a separate "archive" file,
-     * making sure to combine them with any unique states already present in the archive.
-     * @param repository
-     * @param additional - any optional extra trade bot states to include in the backup
-     * @throws DataException
-     */
-    private static void backupArchivedTradeBotStates(Repository repository, List<TradeBotData> additional) throws DataException {
-        try {
-            Path backupDirectory = HSQLDBImportExport.getExportDirectory(true);
-
-            // Load current trade bot data
-            List<TradeBotData> allTradeBotData = repository.getCrossChainRepository().getAllTradeBotData();
-
-            // Add any additional entries if specified
-            if (additional != null && !additional.isEmpty()) {
-                allTradeBotData.addAll(additional);
-            }
-
-            // Convert them to JSON objects
-            JSONArray allTradeBotDataJson = new JSONArray();
-            for (TradeBotData tradeBotData : allTradeBotData) {
-                JSONObject tradeBotDataJson = tradeBotData.toJson();
-                allTradeBotDataJson.put(tradeBotDataJson);
-            }
-
-            // We need to combine existing archived TradeBotStates data before overwriting
-            String fileName = Paths.get(backupDirectory.toString(), "TradeBotStatesArchive.json").toString();
-            File tradeBotStatesBackupFile = new File(fileName);
-            if (tradeBotStatesBackupFile.exists()) {
-
-                String jsonString = new String(Files.readAllBytes(Paths.get(fileName)));
-                Triple<String, String, JSONArray> parsedJSON = HSQLDBImportExport.parseJSONString(jsonString);
-                if (parsedJSON.getA() == null || parsedJSON.getC() == null) {
-                    throw new DataException("Missing data when exporting archived trade bot states");
-                }
-                String type = parsedJSON.getA();
-                String dataset = parsedJSON.getB();
-                JSONArray data = parsedJSON.getC();
-
-                if (!type.equals("tradeBotStates") || !dataset.equals("archive")) {
-                    throw new DataException("Format mismatch when exporting archived trade bot states");
-                }
-
-                Iterator<Object> iterator = data.iterator();
-                while(iterator.hasNext()) {
-                    JSONObject existingTradeBotDataItem = (JSONObject)iterator.next();
-                    String existingTradePrivateKey = (String) existingTradeBotDataItem.get("tradePrivateKey");
-                    // Check if we already have an entry for this trade
-                    boolean found = allTradeBotData.stream().anyMatch(tradeBotData -> Base58.encode(tradeBotData.getTradePrivateKey()).equals(existingTradePrivateKey));
-                    if (!found)
-                        // Add the data from the backup file to our "allTradeBotDataJson" array as it's not currently in the db
-                        allTradeBotDataJson.put(existingTradeBotDataItem);
-                }
-            }
-
-            // Wrap all trade bot data in an object to indicate the type
-            JSONObject allTradeBotDataJsonWrapper = new JSONObject();
-            allTradeBotDataJsonWrapper.put("type", "tradeBotStates");
-            allTradeBotDataJsonWrapper.put("dataset", "archive");
-            allTradeBotDataJsonWrapper.put("data", allTradeBotDataJson);
-
-            // Write ALL trade bot data to archive (current plus states that are no longer in the database)
-            FileWriter  writer = new FileWriter(fileName);
-            writer.write(allTradeBotDataJsonWrapper.toString(2));
-            writer.close();
-
-        } catch (DataException | IOException e) {
-            throw new DataException("Unable to export trade bot states from repository");
-        }
-    }
-
-
-    /* Minting accounts */
-
-    /**
-     * Backs up the minting accounts currently in the repository, without combining them with past ones
-     * @param repository
-     * @throws DataException
-     */
-    private static void backupCurrentMintingAccounts(Repository repository) throws DataException {
-        try {
-            Path backupDirectory = HSQLDBImportExport.getExportDirectory(true);
-
-            // Load current trade bot data
-            List<MintingAccountData> allMintingAccountData = repository.getAccountRepository().getMintingAccounts();
-            JSONArray currentMintingAccountJson = new JSONArray();
-            for (MintingAccountData mintingAccountData : allMintingAccountData) {
-                JSONObject mintingAccountDataJson = mintingAccountData.toJson();
-                currentMintingAccountJson.put(mintingAccountDataJson);
-            }
-
-            // Wrap current trade bot data in an object to indicate the type
-            JSONObject currentMintingAccountDataJsonWrapper = new JSONObject();
-            currentMintingAccountDataJsonWrapper.put("type", "mintingAccounts");
-            currentMintingAccountDataJsonWrapper.put("dataset", "current");
-            currentMintingAccountDataJsonWrapper.put("data", currentMintingAccountJson);
-
-            // Write current trade bot data (just the ones currently in the database)
-            String fileName = Paths.get(backupDirectory.toString(), "MintingAccounts.json").toString();
-            FileWriter writer = new FileWriter(fileName);
-            writer.write(currentMintingAccountDataJsonWrapper.toString(2));
-            writer.close();
-
-        } catch (DataException | IOException e) {
-            throw new DataException("Unable to export minting accounts from repository");
-        }
-    }
-
 
     /* Utils */
 
