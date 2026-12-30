@@ -1,37 +1,50 @@
-name: PR testing
+name: Core tests
 
 on:
+  pull_request:
+    branches: [ develop, master ]
   push:
-    branches: [ master ]
+    branches: [ develop, master ]
+
+permissions:
+  contents: read
 
 jobs:
   mavenTesting:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-    - uses: actions/checkout@v3
-    - name: Cache local Maven repository
-      uses: actions/cache@v3
-      with:
-        path: ~/.m2/repository
-        key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
-        restore-keys: |
-          ${{ runner.os }}-maven-
-    - name: Set up the Java JDK
-      uses: actions/setup-java@v3
-      with:
-        java-version: '11'
-        distribution: 'adopt'
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '11'
+          distribution: temurin
+          cache: maven
 
-    - name: Load custom deps
-      run: |
-        mvn install -DskipTests=true --file pom.xml
+      - name: Build and install local dependencies
+        run: mvn -B install -DskipJUnitTests=true -DskipTests=true
 
-    - name: Run all tests
-      run: |
-        mvn -B clean test -DskipTests=false --file pom.xml
-        if [ -f "target/site/jacoco/index.html" ]; then echo "Total coverage: $(cat target/site/jacoco/index.html | grep -o 'Total[^%]*%' | grep -o '[0-9]*%')"; fi
+      - name: Run regression tests
+        run: >-
+          mvn -B clean test -DskipJUnitTests=false -DskipTests=false -DfailIfNoTests=true
+          -Dtest=TestnetTemplateTests,CommitNotificationTests,FastSyncNotificationTests,ArbitraryDataChunkRequestTrackerTests,ArbitraryMetadataEditTests,ArbitraryTransactionMetadataTests,BlockTimestampTests,RewardTests,BatchRewardTests,RewardShareTests,BlocksMintedCountTests,TransactionReferenceTests,SelfSponsorshipAlgoV1Tests,SelfSponsorshipAlgoV2Tests,SelfSponsorshipAlgoV3Tests
 
-    - name: Log coverage percentage
-      run: |
-        if [ ! -f "target/site/jacoco/index.html" ]; then echo "No coverage information available"; fi
-        if [ -f "target/site/jacoco/index.html" ]; then echo "Total coverage: $(cat target/site/jacoco/index.html | grep -o 'Total[^%]*%' | grep -o '[0-9]*%')"; fi
+      - name: Require executed regression tests
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          suites = list(Path("target/surefire-reports").glob("TEST-*.xml"))
+          executed = sum(1 for path in suites for case in ET.parse(path).iter("testcase")
+                         if case.find("skipped") is None)
+          if not executed:
+              raise SystemExit("No regression tests executed")
+          print(f"Executed {executed} regression tests")
+          PY
+
+      - name: Run full suite on master pushes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: mvn -B clean test -DskipJUnitTests=false -DskipTests=false -DfailIfNoTests=true
