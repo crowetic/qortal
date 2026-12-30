@@ -4,4 +4,17 @@ target
 testnet
 WindowsInstaller
 data
+# Private working files and local node state are not build inputs.
+UNCOMMITTED
+codegraph-cache
+.env
+settings*.json
+apikey.txt
+wallets
+db*
+data-*
+lists
+qortal-backup
+*.jks
+*.key
 *.iml

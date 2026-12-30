@@ -37,7 +37,22 @@ if [ -f "${SETTINGS_FILE}" ]; then
 fi
 
 if [ "$#" -eq 0 ]; then
-    set -- -jar /usr/local/qortal/qortal.jar "${SETTINGS_FILE}"
+    # Only the default image launch participates in the Docker update handoff.
+    updates=/usr/local/qortal/updates
+    jar=/usr/local/qortal/qortal.jar
+    if [ -f "$updates/current" ]; then
+        read -r slot expected < "$updates/current"
+        case "$slot" in
+            a|b) jar="$updates/$slot.jar" ;;
+            *) echo "Invalid Core update slot" >&2; exit 1 ;;
+        esac
+        actual="$(sha256sum "$jar")"
+        if [ "${actual%% *}" != "$expected" ]; then
+            echo "Core update checksum mismatch. Recreate the container from a trusted image." >&2
+            exit 1
+        fi
+    fi
+    set -- "-Dqortal.dockerUpdateDir=$updates" -jar "$jar" "${SETTINGS_FILE}"
 fi
 
 set -f # Split options on whitespace without expanding JVM wildcards against /qortal.

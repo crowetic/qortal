@@ -262,6 +262,47 @@ esac''')
         self.assertNotEqual(subprocess.run([BASH, str(script), 'v6.1.0'], cwd=self.work,
                                           env=self.env, capture_output=True).returncode, 0)
 
+    def test_docker_default_launch_only_uses_selected_updates(self):
+        # Substitute a private directory for the image layer. The data path has spaces.
+        image = self.work / 'image'
+        updates = image / 'updates'
+        updates.mkdir(parents=True)
+        script = self.work / 'docker-start.sh'
+        script.write_text((ROOT / 'docker-start.sh').read_text().replace(
+            '/usr/local/qortal', '"$TEST_IMAGE"'))
+        settings = self.work / 'settings.json'
+        settings.write_text('{"autoUpdateEnabled":true}')
+        self.env.update(TEST_IMAGE=str(image), QORTAL_SETTINGS_FILE=str(settings),
+                        QORTAL_START_ARGUMENTS_FILE=str(self.work / 'jvm.txt'))
+        self.fake('java', 'printf "ARG=%s\\n" "$@"')
+        (self.work / 'qortal.jar').write_text('old volume copy')
+        (updates / 'new-qortal.jar').write_text('partial')
+        (updates / 'current.tmp').write_text('unfinished')
+        result = self.run_script(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'ARG=-Dqortal.dockerUpdateDir={updates}', result.stdout)
+        self.assertIn(f'ARG={image}/qortal.jar', result.stdout)
+
+        jar = updates / 'a.jar'
+        jar.write_bytes(b'fixture')
+        digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+        (updates / 'current').write_text(f'a {digest}\n')
+        for _ in range(2):
+            result = self.run_script(script)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f'ARG={jar}', result.stdout)
+            self.assertIn(f'ARG={settings}', result.stdout)
+
+        jar.write_bytes(b'incomplete')
+        result = self.run_script(script)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('ARG=', result.stdout)
+        custom = self.run_script(script, '-version')
+        self.assertEqual(custom.returncode, 0, custom.stderr)
+        self.assertIn('ARG=-version', custom.stdout)
+        self.assertNotIn('dockerUpdateDir', custom.stdout)
+        self.assertEqual(settings.read_text(), '{"autoUpdateEnabled":true}')
+
     def test_docker_jvm_wildcards_are_literal(self):
         settings = self.work / 'settings.json'
         settings.write_text('{}')

@@ -26,10 +26,16 @@ jobs:
       - name: Build and install local dependencies
         run: mvn -B install -DskipJUnitTests=true -DskipTests=true
 
+      - name: Check Docker launcher behavior
+        run: >-
+          python3 -m unittest
+          tools.tests.test_scripts.ScriptTests.test_docker_default_launch_only_uses_selected_updates
+          tools.tests.test_scripts.ScriptTests.test_docker_jvm_wildcards_are_literal
+
       - name: Run regression tests
         run: >-
           mvn -B clean test -DskipJUnitTests=false -DskipTests=false -DfailIfNoTests=true
-          -Dtest=TestnetTemplateTests,CommitNotificationTests,FastSyncNotificationTests,ArbitraryDataChunkRequestTrackerTests,ArbitraryMetadataEditTests,ArbitraryTransactionMetadataTests,BlockTimestampTests,RewardTests,BatchRewardTests,RewardShareTests,BlocksMintedCountTests,TransactionReferenceTests,SelfSponsorshipAlgoV1Tests,SelfSponsorshipAlgoV2Tests,SelfSponsorshipAlgoV3Tests
+          -Dtest=AutoUpdateTests,DockerUpdateTests,TestnetTemplateTests,CommitNotificationTests,FastSyncNotificationTests,ArbitraryDataChunkRequestTrackerTests,ArbitraryMetadataEditTests,ArbitraryTransactionMetadataTests,BlockTimestampTests,RewardTests,BatchRewardTests,RewardShareTests,BlocksMintedCountTests,TransactionReferenceTests,SelfSponsorshipAlgoV1Tests,SelfSponsorshipAlgoV2Tests,SelfSponsorshipAlgoV3Tests
 
       - name: Require executed regression tests
         run: |

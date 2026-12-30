@@ -11,8 +11,9 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends curl && \
     rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /usr/local/qortal /qortal && \
-    chown -R 1000:100 /usr/local/qortal /qortal
+RUN mkdir -p /usr/local/qortal/updates /qortal && \
+    chown 1000:100 /usr/local/qortal/updates /qortal && \
+    chmod 700 /usr/local/qortal/updates
 
 COPY --from=builder /work/log4j2.properties /usr/local/qortal/
 COPY --from=builder /work/target/qortal*.jar /usr/local/qortal/qortal.jar

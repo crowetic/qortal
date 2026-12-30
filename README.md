@@ -44,6 +44,28 @@ Building the future one block at a time. Welcome to Qortal.
 - Port source of truth is `./data/qortal/settings.json`; keep `.env` `QORTAL_API_PORT` / `QORTAL_P2P_PORT` / `QORTAL_QDN_PORT` in sync
 - If other containers need API access, update API whitelist in `settings.json` (by default only loopback is allowed)
 
+### Docker automatic updates
+
+The default launcher keeps Core’s `autoUpdateEnabled` setting. When enabled, Core
+checks the published update digest, stages the new JAR in the inactive slot under
+`/usr/local/qortal/updates`, then shuts down. Both Compose configurations use
+`restart: unless-stopped`. Use the same restart policy with `docker run`.
+Without a restart policy, start the stopped container manually. The updater
+requires a release that includes the Docker handoff class. If a release lacks
+that class, the running version stays in place. Upgrade via a compatible image.
+
+On restart the launcher checks the selected JAR’s SHA-256 before running it.
+An interrupted download or incomplete selection leaves the previous version
+selected. A checksum mismatch stops startup. The launcher ignores JARs in
+`/qortal` and preserves existing settings and JVM arguments.
+
+The update slots belong to the container. Restarting preserves them. Recreating
+the container starts from the replacement image, so choose an image compatible
+with the existing database. To recover from a bad selection, recreate the
+container from a known-good compatible image with the same data mount. Check
+the running version at `/admin/info` and the container health before resuming use.
+Custom Java commands bypass the default launcher’s update selection.
+
 ## IntelliJ IDEA Configuration
 
 - Run -> Edit Configurations

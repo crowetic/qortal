@@ -76,6 +76,10 @@ public class AutoUpdate extends Thread {
 
 		long buildTimestamp = Controller.getInstance().getBuildTimestamp() * 1000L;
 		boolean attemptedUpdate = false;
+		String updateDir = System.getProperty("qortal.dockerUpdateDir");
+		Path dockerDir = updateDir == null ? null : Paths.get(updateDir);
+		Path download = dockerDir == null ? Paths.get(NEW_JAR_FILENAME) : dockerDir.resolve(NEW_JAR_FILENAME);
+		boolean restartContainer = false;
 
 		while (!isStopping) {
 			try {
@@ -87,8 +91,7 @@ public class AutoUpdate extends Thread {
 			// Try to clean up any leftover downloads (but if have attempted update then don't delete new JAR)
 			if (!attemptedUpdate)
 				try {
-					Path newJar = Paths.get(NEW_JAR_FILENAME);
-					Files.deleteIfExists(newJar);
+					Files.deleteIfExists(download);
 				} catch (IOException de) {
 					// Whatever
 				}
@@ -135,7 +138,8 @@ public class AutoUpdate extends Thread {
 
 				String[] autoUpdateRepos = Settings.getInstance().getAutoUpdateRepos();
 				for (String repo : autoUpdateRepos)
-					if (attemptUpdate(commitHash, downloadHash, repo)) {
+					if (attemptUpdate(commitHash, downloadHash, repo, download, dockerDir)) {
+						restartContainer = dockerDir != null;
 						// Consider ourselves updated so don't re-re-re-download
 						buildTimestamp = System.currentTimeMillis();
 						attemptedUpdate = true;
@@ -143,7 +147,12 @@ public class AutoUpdate extends Thread {
 					}
 			} catch (DataException e) {
 				LOGGER.warn("Repository issue to find updates", e);
-				// Keep going I guess...
+			}
+
+			if (restartContainer) {
+				// Release the repository first. A separate thread lets shutdown interrupt this updater safely.
+				new Thread(Controller.getInstance()::shutdownAndExit, "Docker update shutdown").start();
+				return;
 			}
 		}
 
@@ -155,66 +164,17 @@ public class AutoUpdate extends Thread {
 		this.interrupt();
 	}
 
-	private static boolean attemptUpdate(byte[] commitHash, byte[] downloadHash, String repoBaseUri) {
+	private static boolean attemptUpdate(byte[] commitHash, byte[] downloadHash, String repoBaseUri,
+			Path newJar, Path dockerDir) {
 		String repoUri = String.format(repoBaseUri, HashCode.fromBytes(commitHash).toString());
 		LOGGER.info(String.format("Fetching update from %s", repoUri));
-		Path newJar = Paths.get(NEW_JAR_FILENAME);
+		byte[] jarHash;
 
 		try (InputStream in = ApiRequest.fetchStream(repoUri)) {
-			MessageDigest sha256;
-			try {
-				sha256 = MessageDigest.getInstance("SHA-256");
-			} catch (NoSuchAlgorithmException e) {
-				return true; // not repo's fault
-			}
-
-			// Save input stream into new JAR
-			LOGGER.debug(String.format("Saving update from %s into %s", repoUri, newJar.toString()));
-
-			try (OutputStream out = Files.newOutputStream(newJar)) {
-				byte[] buffer = new byte[1024 * 1024];
-				do {
-					int nread = in.read(buffer);
-					if (nread == -1)
-						break;
-
-					// Hash is based on XORed version
-					sha256.update(buffer, 0, nread);
-
-					// ReXOR before writing
-					for (int i = 0; i < nread; ++i)
-						buffer[i] ^= XOR_VALUE;
-
-					out.write(buffer, 0, nread);
-				} while (true);
-				out.flush();
-
-				// Check hash
-				byte[] hash = sha256.digest();
-				if (!Arrays.equals(downloadHash, hash)) {
-					LOGGER.warn(String.format("Downloaded JAR's hash %s doesn't match %s", HashCode.fromBytes(hash).toString(), HashCode.fromBytes(downloadHash).toString()));
-
-					try {
-						Files.deleteIfExists(newJar);
-					} catch (IOException de) {
-						LOGGER.warn(String.format("Failed to delete download: %s", de.getMessage()));
-					}
-
-					return false;
-				}
-			} catch (IOException e) {
-				LOGGER.warn(String.format("Failed to save update from %s into %s: %s", repoUri, newJar.toString(), e.getMessage()));
-
-				try {
-					Files.deleteIfExists(newJar);
-				} catch (IOException de) {
-					LOGGER.warn(String.format("Failed to delete partial download: %s", de.getMessage()));
-				}
-
-				return false; // failed - try another repo
-			}
+			jarHash = downloadVerifiedJar(in, newJar, downloadHash, dockerDir != null);
 		} catch (IOException e) {
-			LOGGER.warn(String.format("Failed to fetch update from %s: %s", repoUri, e.getMessage()));
+			LOGGER.warn("Unable to download or verify update from {}: {}", repoUri, e.getMessage());
+			deleteDownload(newJar);
 			return false; // failed - try another repo
 		}
 
@@ -228,6 +188,18 @@ public class AutoUpdate extends Thread {
 			} catch (TimeoutException e) {
 				LOGGER.info("Attempt to backup repository failed due to timeout: {}", e.getMessage());
 				// Continue with the auto update anyway...
+			}
+		}
+
+		if (dockerDir != null) {
+			try {
+				DockerUpdate.stage(dockerDir, newJar, jarHash);
+				LOGGER.info("Verified Core update staged for container restart");
+				return true;
+			} catch (IOException e) {
+				LOGGER.warn("Unable to stage Docker update", e);
+				deleteDownload(newJar);
+				return false;
 			}
 		}
 
@@ -266,13 +238,41 @@ public class AutoUpdate extends Thread {
 
 		logLaunchDiagnostics(javaHome, javaBinary, javaSpawnHelper, newJarAbsolute, javaCandidates, attempt, lastException);
 
+		deleteDownload(newJar);
+		return false; // failed - allow retries/repo fallback
+	}
+
+	private static void deleteDownload(Path newJar) {
 		try {
 			Files.deleteIfExists(newJar);
-		} catch (IOException de) {
-			LOGGER.warn(String.format("Failed to delete update download: %s", de.getMessage()));
+		} catch (IOException e) {
+			LOGGER.warn("Failed to delete update download", e);
 		}
+	}
 
-		return false; // failed - allow retries/repo fallback
+	/** Check the published hash over the encoded stream. Docker also checks decoded bytes at startup. */
+	static byte[] downloadVerifiedJar(InputStream in, Path target, byte[] expectedHash, boolean docker) throws IOException {
+		try {
+			MessageDigest encoded = MessageDigest.getInstance("SHA-256");
+			MessageDigest decoded = docker ? MessageDigest.getInstance("SHA-256") : null;
+			try (OutputStream out = Files.newOutputStream(target)) {
+				byte[] buffer = new byte[1024 * 1024];
+				int count;
+				while ((count = in.read(buffer)) != -1) {
+					encoded.update(buffer, 0, count);
+					for (int i = 0; i < count; i++)
+						buffer[i] ^= XOR_VALUE;
+					if (decoded != null)
+						decoded.update(buffer, 0, count);
+					out.write(buffer, 0, count);
+				}
+			}
+			if (!Arrays.equals(expectedHash, encoded.digest()))
+				throw new IOException("Update does not match the published SHA-256");
+			return decoded == null ? null : decoded.digest();
+		} catch (NoSuchAlgorithmException e) {
+			throw new IOException("SHA-256 unavailable", e);
+		}
 	}
 
 	static List<String> buildJavaCandidates(Path javaBinary) {
