@@ -3,6 +3,7 @@ package org.qortal.test.group;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.qortal.account.Account;
 import org.qortal.account.PrivateKeyAccount;
 import org.qortal.asset.Asset;
 import org.qortal.block.Block;
@@ -60,6 +61,12 @@ public class JoinFeeTests extends Common {
 	/** Advance to at/after the join fee trigger height. */
 	private void reachGroupFeeHeight(Repository repository) throws DataException {
 		while (repository.getBlockRepository().getBlockchainHeight() < GROUP_FEE_HEIGHT)
+			mintBlock(repository);
+	}
+
+	/** Advance until the chain is at the requested height. */
+	private static void reachHeight(Repository repository, int targetHeight) throws DataException {
+		while (repository.getBlockRepository().getBlockchainHeight() < targetHeight)
 			mintBlock(repository);
 	}
 
@@ -825,6 +832,153 @@ public class JoinFeeTests extends Common {
 					ValidationResult.INVALID_GROUP_JOIN_FEE, result);
 			assertEquals("Group owner must remain unchanged", alice.getAddress(),
 					repository.getGroupRepository().fromGroupId(groupId).getOwner());
+		}
+	}
+
+	/**
+		* An admin invite that converts a pending join request must not charge the signed join fee to
+		* the null account when the group was handed over after the request was signed.
+		* <p>
+		* Rarer than the rejected update path: the owner clears the fee and transfers ownership to the
+		* null account, which is valid, while a request signed at the old fee is still waiting.
+		*/
+	// 29
+	@Test
+	public void testInviteConversionToNullOwnerSkipsJoinFee() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+			Account nullAccount = new Account(repository, Group.NULL_OWNER_ADDRESS);
+
+			reachGroupFeeHeight(repository);
+			CreateGroupTransactionData create = buildCreateGroup(chloe, "test-group-null-conversion", false, 500L);
+			TransactionUtils.signAndMint(repository, create, chloe);
+			int groupId = repository.getGroupRepository().fromGroupName("test-group-null-conversion").getGroupId();
+
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
+			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Pending join request should be valid", ValidationResult.OK, result);
+			mintBlock(repository);
+			assertTrue("Join request should exist", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+
+			// Owner clears the fee and hands the group to the null account. Valid because the fee is 0.
+			UpdateGroupTransactionData update = new UpdateGroupTransactionData(TestTransaction.generateBase(chloe),
+					groupId, Group.NULL_OWNER_ADDRESS, "handover to null", false,
+					ApprovalThreshold.ONE, 10, 1440, 0L);
+			result = TransactionUtils.signAndImport(repository, update, chloe);
+			assertEquals("Null-owner update with zero fee should be valid", ValidationResult.OK, result);
+			mintBlock(repository);
+			assertEquals("Group owner should be the null account", Group.NULL_OWNER_ADDRESS,
+					repository.getGroupRepository().fromGroupId(groupId).getOwner());
+
+			long ownerBefore = chloe.getConfirmedBalance(Asset.QORT);
+			long joinerBefore = bob.getConfirmedBalance(Asset.QORT);
+			long nullBefore = nullAccount.getConfirmedBalance(Asset.QORT);
+
+			GroupInviteTransactionData invite = new GroupInviteTransactionData(
+					TestTransaction.generateBase(chloe), groupId, bob.getAddress(), 1440);
+			result = TransactionUtils.signAndImport(repository, invite, chloe);
+			assertEquals("Invite should not demand a fee that will not be charged", ValidationResult.OK, result);
+			mintBlock(repository);
+
+			assertTrue("Invitee should be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+			assertFalse("Join request should be consumed", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+			assertEquals("Joiner must not pay the signed join fee to the null account",
+					joinerBefore, bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Null account must not receive a join fee", nullBefore, nullAccount.getConfirmedBalance(Asset.QORT));
+			assertEquals("Previous owner must not receive a join fee",
+					ownerBefore - invite.getFee(), chloe.getConfirmedBalance(Asset.QORT));
+
+			BlockUtils.orphanLastBlock(repository);
+			assertFalse("Orphaning invite should remove membership", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+			assertTrue("Orphaning invite should restore the join request", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+			assertEquals("Orphaning invite must restore the joiner's transaction fee",
+					joinerBefore, bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Orphaning invite must not take a fee from the null account",
+					nullBefore, nullAccount.getConfirmedBalance(Asset.QORT));
+			assertEquals("Orphaning invite must restore the previous owner's transaction fee",
+					ownerBefore, chloe.getConfirmedBalance(Asset.QORT));
+		}
+	}
+
+	/**
+		* After the join fee trigger, LEAVE_GROUP withdraws a pending join request instead of failing,
+		* and orphaning restores it.
+		*/
+	// 30
+	@Test
+	public void testLeaveGroupWithdrawsPendingJoinRequest() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+
+			reachGroupFeeHeight(repository);
+			CreateGroupTransactionData create = buildCreateGroup(chloe, "test-group-withdraw-request", false, 500L);
+			TransactionUtils.signAndMint(repository, create, chloe);
+			int groupId = repository.getGroupRepository().fromGroupName("test-group-withdraw-request").getGroupId();
+
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), groupId, 500L);
+			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Pending join request should be valid", ValidationResult.OK, result);
+			mintBlock(repository);
+			assertTrue("Join request should exist", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+
+			long ownerBefore = chloe.getConfirmedBalance(Asset.QORT);
+			long joinerBefore = bob.getConfirmedBalance(Asset.QORT);
+
+			LeaveGroupTransactionData leave = new LeaveGroupTransactionData(TestTransaction.generateBase(bob), groupId);
+			result = TransactionUtils.signAndImport(repository, leave, bob);
+			assertEquals("Leave should withdraw a pending join request", ValidationResult.OK, result);
+			mintBlock(repository);
+
+			assertFalse("Join request should be withdrawn", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+			assertFalse("Leaver should not be a member", repository.getGroupRepository().memberExists(groupId, bob.getAddress()));
+			assertEquals("Withdrawing must only cost the transaction fee",
+					joinerBefore - leave.getFee(), bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Owner must not receive anything for a withdrawn request",
+					ownerBefore, chloe.getConfirmedBalance(Asset.QORT));
+
+			BlockUtils.orphanLastBlock(repository);
+
+			assertTrue("Orphaning leave should restore the join request", repository.getGroupRepository().joinRequestExists(groupId, bob.getAddress()));
+			assertEquals("Orphaning leave must restore the withdrawer's transaction fee",
+					joinerBefore, bob.getConfirmedBalance(Asset.QORT));
+			assertEquals("Orphaning leave must not change the owner balance",
+					ownerBefore, chloe.getConfirmedBalance(Asset.QORT));
+		}
+	}
+
+	/**
+		* Before the join fee trigger, LEAVE_GROUP still requires membership, preserving historical
+		* behavior.
+		*/
+	// 31
+	@Test
+	public void testLeaveGroupWithdrawBeforeFeatureTriggerRejected() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, "chloe");
+			PrivateKeyAccount bob = Common.getTestAccount(repository, "bob");
+
+			// A closed group accepts a pending request without charge even before the trigger.
+			CreateGroupTransactionData create = buildCreateGroup(chloe, "test-withdraw-before", false, 0L);
+			TransactionUtils.signAndMint(repository, create, chloe);
+			int closedGroupId = repository.getGroupRepository().fromGroupName("test-withdraw-before").getGroupId();
+
+			JoinGroupTransactionData join = new JoinGroupTransactionData(TestTransaction.generateBase(bob), closedGroupId);
+			ValidationResult result = TransactionUtils.signAndImport(repository, join, bob);
+			assertEquals("Pending join request should be valid", ValidationResult.OK, result);
+			mintBlock(repository);
+			assertTrue("Join request should exist", repository.getGroupRepository().joinRequestExists(closedGroupId, bob.getAddress()));
+
+			LeaveGroupTransactionData leave = new LeaveGroupTransactionData(TestTransaction.generateBase(bob), closedGroupId);
+			result = TransactionUtils.signAndImport(repository, leave, bob);
+			assertEquals("Before the trigger, leaving without membership must be rejected",
+					ValidationResult.NOT_GROUP_MEMBER, result);
+			assertTrue("Join request should remain", repository.getGroupRepository().joinRequestExists(closedGroupId, bob.getAddress()));
+
+			// Sanity: the trigger is not reached by this test.
+			assertTrue("Chain should still be below the trigger",
+					repository.getBlockRepository().getBlockchainHeight() < GROUP_FEE_HEIGHT);
 		}
 	}
 }

@@ -96,6 +96,10 @@ public class JoinGroupTransaction extends Transaction {
 			boolean grantsMembershipImmediately = groupData.isOpen()
 					|| this.repository.getGroupRepository().getInvite(groupId, joiner.getAddress()) != null;
 
+			// No fee is charged when the group is owned by the null account.
+			if (Group.NULL_OWNER_ADDRESS.equals(groupData.getOwner()))
+				grantsMembershipImmediately = false;
+
 			// Balance already covers the transaction fee, so check the join fee separately
 			// to avoid overflowing when summing both amounts.
 			if (grantsMembershipImmediately && joinFee > 0 && joinerBalance - fee < joinFee)

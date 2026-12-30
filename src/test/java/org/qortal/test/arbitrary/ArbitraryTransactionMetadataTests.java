@@ -16,6 +16,7 @@ import org.qortal.block.BlockChain;
 import org.qortal.controller.arbitrary.ArbitraryDataCacheManager;
 import org.qortal.controller.arbitrary.ArbitraryDataManager;
 import org.qortal.controller.arbitrary.ArbitraryMetadataManager;
+import org.qortal.controller.arbitrary.ArbitraryTransactionDataHashWrapper;
 import org.qortal.data.arbitrary.ArbitraryResourceCursor;
 import org.qortal.data.arbitrary.ArbitraryResourceData;
 import org.qortal.data.arbitrary.ArbitraryResourceMetadata;
@@ -1050,6 +1051,74 @@ public class ArbitraryTransactionMetadataTests extends Common {
             assertEquals("Missing row must be ignored", 0, deletedAgain);
             assertFalse("Skipping a missing row must not open a transaction",
                     (Boolean) FieldUtils.readField(repository, "inTransaction", true));
+        }
+    }
+
+    /**
+     * A legacy metadata row with a NULL hash must be recognised as usable, and distinguished from
+     * a row that is genuinely missing or empty so backfilling the hash can be logged quietly.
+     */
+    @Test
+    public void testMetadataRowWithMissingHashIsDetected() throws Exception {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            String publicKey58 = Base58.encode(alice.getPublicKey());
+            String name = "MISSINGHASH";
+            String identifier = null;
+            Service service = Service.ARBITRARY_DATA;
+            int chunkSize = 10000;
+            int dataLength = 100;
+
+            RegisterNameTransactionData transactionData = new RegisterNameTransactionData(TestTransaction.generateBase(alice), name, "");
+            transactionData.setFee(new RegisterNameTransaction(null, null).getUnitFee(transactionData.getTimestamp()));
+            TransactionUtils.signAndMint(repository, transactionData, alice);
+
+            long fee = BlockChain.getInstance().getUnitFeeAtTimestamp(NTP.getTime());
+            Path path = ArbitraryUtils.generateRandomDataPath(dataLength);
+            ArbitraryUtils.createAndMintTxn(repository, publicKey58, path, name, identifier,
+                    ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                    "Legacy title", "Legacy description", Arrays.asList("legacy"), Category.QORTAL);
+            flushCacheUpdates();
+
+            ArbitraryResourceData resourceData = new ArbitraryResourceData();
+            resourceData.service = service;
+            resourceData.name = name;
+            resourceData.identifier = "default";
+
+            // A usable row written before metadata hashes were stored.
+            ArbitraryResourceMetadata legacyMetadata = new ArbitraryResourceMetadata();
+            legacyMetadata.setArbitraryResourceData(resourceData);
+            legacyMetadata.setTitle("Legacy title");
+            legacyMetadata.setDescription("Legacy description");
+            repository.getArbitraryRepository().save(legacyMetadata);
+            repository.saveChanges();
+
+            assertTrue("Legacy row should still be usable",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier));
+            assertTrue("Legacy row should be identified as missing only its hash",
+                    repository.getArbitraryRepository().hasArbitraryMetadataWithMissingHash(service, name, identifier));
+
+            ArbitraryTransactionData latest = repository.getArbitraryRepository()
+                    .getLatestTransaction(name, service, null, identifier);
+            assertNotNull(latest);
+            ArbitraryTransactionDataHashWrapper wrapper = new ArbitraryTransactionDataHashWrapper(latest);
+            ArbitraryDataManager manager = ArbitraryDataManager.getInstance();
+            Method heal = ArbitraryDataManager.class.getDeclaredMethod("healMetadataCacheRow", Repository.class,
+                    ArbitraryTransactionDataHashWrapper.class);
+            heal.setAccessible(true);
+            assertTrue("Backfill should rewrite the legacy row",
+                    (Boolean) heal.invoke(manager, repository, wrapper));
+            assertTrue("Backfilled row should record the latest metadata hash",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier,
+                            latest.getMetadataHash()));
+            assertFalse("Backfilled row should no longer be reported as missing its hash",
+                    repository.getArbitraryRepository().hasArbitraryMetadataWithMissingHash(service, name, identifier));
+
+            // A genuinely empty row must not be mistaken for a usable row with a missing hash.
+            repository.getArbitraryRepository().delete(legacyMetadata);
+            repository.saveChanges();
+            assertFalse("Deleted row must not be reported as missing only its hash",
+                    repository.getArbitraryRepository().hasArbitraryMetadataWithMissingHash(service, name, identifier));
         }
     }
 

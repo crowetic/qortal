@@ -151,6 +151,19 @@ public interface ArbitraryRepository {
 	public boolean hasArbitraryMetadata(Service service, String name, String identifier, byte[] metadataHash) throws DataException;
 
 	/**
+	 * Whether a usable metadata cache row exists for this resource but has no metadata hash yet.
+	 * <p>
+	 * Rows created before metadata hashes were stored are otherwise valid, so when only the hash is
+	 * missing the caller can backfill it quietly instead of logging a repair warning.
+	 *
+	 * @param service the resource service
+	 * @param name the resource name (as stored, not lower-cased)
+	 * @param identifier the resource identifier, or {@code null} for the default resource
+	 * @return true if a usable metadata cache row exists with a null metadata hash
+	 */
+	public boolean hasArbitraryMetadataWithMissingHash(Service service, String name, String identifier) throws DataException;
+
+	/**
 	 * Writes {@code ArbitraryMetadataCache} rows in a single batch, committing once.
 	 * <p>
 	 * This exists because the normal write path is far too slow to clear a backlog. Each repair

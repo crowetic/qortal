@@ -2,6 +2,7 @@ package org.qortal.transaction;
 
 import org.qortal.account.Account;
 import org.qortal.asset.Asset;
+import org.qortal.block.BlockChain;
 import org.qortal.data.group.GroupData;
 import org.qortal.data.transaction.LeaveGroupTransactionData;
 import org.qortal.data.transaction.TransactionData;
@@ -56,9 +57,15 @@ public class LeaveGroupTransaction extends Transaction {
 		if (leaver.getAddress().equals(groupData.getOwner()))
 			return ValidationResult.GROUP_OWNER_CANNOT_LEAVE;
 
-		// Check leaver is actually a member of group
-		if (!this.repository.getGroupRepository().memberExists(groupId, leaver.getAddress()))
-			return ValidationResult.NOT_GROUP_MEMBER;
+		// Check leaver is actually a member of group, or has a pending join request that can be withdrawn
+		if (!this.repository.getGroupRepository().memberExists(groupId, leaver.getAddress())) {
+			int nextHeight = this.repository.getBlockRepository().getBlockchainHeight() + 1;
+			boolean canWithdrawJoinRequest = nextHeight >= BlockChain.getInstance().getGroupFeeHeight()
+					&& this.repository.getGroupRepository().getJoinRequest(groupId, leaver.getAddress()) != null;
+
+			if (!canWithdrawJoinRequest)
+				return ValidationResult.NOT_GROUP_MEMBER;
+		}
 
 		// Check leaver has enough funds
 		if (leaver.getConfirmedBalance(Asset.QORT) < this.leaveGroupTransactionData.getFee())

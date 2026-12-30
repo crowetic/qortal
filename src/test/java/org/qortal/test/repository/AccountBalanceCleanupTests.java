@@ -65,7 +65,7 @@ public class AccountBalanceCleanupTests extends Common {
                 }
                 repository.saveChanges();
                 HSQLDBDatabaseUpdates.updateDatabase(repository.getConnection());
-                assertEquals(60, HSQLDBDatabaseUpdates.fetchDatabaseVersion(repository.getConnection()));
+                assertEquals(61, HSQLDBDatabaseUpdates.fetchDatabaseVersion(repository.getConnection()));
                 assertEquals(17L, repository.getAccountRepository().getBalance(alice, 999L).getBalance());
                 assertIndexedCleanup(repository);
             }

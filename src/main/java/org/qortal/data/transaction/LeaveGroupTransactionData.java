@@ -28,6 +28,11 @@ public class LeaveGroupTransactionData extends TransactionData {
 	@XmlTransient
 	@Schema(hidden = true)
 	private byte[] adminReference;
+	/** Reference to JOIN_GROUP transaction when withdrawing a pending join request. */
+	// No need to ever expose this via API
+	@XmlTransient
+	@Schema(hidden = true)
+	private byte[] joinReference;
 	/** Leaver's previous defaultGroupId, set only if this transaction changed it to NO_GROUP. */
 	// No need to expose this via API
 	@XmlTransient
@@ -47,19 +52,20 @@ public class LeaveGroupTransactionData extends TransactionData {
 
 	/** From repository */
 	public LeaveGroupTransactionData(BaseTransactionData baseTransactionData,
-			int groupId, byte[] memberReference, byte[] adminReference, Integer previousGroupId) {
+			int groupId, byte[] memberReference, byte[] adminReference, byte[] joinReference, Integer previousGroupId) {
 		super(TransactionType.LEAVE_GROUP, baseTransactionData);
 
 		this.leaverPublicKey = baseTransactionData.creatorPublicKey;
 		this.groupId = groupId;
 		this.memberReference = memberReference;
 		this.adminReference = adminReference;
+		this.joinReference = joinReference;
 		this.previousGroupId = previousGroupId;
 	}
 
 	/** From network/API */
 	public LeaveGroupTransactionData(BaseTransactionData baseTransactionData, int groupId) {
-		this(baseTransactionData, groupId, null, null, null);
+		this(baseTransactionData, groupId, null, null, null, null);
 	}
 
 	// Getters / setters
@@ -86,6 +92,14 @@ public class LeaveGroupTransactionData extends TransactionData {
 
 	public void setAdminReference(byte[] adminReference) {
 		this.adminReference = adminReference;
+	}
+
+	public byte[] getJoinReference() {
+		return this.joinReference;
+	}
+
+	public void setJoinReference(byte[] joinReference) {
+		this.joinReference = joinReference;
 	}
 
 	public Integer getPreviousGroupId() {

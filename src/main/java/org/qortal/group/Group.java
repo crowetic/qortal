@@ -813,6 +813,11 @@ public class Group {
 		if (joinFee <= 0)
 			return;
 
+		// Never pay a fee to the null account. A group can be handed to the null account
+		// after a join request was signed, so skip the transfer rather than burning QORT.
+		if (Group.NULL_OWNER_ADDRESS.equals(this.groupData.getOwner()))
+			return;
+
 		Account groupOwner = new Account(this.repository, this.groupData.getOwner());
 		joiner.setConfirmedBalance(Asset.QORT, joiner.getConfirmedBalance(Asset.QORT) - joinFee);
 		groupOwner.setConfirmedBalance(Asset.QORT, groupOwner.getConfirmedBalance(Asset.QORT) + joinFee);
@@ -830,6 +835,10 @@ public class Group {
 		// even if the group's fee has changed since the transaction was processed.
 		long joinFee = joinGroupTransactionData.getJoinFee();
 		if (joinFee <= 0)
+			return;
+
+		// Matches transferJoinFee: nothing was transferred to the null account, so nothing to reverse.
+		if (Group.NULL_OWNER_ADDRESS.equals(this.groupData.getOwner()))
 			return;
 
 		Account groupOwner = new Account(this.repository, this.groupData.getOwner());
@@ -877,6 +886,20 @@ public class Group {
 	public void leave(LeaveGroupTransactionData leaveGroupTransactionData) throws DataException {
 		Account leaver = new PublicKeyAccount(this.repository, leaveGroupTransactionData.getLeaverPublicKey());
 
+		// From groupFeeHeight on, LEAVE_GROUP can withdraw a pending join request.
+		if (!this.memberExists(leaver.getAddress())) {
+			GroupJoinRequestData groupJoinRequestData = this.getJoinRequest(leaver.getAddress());
+			if (groupJoinRequestData != null) {
+				// Save reference to join request transaction so it can be rebuilt during orphaning.
+				leaveGroupTransactionData.setJoinReference(groupJoinRequestData.getReference());
+
+				// Delete the pending join request. No join fee was charged for it.
+				this.deleteJoinRequest(leaver.getAddress());
+			}
+
+			return;
+		}
+
 		// Potentially record reference to transaction that restores previous admin state.
 		// Owners can't leave as that would leave group ownerless and in unrecoverable state.
 
@@ -912,6 +935,16 @@ public class Group {
 	public void unleave(LeaveGroupTransactionData leaveGroupTransactionData) throws DataException {
 		Account leaver = new PublicKeyAccount(this.repository, leaveGroupTransactionData.getLeaverPublicKey());
 
+		// Orphaning a LEAVE_GROUP that withdrew a pending join request restores the request.
+		byte[] joinReference = leaveGroupTransactionData.getJoinReference();
+		if (joinReference != null) {
+			this.rebuildJoinRequest(leaver.getAddress(), joinReference);
+
+			// Clear cached reference
+			leaveGroupTransactionData.setJoinReference(null);
+			return;
+		}
+
 		// Restore membership using cached reference to transaction that caused membership
 		this.rebuildMember(leaver.getAddress(), leaveGroupTransactionData.getMemberReference());
 
@@ -928,6 +961,7 @@ public class Group {
 		// Clear cached references
 		leaveGroupTransactionData.setAdminReference(null);
 		leaveGroupTransactionData.setMemberReference(null);
+		leaveGroupTransactionData.setJoinReference(null);
 		leaveGroupTransactionData.setPreviousGroupId(null);
 	}
 

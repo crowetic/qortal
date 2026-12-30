@@ -141,6 +141,11 @@ public class GroupInviteTransaction extends Transaction {
 		if (joinFee <= 0)
 			return ValidationResult.OK;
 
+		// Group.join skips the transfer when the group is owned by the null account,
+		// so do not demand a balance for a fee that will not be charged.
+		if (Group.NULL_OWNER_ADDRESS.equals(this.repository.getGroupRepository().getOwner(groupId)))
+			return ValidationResult.OK;
+
 		if (getInvitee().getConfirmedBalance(Asset.QORT) < joinFee)
 			return ValidationResult.NO_BALANCE;
 

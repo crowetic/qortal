@@ -17,7 +17,7 @@ public class HSQLDBLeaveGroupTransactionRepository extends HSQLDBTransactionRepo
 	}
 
 	TransactionData fromBase(BaseTransactionData baseTransactionData) throws DataException {
-		String sql = "SELECT group_id, member_reference, admin_reference, previous_group_id FROM LeaveGroupTransactions WHERE signature = ?";
+		String sql = "SELECT group_id, member_reference, admin_reference, join_reference, previous_group_id FROM LeaveGroupTransactions WHERE signature = ?";
 
 		try (ResultSet resultSet = this.repository.checkedExecute(sql, baseTransactionData.getSignature())) {
 			if (resultSet == null)
@@ -26,12 +26,13 @@ public class HSQLDBLeaveGroupTransactionRepository extends HSQLDBTransactionRepo
 			int groupId = resultSet.getInt(1);
 			byte[] memberReference = resultSet.getBytes(2);
 			byte[] adminReference = resultSet.getBytes(3);
+			byte[] joinReference = resultSet.getBytes(4);
 
-			Integer previousGroupId = resultSet.getInt(4);
+			Integer previousGroupId = resultSet.getInt(5);
 			if (previousGroupId == 0 && resultSet.wasNull())
 				previousGroupId = null;
 
-			return new LeaveGroupTransactionData(baseTransactionData, groupId, memberReference, adminReference, previousGroupId);
+			return new LeaveGroupTransactionData(baseTransactionData, groupId, memberReference, adminReference, joinReference, previousGroupId);
 		} catch (SQLException e) {
 			throw new DataException("Unable to fetch leave group transaction from repository", e);
 		}
@@ -45,7 +46,9 @@ public class HSQLDBLeaveGroupTransactionRepository extends HSQLDBTransactionRepo
 
 		saveHelper.bind("signature", leaveGroupTransactionData.getSignature()).bind("leaver", leaveGroupTransactionData.getLeaverPublicKey())
 				.bind("group_id", leaveGroupTransactionData.getGroupId()).bind("member_reference", leaveGroupTransactionData.getMemberReference())
-				.bind("admin_reference", leaveGroupTransactionData.getAdminReference()).bind("previous_group_id", leaveGroupTransactionData.getPreviousGroupId());
+				.bind("admin_reference", leaveGroupTransactionData.getAdminReference())
+				.bind("join_reference", leaveGroupTransactionData.getJoinReference())
+				.bind("previous_group_id", leaveGroupTransactionData.getPreviousGroupId());
 
 		try {
 			saveHelper.execute(this.repository);

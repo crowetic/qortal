@@ -560,9 +560,18 @@ public class ArbitraryDataManager extends Thread {
 							iterator.remove();
 						} else if (hasLocalMetadata(wrapper.getSignature(), wrapper.getMetadataHash())) {
 							// File is here but the DB row is missing - repair locally, no network traffic
+							boolean onlyHashMissing = isMetadataHashOnlyMissing(repository, wrapper.getService(),
+									wrapper.getName(), wrapper.getIdentifier());
 							if (healMetadataCacheRow(repository, wrapper)) {
-								LOGGER.warn("Repaired metadata cache row for {}/{}/{} (local metadata file exists but ArbitraryMetadataCache row was missing or stale)",
-										wrapper.getName(), wrapper.getService(), wrapper.getIdentifier());
+								if (onlyHashMissing) {
+									// Legacy rows are valid apart from the missing hash, which is
+									// backfilled on first use; not a problem worth a warning.
+									LOGGER.debug("Backfilled metadata hash for {}/{}/{}",
+											wrapper.getName(), wrapper.getService(), wrapper.getIdentifier());
+								} else {
+									LOGGER.warn("Repaired metadata cache row for {}/{}/{} (local metadata file exists but ArbitraryMetadataCache row was missing or stale)",
+											wrapper.getName(), wrapper.getService(), wrapper.getIdentifier());
+								}
 							}
 							iterator.remove();
 						}
@@ -744,13 +753,22 @@ public class ArbitraryDataManager extends Thread {
 
 					if (hasLocalMetadata(txData.getSignature(), txData.getMetadataHash())) {
 						// File is here but the DB row is missing - repair locally instead of refetching
+						boolean onlyHashMissing = isMetadataHashOnlyMissing(repository, txData.getService(),
+								txData.getName(), txData.getIdentifier());
 						if (healMetadataCacheRow(repository, txData)) {
-							// WARN rather than INFO: this is a detected inconsistency between the local
-							// data directory and the database, not routine progress. It is repaired
-							// promptly, but a flood of these means the write path is failing and the log
-							// should say so without the operator having to enable debug logging.
-							LOGGER.warn("Repaired metadata cache row for {}/{}/{} (local metadata file exists but ArbitraryMetadataCache row was missing or stale)",
-									txData.getName(), txData.getService(), txData.getIdentifier());
+							if (onlyHashMissing) {
+								// Legacy rows are valid apart from the missing hash, which is
+								// backfilled on first use; not a problem worth a warning.
+								LOGGER.debug("Backfilled metadata hash for {}/{}/{}",
+										txData.getName(), txData.getService(), txData.getIdentifier());
+							} else {
+								// WARN rather than INFO: this is a detected inconsistency between the local
+								// data directory and the database, not routine progress. It is repaired
+								// promptly, but a flood of these means the write path is failing and the log
+								// should say so without the operator having to enable debug logging.
+								LOGGER.warn("Repaired metadata cache row for {}/{}/{} (local metadata file exists but ArbitraryMetadataCache row was missing or stale)",
+										txData.getName(), txData.getService(), txData.getIdentifier());
+							}
 						}
 						continue;
 					}
@@ -931,6 +949,25 @@ public class ArbitraryDataManager extends Thread {
 		// Row exists and matches the latest hash, but the file may still need to be on disk for
 		// readers that use the local metadata file. Only treat it as up to date when both match.
 		return hasLocalMetadata(signature, metadataHash);
+	}
+
+	/**
+	 * Whether the usable metadata cache row for this resource is only missing its metadata hash.
+	 * Such rows predate hash tracking and are backfilled quietly rather than logged as repairs.
+	 */
+	private boolean isMetadataHashOnlyMissing(final Repository repository, int service, String name,
+			String identifier) {
+		Service serviceEnum = Service.valueOf(service);
+		if (serviceEnum == null)
+			return false;
+		try {
+			return repository.getArbitraryRepository()
+					.hasArbitraryMetadataWithMissingHash(serviceEnum, name, identifier);
+		} catch (DataException e) {
+			LOGGER.debug("Repository issue when checking arbitrary metadata hash for {}/{}/{}: {}",
+					name, service, identifier, e.getMessage());
+			return false;
+		}
 	}
 
 	private boolean hasMetadataCacheRow(final Repository repository, ArbitraryTransactionData transactionData) {

@@ -1234,6 +1234,16 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 	@Override
 	public boolean hasArbitraryMetadata(Service service, String name, String identifier, byte[] metadataHash) throws DataException {
+		return this.hasUsableMetadata(service, name, identifier, metadataHash, false);
+	}
+
+	@Override
+	public boolean hasArbitraryMetadataWithMissingHash(Service service, String name, String identifier) throws DataException {
+		return this.hasUsableMetadata(service, name, identifier, null, true);
+	}
+
+	private boolean hasUsableMetadata(Service service, String name, String identifier, byte[] metadataHash,
+			boolean requireMissingHash) throws DataException {
 		if (service == null || name == null) {
 			return false;
 		}
@@ -1259,6 +1269,9 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 		if (metadataHash != null) {
 			sql.append(" AND m.metadata_hash = ?");
 			bindParams.add(metadataHash);
+		}
+		if (requireMissingHash) {
+			sql.append(" AND m.metadata_hash IS NULL");
 		}
 
 		try (ResultSet resultSet = this.repository.checkedExecute(sql.toString(), bindParams.toArray())) {

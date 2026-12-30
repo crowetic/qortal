@@ -1237,6 +1237,13 @@ public class HSQLDBDatabaseUpdates {
 					stmt.execute("CREATE INDEX IF NOT EXISTS ArbitraryResourcesCreatedNameIdIndex ON ArbitraryResourcesCache (created_when, name, identifier, service)");
 					break;
 
+				case 60:
+					// LEAVE_GROUP can withdraw a pending join request, saving the reference to the
+					// JOIN_GROUP transaction so orphaning can rebuild the request. IF NOT EXISTS
+					// keeps the DDL re-runnable after a partial migration.
+					stmt.execute("ALTER TABLE LeaveGroupTransactions ADD COLUMN IF NOT EXISTS join_reference Signature");
+					break;
+
 				default:
 					// nothing to do
 					return false;
