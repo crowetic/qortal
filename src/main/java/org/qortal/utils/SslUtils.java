@@ -28,6 +28,7 @@ import java.security.spec.PKCS8EncodedKeySpec;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.SocketException;
+import java.time.temporal.ChronoUnit;
 import java.util.Date;
 import java.util.ArrayList;
 import java.util.Enumeration;
@@ -106,7 +107,7 @@ public class SslUtils {
         X500Name subject = new X500Name("CN=qortal-server"); // Standardize the CN
         BigInteger serial = BigInteger.valueOf(System.currentTimeMillis());
         Date notBefore = new Date();
-        Date notAfter = new Date(System.currentTimeMillis() + (365 * 24 * 60 * 60 * 1000));
+        Date notAfter = Date.from(notBefore.toInstant().plus(365, ChronoUnit.DAYS));
 
         JcaX509v3CertificateBuilder certBuilder = new JcaX509v3CertificateBuilder(
                 new X500Name("CN=qortal.org"),
