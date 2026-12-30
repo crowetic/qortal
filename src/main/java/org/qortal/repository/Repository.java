@@ -34,6 +34,9 @@ public interface Repository extends AutoCloseable {
 
 	public VotingRepository getVotingRepository();
 
+	/** Run once after a successful commit. Rollbacks discard actions registered after the rollback point. */
+	void afterCommit(Runnable action);
+
 	public void saveChanges() throws DataException;
 
 	public void discardChanges() throws DataException;

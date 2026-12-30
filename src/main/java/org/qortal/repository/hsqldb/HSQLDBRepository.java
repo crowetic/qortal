@@ -47,7 +47,19 @@ public class HSQLDBRepository implements Repository {
 	private static final Integer DEADLOCK_ERROR_CODE = Integer.valueOf(-4861);
 
 	protected Connection connection;
-	protected final Deque<Savepoint> savepoints = new ArrayDeque<>(3);
+	private final Deque<PendingSavepoint> savepoints = new ArrayDeque<>(3);
+	private final List<Runnable> commitActions = new ArrayList<>();
+
+	private static final class PendingSavepoint {
+		final Savepoint point;
+		final int actionCount;
+
+		PendingSavepoint(Savepoint point, int actionCount) {
+			this.point = point;
+			this.actionCount = actionCount;
+		}
+	}
+
 	protected boolean debugState = false;
 	protected Long slowQueryThreshold = null;
 	protected List<String> sqlStatements;
@@ -203,11 +215,18 @@ public class HSQLDBRepository implements Repository {
 	}
 
 	@Override
+	public void afterCommit(Runnable action) {
+		this.commitActions.add(Objects.requireNonNull(action));
+	}
+
+	@Override
 	public void saveChanges() throws DataException {
+		boolean committed = false;
 		long beforeQuery = this.slowQueryThreshold == null ? 0 : System.currentTimeMillis();
 
 		try {
 			this.connection.commit();
+			committed = true;
 
 			if (this.slowQueryThreshold != null) {
 				long queryTime = System.currentTimeMillis() - beforeQuery;
@@ -223,12 +242,28 @@ public class HSQLDBRepository implements Repository {
 		} finally {
 			this.inTransaction = false;
 			this.savepoints.clear();
+			List<Runnable> actions = committed ? List.copyOf(this.commitActions) : List.of();
+			this.commitActions.clear();
 
-			// Before clearing statements so we can log what led to assertion error
-			assertEmptyTransaction("transaction commit");
+			try {
+				// Before clearing statements so we can log what led to assertion error
+				assertEmptyTransaction("transaction commit");
+				if (this.sqlStatements != null)
+					this.sqlStatements.clear();
+			} finally {
+				// A diagnostic failure cannot undo a successful JDBC commit.
+				runCommitActions(actions);
+			}
+		}
+	}
 
-			if (this.sqlStatements != null)
-				this.sqlStatements.clear();
+	private static void runCommitActions(List<Runnable> actions) {
+		for (Runnable action : actions) {
+			try {
+				action.run();
+			} catch (RuntimeException e) {
+				LOGGER.warn("Post-commit action failed", e);
+			}
 		}
 	}
 
@@ -241,6 +276,7 @@ public class HSQLDBRepository implements Repository {
 		} finally {
 			this.inTransaction = false;
 			this.savepoints.clear();
+			this.commitActions.clear();
 
 			// Before clearing statements so we can log what led to assertion error
 			assertEmptyTransaction("transaction rollback");
@@ -346,7 +382,7 @@ public class HSQLDBRepository implements Repository {
 				this.sqlStatements.add("SAVEPOINT [?]");
 
 			Savepoint savepoint = this.connection.setSavepoint();
-			this.savepoints.push(savepoint);
+			this.savepoints.push(new PendingSavepoint(savepoint, this.commitActions.size()));
 
 			// Update query log with savepoint ID
 			if (this.sqlStatements != null)
@@ -361,7 +397,9 @@ public class HSQLDBRepository implements Repository {
 		if (this.savepoints.isEmpty())
 			throw new DataException("no savepoint to rollback");
 
-		Savepoint savepoint = this.savepoints.pop();
+		PendingSavepoint pending = this.savepoints.pop();
+		Savepoint savepoint = pending.point;
+		this.commitActions.subList(pending.actionCount, this.commitActions.size()).clear();
 
 		try {
 			if (this.sqlStatements != null)
@@ -421,6 +459,7 @@ public class HSQLDBRepository implements Repository {
 			this.preparedStatementCache.clear();
 			this.sqlStatements = null;
 			this.savepoints.clear();
+			this.commitActions.clear();
 
 			// If a checkpoint has been requested, we could perform that now
 			this.maybeCheckpoint();

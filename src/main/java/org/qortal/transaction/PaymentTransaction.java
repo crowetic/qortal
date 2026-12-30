@@ -93,14 +93,15 @@ public class PaymentTransaction extends Transaction {
 		data.put("amount", amount);
 		data.put("created", timestamp);
 		if (signature != null) data.put("signature", signature);
-		CompletableFuture.runAsync(() -> {
+		// Validation also calls process(), then rolls back its savepoint.
+		this.repository.afterCommit(() -> CompletableFuture.runAsync(() -> {
 			try {
 				NotificationManager.getInstance().processEvent(
 					new NotificationEvent("PAYMENT_RECEIVED", data, signature));
 			} catch (Exception e) {
 				// Never propagate — notification errors must not affect anything
 			}
-		});
+		}));
 	}
 
 	@Override
