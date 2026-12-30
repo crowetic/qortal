@@ -317,7 +317,13 @@ public class ArbitraryTransaction extends Transaction {
 
 		} catch (Exception e) {
 			// File-cache invalidation is rebuildable and must not prevent consensus processing.
-			LOGGER.info("Unable to invalidate arbitrary file cache", e);
+			// Logged at WARN rather than INFO: the resource row and its metadata row are both
+			// written through here, so a persistent failure leaves resources present but
+			// metadata-less with no visible symptom except in search results.
+			LOGGER.warn("Unable to update arbitrary caches for {}/{}/{}: {}",
+					this.arbitraryTransactionData.getName(),
+					this.arbitraryTransactionData.getService(),
+					this.arbitraryTransactionData.getIdentifier(), e.getMessage(), e);
 		}
 
 			// Keep this marker in the caller's transaction. It commits or rolls back with the
@@ -468,52 +474,98 @@ public class ArbitraryTransaction extends Transaction {
 		repository.getArbitraryRepository().save(arbitraryResourceData);
 
 		ResourcePublishedEvent metadataFirstTimeEvent = null;
+		final ArbitraryResourceMetadata existingMetadata = existingArbitraryResourceData != null
+				&& existingArbitraryResourceData.metadata != null
+				&& existingArbitraryResourceData.metadata.hasMetadata()
+				? existingArbitraryResourceData.metadata
+				: null;
+
 		// Update metadata for latest transaction if it is local
 		if (latestTransactionData.getMetadataHash() != null) {
 			ArbitraryDataFile metadataFile = ArbitraryDataFile.fromHash(latestTransactionData.getMetadataHash(), latestTransactionData.getSignature());
-			if (metadataFile.exists()) {
-				ArbitraryDataTransactionMetadata transactionMetadata = new ArbitraryDataTransactionMetadata(metadataFile.getFilePath());
+			if (metadataFile != null && metadataFile.exists()) {
+				ArbitraryResourceMetadata metadata = null;
 				try {
+					ArbitraryDataTransactionMetadata transactionMetadata = new ArbitraryDataTransactionMetadata(metadataFile.getFilePath());
 					transactionMetadata.read();
 
-					ArbitraryResourceMetadata metadata = new ArbitraryResourceMetadata();
+					metadata = new ArbitraryResourceMetadata();
 					metadata.setArbitraryResourceData(arbitraryResourceData);
+					metadata.setMetadataHash(latestTransactionData.getMetadataHash());
 					metadata.setTitle(transactionMetadata.getTitle());
 					metadata.setDescription(transactionMetadata.getDescription());
 					metadata.setCategory(transactionMetadata.getCategory());
 					metadata.setTags(transactionMetadata.getTags());
-					repository.getArbitraryRepository().save(metadata);
-					metadata.setArbitraryResourceData(null); // clear back-reference before placing in cache to avoid circular serialization
-					arbitraryResourceData.metadata = metadata;
+				} catch (DataException | IOException | RuntimeException e) {
+					// The file is here but unreadable (truncated, permissions, I/O error, damaged
+					// JSON/Base58). That is a real fault rather than the normal "not fetched yet"
+					// case, so it is logged loudly instead of being swallowed. The existing row is
+					// deliberately left in place: it is still the best information we have, and the
+					// repair sweep will rewrite it once the file can be read again.
+					LOGGER.warn("Unable to read local metadata file for resource {}/{}/{}: {}",
+							name, service.value, identifier, e.getMessage());
+				}
 
-					// First time we have metadata for this resource? Fire notification with metadata populated.
-					boolean hadNoMetadata = existingArbitraryResourceData == null
-							|| existingArbitraryResourceData.metadata == null
-							|| !existingArbitraryResourceData.metadata.hasMetadata();
-					if (hadNoMetadata && service != null && name != null) {
-						String serviceName = service.name();
-						String ident = arbitraryTransactionData.getIdentifier() != null ? arbitraryTransactionData.getIdentifier() : "";
-						String sig = arbitraryTransactionData.getSignature() != null ? Base58.encode(arbitraryTransactionData.getSignature()) : null;
-						String title = transactionMetadata.getTitle();
-						String description = transactionMetadata.getDescription();
-						List<String> tags = transactionMetadata.getTags();
-						String categoryStr = transactionMetadata.getCategory() != null ? transactionMetadata.getCategory().toString() : null;
-						metadataFirstTimeEvent = new ResourcePublishedEvent(
-								serviceName, name, ident, sig,
-								title, description, tags, categoryStr,
-								arbitraryTransactionData.getTimestamp(),
-								null);
+				if (metadata != null) {
+					// Only persist a row that the read path would actually show. A metadata file can
+					// parse successfully while carrying no title, description, tags or category, and
+					// writing that as a row produces an entry that HSQLDBCacheUtils.getResources()
+					// discards (ArbitraryResourceMetadata.hasMetadata() is false). A version that
+					// clears the previous metadata must delete the old row rather than leave it
+					// behind, otherwise the old metadata reappears on the next cache refresh.
+					if (!metadata.hasMetadata()) {
+						LOGGER.debug("Clearing metadata for resource {}/{}/{}",
+								name, service.value, identifier);
+						repository.getArbitraryRepository().delete(metadata);
+						metadata.setArbitraryResourceData(null);
+						arbitraryResourceData.metadata = null;
+					} else {
+						repository.getArbitraryRepository().save(metadata);
+						metadata.setArbitraryResourceData(null); // clear back-reference before placing in cache to avoid circular serialization
+						arbitraryResourceData.metadata = metadata;
+
+						// First time we have metadata for this resource? Fire notification with metadata populated.
+						if (existingMetadata == null && service != null && name != null) {
+							String serviceName = service.name();
+							String ident = arbitraryTransactionData.getIdentifier() != null ? arbitraryTransactionData.getIdentifier() : "";
+							String sig = arbitraryTransactionData.getSignature() != null ? Base58.encode(arbitraryTransactionData.getSignature()) : null;
+							String title = metadata.getTitle();
+							String description = metadata.getDescription();
+							List<String> tags = metadata.getTags();
+							String categoryStr = metadata.getCategory() != null ? metadata.getCategory().toString() : null;
+							metadataFirstTimeEvent = new ResourcePublishedEvent(
+									serviceName, name, ident, sig,
+									title, description, tags, categoryStr,
+									arbitraryTransactionData.getTimestamp(),
+									null);
+						}
 					}
-				} catch (IOException e) {
-					// Ignore, as we can add it again later
+				} else if (existingMetadata != null) {
+					// Unreadable file: keep the metadata we already had in memory as well as in the DB,
+					// so the resource does not disappear from search until the file can be read again.
+					arbitraryResourceData.metadata = existingMetadata;
 				}
 			} else {
-				// We don't have a local copy of this metadata file, so delete it from the cache
-				// It will be re-added if the file later arrives via the network
-				ArbitraryResourceMetadata metadata = new ArbitraryResourceMetadata();
-				metadata.setArbitraryResourceData(arbitraryResourceData);
-				repository.getArbitraryRepository().delete(metadata);
+				// We don't have a local copy of this metadata file yet, but the latest transaction
+				// advertises a hash, so the resource does have metadata - we are just missing our copy
+				// of it. Keep the existing cached metadata in memory too; otherwise the resource
+				// vanishes from the search cache until the next full refresh.
+				LOGGER.debug("Local metadata file not present for resource {}/{}/{}; keeping existing cache row",
+						name, service.value, identifier);
+				if (existingMetadata != null) {
+					arbitraryResourceData.metadata = existingMetadata;
+				}
 			}
+		} else {
+			// The latest transaction advertises no metadata hash: the publisher withdrew metadata.
+			// Delete any stale row left from an earlier version so it cannot come back on refresh.
+			// Delete unconditionally: the in-memory resource may not carry the row even though the
+			// database still does (for example after a restart or a failed cache refresh), and a
+			// delete with no matching row is harmless.
+			ArbitraryResourceMetadata staleMetadata = new ArbitraryResourceMetadata();
+			staleMetadata.setArbitraryResourceData(arbitraryResourceData);
+			repository.getArbitraryRepository().delete(staleMetadata);
+			arbitraryResourceData.metadata = null;
 		}
 
 		// Update in-memory search cache so new/updated resources are visible immediately

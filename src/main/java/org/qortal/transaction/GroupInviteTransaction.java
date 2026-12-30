@@ -4,7 +4,9 @@ import org.qortal.account.Account;
 import org.qortal.asset.Asset;
 import org.qortal.block.BlockChain;
 import org.qortal.crypto.Crypto;
+import org.qortal.data.group.GroupJoinRequestData;
 import org.qortal.data.transaction.GroupInviteTransactionData;
+import org.qortal.data.transaction.JoinGroupTransactionData;
 import org.qortal.data.transaction.TransactionData;
 import org.qortal.group.Group;
 import org.qortal.repository.DataException;
@@ -87,6 +89,12 @@ public class GroupInviteTransaction extends Transaction {
 		if (admin.getConfirmedBalance(Asset.QORT) < this.groupInviteTransactionData.getFee())
 			return ValidationResult.NO_BALANCE;
 
+		// If this invite will convert a pending join request into membership, the signed join
+		// fee is charged from the invitee now. Validate the invitee can pay it.
+		ValidationResult joinFeeValidationResult = validatePendingJoinFee();
+		if (joinFeeValidationResult != ValidationResult.OK)
+			return joinFeeValidationResult;
+
 		// if null ownership group, then check for admin approval
 		if( this.repository.getBlockRepository().getBlockchainHeight() >= BlockChain.getInstance().getNullGroupMembershipHeight() ) {
 			String groupOwner = this.repository.getGroupRepository().getOwner(groupId);
@@ -96,6 +104,50 @@ public class GroupInviteTransaction extends Transaction {
 			if (groupOwnedByNullAccount && !this.needsGroupApproval())
 				return ValidationResult.GROUP_APPROVAL_REQUIRED;
 		}
+
+		return ValidationResult.OK;
+	}
+
+	/**
+	 * Reported before every normal validation, so a bad balance is also refused to the sender.
+	 */
+	@Override
+	public ValidationResult isProcessable() throws DataException {
+		return validatePendingJoinFee();
+	}
+
+	/**
+	 * If there is a pending join request for the invitee and join fees are active, an admin
+	 * invite converts that request into membership and charges the signed join fee from the
+	 * invitee. Return NO_BALANCE if the invitee cannot pay it.
+	 */
+	private ValidationResult validatePendingJoinFee() throws DataException {
+		int groupId = this.groupInviteTransactionData.getGroupId();
+		int nextHeight = this.repository.getBlockRepository().getBlockchainHeight() + 1;
+		if (nextHeight < BlockChain.getInstance().getGroupFeeHeight())
+			return ValidationResult.OK;
+
+		GroupJoinRequestData joinRequestData = this.repository.getGroupRepository()
+				.getJoinRequest(groupId, this.groupInviteTransactionData.getInvitee());
+		if (joinRequestData == null || joinRequestData.getReference() == null)
+			return ValidationResult.OK;
+
+		TransactionData joinTransactionData = this.repository.getTransactionRepository()
+				.fromSignature(joinRequestData.getReference());
+		if (!(joinTransactionData instanceof JoinGroupTransactionData))
+			return ValidationResult.OK;
+
+		long joinFee = ((JoinGroupTransactionData) joinTransactionData).getJoinFee();
+		if (joinFee <= 0)
+			return ValidationResult.OK;
+
+		// Group.join skips the transfer when the group is owned by the null account,
+		// so do not demand a balance for a fee that will not be charged.
+		if (Group.NULL_OWNER_ADDRESS.equals(this.repository.getGroupRepository().getOwner(groupId)))
+			return ValidationResult.OK;
+
+		if (getInvitee().getConfirmedBalance(Asset.QORT) < joinFee)
+			return ValidationResult.NO_BALANCE;
 
 		return ValidationResult.OK;
 	}

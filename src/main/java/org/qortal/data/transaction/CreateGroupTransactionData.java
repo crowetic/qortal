@@ -13,6 +13,7 @@ import javax.xml.bind.annotation.XmlAccessType;
 import javax.xml.bind.annotation.XmlAccessorType;
 import javax.xml.bind.annotation.XmlElement;
 import javax.xml.bind.annotation.XmlTransient;
+import javax.xml.bind.annotation.adapters.XmlJavaTypeAdapter;
 
 // All properties to be converted to JSON via JAXB
 @XmlAccessorType(XmlAccessType.FIELD)
@@ -48,6 +49,10 @@ public class CreateGroupTransactionData extends TransactionData {
 	@Schema(description = "maximum block delay before which transaction approval must be reached")
 	private int maximumBlockDelay;
 
+	@Schema(description = "fee required to join the group (charged to joiners, paid to the owner); encoded as an eight-byte integer in the signed transaction whose wire layout includes it", example = "0")
+	@XmlJavaTypeAdapter(value = org.qortal.api.AmountTypeAdapter.class)
+	private long joinFee;
+
 	// For internal use
 	@XmlTransient
 	@Schema(hidden = true)
@@ -73,7 +78,7 @@ public class CreateGroupTransactionData extends TransactionData {
 	public CreateGroupTransactionData(BaseTransactionData baseTransactionData,
 			String groupName, String description, boolean isOpen,
 			ApprovalThreshold approvalThreshold, int minimumBlockDelay, int maximumBlockDelay,
-			Integer groupId, String reducedGroupName) {
+			long joinFee, Integer groupId, String reducedGroupName) {
 		super(TransactionType.CREATE_GROUP, baseTransactionData);
 
 		this.groupName = groupName;
@@ -82,6 +87,7 @@ public class CreateGroupTransactionData extends TransactionData {
 		this.approvalThreshold = approvalThreshold;
 		this.minimumBlockDelay = minimumBlockDelay;
 		this.maximumBlockDelay = maximumBlockDelay;
+		this.joinFee = joinFee;
 		this.groupId = groupId;
 		this.reducedGroupName = reducedGroupName;
 	}
@@ -91,7 +97,16 @@ public class CreateGroupTransactionData extends TransactionData {
 			String groupName, String description, boolean isOpen,
 			ApprovalThreshold approvalThreshold, int minimumBlockDelay, int maximumBlockDelay) {
 		this(baseTransactionData, groupName, description, isOpen, approvalThreshold, minimumBlockDelay,
-				maximumBlockDelay, null, Unicode.sanitize(groupName));
+				maximumBlockDelay, 0L, null, Unicode.sanitize(groupName));
+	}
+
+	/** From network/API, with an explicit join fee */
+	public CreateGroupTransactionData(BaseTransactionData baseTransactionData,
+			String groupName, String description, boolean isOpen,
+			ApprovalThreshold approvalThreshold, int minimumBlockDelay, int maximumBlockDelay,
+			long joinFee) {
+		this(baseTransactionData, groupName, description, isOpen, approvalThreshold, minimumBlockDelay,
+				maximumBlockDelay, joinFee, null, Unicode.sanitize(groupName));
 	}
 
 	// Getters / setters
@@ -118,6 +133,14 @@ public class CreateGroupTransactionData extends TransactionData {
 
 	public int getMaximumBlockDelay() {
 		return this.maximumBlockDelay;
+	}
+
+	public long getJoinFee() {
+		return this.joinFee;
+	}
+
+	public void setJoinFee(long joinFee) {
+		this.joinFee = joinFee;
 	}
 
 	public Integer getGroupId() {

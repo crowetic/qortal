@@ -2,6 +2,7 @@ package org.qortal.group;
 
 import org.qortal.account.Account;
 import org.qortal.account.PublicKeyAccount;
+import org.qortal.asset.Asset;
 import org.qortal.block.BlockChain;
 import org.qortal.controller.Controller;
 import org.qortal.crypto.Crypto;
@@ -92,8 +93,8 @@ public class Group {
 				createGroupTransactionData.getDescription(), createGroupTransactionData.getTimestamp(),
 				createGroupTransactionData.isOpen(), createGroupTransactionData.getApprovalThreshold(),
 				createGroupTransactionData.getMinimumBlockDelay(), createGroupTransactionData.getMaximumBlockDelay(),
-				createGroupTransactionData.getSignature(), createGroupTransactionData.getTxGroupId(),
-				createGroupTransactionData.getReducedGroupName());
+				createGroupTransactionData.getJoinFee(), createGroupTransactionData.getSignature(),
+				createGroupTransactionData.getTxGroupId(), createGroupTransactionData.getReducedGroupName());
 	}
 
 	/**
@@ -214,6 +215,7 @@ public class Group {
 		if (timeToLive != 0)
 			expiry = groupInviteTransactionData.getTimestamp() + timeToLive * 1000;
 
+		// The group's join fee is paid by whoever joins the group, not captured per invite.
 		GroupInviteData groupInviteData = new GroupInviteData(this.groupData.getGroupId(), inviter.getAddress(), invitee, expiry,
 				groupInviteTransactionData.getSignature());
 		groupRepository.save(groupInviteData);
@@ -301,6 +303,7 @@ public class Group {
 		this.groupData.setDescription(updateGroupTransactionData.getNewDescription());
 		this.groupData.setIsOpen(updateGroupTransactionData.getNewIsOpen());
 		this.groupData.setApprovalThreshold(updateGroupTransactionData.getNewApprovalThreshold());
+		this.groupData.setJoinFee(updateGroupTransactionData.getNewJoinFee() == null ? 0L : updateGroupTransactionData.getNewJoinFee());
 		this.groupData.setUpdated(updateGroupTransactionData.getTimestamp());
 
 		// Save updated group data
@@ -366,6 +369,7 @@ public class Group {
 				this.groupData.setDescription(previousCreateGroupTransactionData.getDescription());
 				this.groupData.setIsOpen(previousCreateGroupTransactionData.isOpen());
 				this.groupData.setApprovalThreshold(previousCreateGroupTransactionData.getApprovalThreshold());
+				this.groupData.setJoinFee(previousCreateGroupTransactionData.getJoinFee());
 				this.groupData.setUpdated(null);
 				break;
 			}
@@ -376,6 +380,7 @@ public class Group {
 				this.groupData.setDescription(previousUpdateGroupTransactionData.getNewDescription());
 				this.groupData.setIsOpen(previousUpdateGroupTransactionData.getNewIsOpen());
 				this.groupData.setApprovalThreshold(previousUpdateGroupTransactionData.getNewApprovalThreshold());
+				this.groupData.setJoinFee(previousUpdateGroupTransactionData.getNewJoinFee() == null ? 0L : previousUpdateGroupTransactionData.getNewJoinFee());
 				this.groupData.setUpdated(previousUpdateGroupTransactionData.getTimestamp());
 				break;
 			}
@@ -649,6 +654,12 @@ public class Group {
 		// If there is a pending "join request" then add new group member
 		GroupJoinRequestData groupJoinRequestData = this.getJoinRequest(invitee);
 		if (groupJoinRequestData != null) {
+			// The join fee is charged when membership is granted, so charge the fee signed in
+			// the join request that is now being converted into membership.
+			JoinGroupTransactionData joinRequestTxData = this.getJoinRequestTransaction(groupJoinRequestData);
+			if (joinRequestTxData != null)
+				this.transferJoinFee(new PublicKeyAccount(this.repository, joinRequestTxData.getJoinerPublicKey()), joinRequestTxData);
+
 			this.addMember(invitee, groupInviteTransactionData);
 
 			// Save reference to transaction that created join request so we can rebuild join request during orphaning.
@@ -676,6 +687,14 @@ public class Group {
 
 		// If member exists and the join request is present then they were added when invite matched join request
 		if (this.memberExists(invitee) && groupInviteTransactionData.getJoinReference() != null) {
+			// Orphaning an invite that converted a pending join request reverses the charged join fee.
+			TransactionData joinTransactionData = this.repository.getTransactionRepository()
+					.fromSignature(groupInviteTransactionData.getJoinReference());
+			if (joinTransactionData instanceof JoinGroupTransactionData) {
+				JoinGroupTransactionData joinRequestTxData = (JoinGroupTransactionData) joinTransactionData;
+				this.reverseJoinFee(new PublicKeyAccount(this.repository, joinRequestTxData.getJoinerPublicKey()), joinRequestTxData);
+			}
+
 			// Rebuild join request using cached reference to transaction that created join request.
 			this.rebuildJoinRequest(invitee, groupInviteTransactionData.getJoinReference());
 
@@ -732,7 +751,8 @@ public class Group {
 		GroupInviteData groupInviteData = this.getInvite(joiner.getAddress());
 
 		// If there is no invites and this group is "closed" (i.e. invite-only) then
-		// this is now a pending "join request"
+		// this is now a pending "join request" and membership (and the join fee) wait
+		// until an admin invite accepts the request.
 		if (groupInviteData == null && !groupData.isOpen()) {
 			// Save join request
 			this.addJoinRequest(joiner.getAddress(), joinGroupTransactionData.getSignature());
@@ -742,6 +762,11 @@ public class Group {
 
 			return;
 		}
+
+		// Membership is granted now (open group or invite present), so charge the signed join fee.
+		// The fee is part of the signed transaction, so it cannot be altered by a concurrent
+		// UPDATE_GROUP and orphaning can reverse the exact amount.
+		this.transferJoinFee(joiner, joinGroupTransactionData);
 
 		// Any invite?
 		if (groupInviteData != null) {
@@ -766,6 +791,61 @@ public class Group {
 		}
 	}
 
+	private JoinGroupTransactionData getJoinRequestTransaction(GroupJoinRequestData groupJoinRequestData) throws DataException {
+		if (groupJoinRequestData == null || groupJoinRequestData.getReference() == null)
+			return null;
+
+		TransactionData transactionData = this.repository.getTransactionRepository()
+				.fromSignature(groupJoinRequestData.getReference());
+		return transactionData instanceof JoinGroupTransactionData ? (JoinGroupTransactionData) transactionData : null;
+	}
+
+	/** Charges the join fee accepted in the signed join transaction from the joiner to the owner, once the feature trigger is active. */
+	private void transferJoinFee(Account joiner, JoinGroupTransactionData joinGroupTransactionData) throws DataException {
+		// Use current height + 1 since this transaction will be in the next block.
+		int nextHeight = this.repository.getBlockRepository().getBlockchainHeight() + 1;
+		if (nextHeight < BlockChain.getInstance().getGroupFeeHeight())
+			return;
+
+		// Use the fee signed into the transaction, never the group's current fee,
+		// so a fee update cannot change what the joiner agreed to pay.
+		long joinFee = joinGroupTransactionData.getJoinFee();
+		if (joinFee <= 0)
+			return;
+
+		// Never pay a fee to the null account. A group can be handed to the null account
+		// after a join request was signed, so skip the transfer rather than burning QORT.
+		if (Group.NULL_OWNER_ADDRESS.equals(this.groupData.getOwner()))
+			return;
+
+		Account groupOwner = new Account(this.repository, this.groupData.getOwner());
+		joiner.setConfirmedBalance(Asset.QORT, joiner.getConfirmedBalance(Asset.QORT) - joinFee);
+		groupOwner.setConfirmedBalance(Asset.QORT, groupOwner.getConfirmedBalance(Asset.QORT) + joinFee);
+	}
+
+	/** Reverses the fee recorded in the signed join transaction, during orphaning. */
+	private void reverseJoinFee(Account joiner, JoinGroupTransactionData joinGroupTransactionData) throws DataException {
+		// While orphaning, the block being reverted is still the current chain tip,
+		// so the current blockchain height is the height of that block.
+		int blockHeight = this.repository.getBlockRepository().getBlockchainHeight();
+		if (blockHeight < BlockChain.getInstance().getGroupFeeHeight())
+			return;
+
+		// The signed join fee is immutable, so orphaning reverses exactly what was paid
+		// even if the group's fee has changed since the transaction was processed.
+		long joinFee = joinGroupTransactionData.getJoinFee();
+		if (joinFee <= 0)
+			return;
+
+		// Matches transferJoinFee: nothing was transferred to the null account, so nothing to reverse.
+		if (Group.NULL_OWNER_ADDRESS.equals(this.groupData.getOwner()))
+			return;
+
+		Account groupOwner = new Account(this.repository, this.groupData.getOwner());
+		joiner.setConfirmedBalance(Asset.QORT, joiner.getConfirmedBalance(Asset.QORT) + joinFee);
+		groupOwner.setConfirmedBalance(Asset.QORT, groupOwner.getConfirmedBalance(Asset.QORT) - joinFee);
+	}
+
 	public void unjoin(JoinGroupTransactionData joinGroupTransactionData) throws DataException {
 		Account joiner = new PublicKeyAccount(this.repository, joinGroupTransactionData.getJoinerPublicKey());
 
@@ -773,9 +853,12 @@ public class Group {
 
 		// Was this a join-request only?
 		if (inviteReference == null && !groupData.isOpen()) {
-			// Delete join request
+			// Delete join request. No fee was charged for a pending request.
 			this.deleteJoinRequest(joiner.getAddress());
 		} else {
+			// Membership was granted, so reverse the fee charged when joining.
+			this.reverseJoinFee(joiner, joinGroupTransactionData);
+
 			// Any invite to rebuild?
 			if (inviteReference != null) {
 				// Rebuild invite using cache reference to invite transaction
@@ -802,6 +885,20 @@ public class Group {
 
 	public void leave(LeaveGroupTransactionData leaveGroupTransactionData) throws DataException {
 		Account leaver = new PublicKeyAccount(this.repository, leaveGroupTransactionData.getLeaverPublicKey());
+
+		// From groupFeeHeight on, LEAVE_GROUP can withdraw a pending join request.
+		if (!this.memberExists(leaver.getAddress())) {
+			GroupJoinRequestData groupJoinRequestData = this.getJoinRequest(leaver.getAddress());
+			if (groupJoinRequestData != null) {
+				// Save reference to join request transaction so it can be rebuilt during orphaning.
+				leaveGroupTransactionData.setJoinReference(groupJoinRequestData.getReference());
+
+				// Delete the pending join request. No join fee was charged for it.
+				this.deleteJoinRequest(leaver.getAddress());
+			}
+
+			return;
+		}
 
 		// Potentially record reference to transaction that restores previous admin state.
 		// Owners can't leave as that would leave group ownerless and in unrecoverable state.
@@ -838,6 +935,16 @@ public class Group {
 	public void unleave(LeaveGroupTransactionData leaveGroupTransactionData) throws DataException {
 		Account leaver = new PublicKeyAccount(this.repository, leaveGroupTransactionData.getLeaverPublicKey());
 
+		// Orphaning a LEAVE_GROUP that withdrew a pending join request restores the request.
+		byte[] joinReference = leaveGroupTransactionData.getJoinReference();
+		if (joinReference != null) {
+			this.rebuildJoinRequest(leaver.getAddress(), joinReference);
+
+			// Clear cached reference
+			leaveGroupTransactionData.setJoinReference(null);
+			return;
+		}
+
 		// Restore membership using cached reference to transaction that caused membership
 		this.rebuildMember(leaver.getAddress(), leaveGroupTransactionData.getMemberReference());
 
@@ -854,6 +961,7 @@ public class Group {
 		// Clear cached references
 		leaveGroupTransactionData.setAdminReference(null);
 		leaveGroupTransactionData.setMemberReference(null);
+		leaveGroupTransactionData.setJoinReference(null);
 		leaveGroupTransactionData.setPreviousGroupId(null);
 	}
 

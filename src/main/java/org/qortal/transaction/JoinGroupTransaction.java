@@ -2,6 +2,8 @@ package org.qortal.transaction;
 
 import org.qortal.account.Account;
 import org.qortal.asset.Asset;
+import org.qortal.block.BlockChain;
+import org.qortal.data.group.GroupData;
 import org.qortal.data.transaction.JoinGroupTransactionData;
 import org.qortal.data.transaction.TransactionData;
 import org.qortal.group.Group;
@@ -60,9 +62,52 @@ public class JoinGroupTransaction extends Transaction {
 		if (this.repository.getGroupRepository().joinRequestExists(groupId, joiner.getAddress()))
 			return ValidationResult.JOIN_REQUEST_EXISTS;
 
-		// Check joiner has enough funds
-		if (joiner.getConfirmedBalance(Asset.QORT) < this.joinGroupTransactionData.getFee())
+		// The join fee is part of the signed transaction, so the joiner's accepted fee
+		// can never be increased by a concurrent UPDATE_GROUP.
+		long joinFee = this.joinGroupTransactionData.getJoinFee();
+		if (joinFee < 0 || joinFee > Asset.MAX_QUANTITY)
+			return ValidationResult.INVALID_GROUP_JOIN_FEE;
+
+		// Before the wire-format trigger the fee is not serialized, so only zero is valid.
+		if (joinFee != 0 && this.joinGroupTransactionData.getTimestamp() < BlockChain.getInstance().getGroupFeeTimestamp())
+			return ValidationResult.INVALID_GROUP_JOIN_FEE;
+
+		long fee = this.joinGroupTransactionData.getFee();
+		long joinerBalance = joiner.getConfirmedBalance(Asset.QORT);
+
+		// Check joiner has enough funds for the transaction fee
+		if (joinerBalance < fee)
 			return ValidationResult.NO_BALANCE;
+
+		// Use current height + 1 since this transaction will be in the next block
+		int currentHeight = this.repository.getBlockRepository().getBlockchainHeight();
+		int nextHeight = currentHeight + 1;
+		if (nextHeight >= BlockChain.getInstance().getGroupFeeHeight()) {
+			GroupData groupData = this.repository.getGroupRepository().fromGroupId(groupId);
+
+			// The signed join fee must exactly match the group's current join fee
+			if (joinFee != groupData.getJoinFee())
+				return ValidationResult.INVALID_GROUP_JOIN_FEE;
+
+			// The join fee is only charged when this transaction grants membership now:
+			// open groups, or closed groups where an invite already exists. A closed-group
+			// join request without an invite is pending and pays nothing until an invite
+			// accepts it, so do not require the join fee balance here.
+			boolean grantsMembershipImmediately = groupData.isOpen()
+					|| this.repository.getGroupRepository().getInvite(groupId, joiner.getAddress()) != null;
+
+			// No fee is charged when the group is owned by the null account.
+			if (Group.NULL_OWNER_ADDRESS.equals(groupData.getOwner()))
+				grantsMembershipImmediately = false;
+
+			// Balance already covers the transaction fee, so check the join fee separately
+			// to avoid overflowing when summing both amounts.
+			if (grantsMembershipImmediately && joinFee > 0 && joinerBalance - fee < joinFee)
+				return ValidationResult.NO_BALANCE;
+		} else if (joinFee != 0) {
+			// Before the feature trigger, join fees must not be charged or accepted
+			return ValidationResult.INVALID_GROUP_JOIN_FEE;
+		}
 
 		return ValidationResult.OK;
 	}

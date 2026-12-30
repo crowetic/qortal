@@ -2,10 +2,12 @@ package org.qortal.controller.arbitrary;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.qortal.arbitrary.misc.Service;
 import org.qortal.controller.Controller;
 import org.qortal.controller.Synchronizer;
 import org.qortal.data.arbitrary.ArbitraryResourceData;
 import org.qortal.data.arbitrary.ArbitraryResourceDirtyData;
+import org.qortal.data.arbitrary.ArbitraryResourceMetadata;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.event.DataMonitorEvent;
 import org.qortal.event.EventBus;
@@ -134,18 +136,30 @@ public class ArbitraryDataCacheManager extends Thread {
                     // process arbitrary transaction results
                     while (resultSet.next()) {
 
+                        String identifier = resultSet.getString(4);
+                        if (identifier == null || identifier.isEmpty() || identifier.equals("default")) {
+                            identifier = null;
+                        }
                         signatureByData.putIfAbsent(
                                 new ArbitraryTransactionDataHashWrapper(
                                         resultSet.getInt(2),
                                         resultSet.getString(3),
-                                        resultSet.getString(4)
+                                        identifier
                                 ),
                                 resultSet.getBytes(1));
                     }
 
                     LOGGER.info("Updating {} arbitrary resources with latest signatures", signatureByData.size());
 
-                    String populateSql = "UPDATE ArbitraryResourcesCache SET latest_signature = ? WHERE name = ? AND service = ? AND identifier = ?";
+                    // Ensure lower_case_name is populated before matching on it. This is also
+                    // needed on upgraded repositories where the column exists but is still null.
+                    try (Statement stmt = connection.createStatement()) {
+                        stmt.execute("UPDATE ArbitraryResourcesCache SET lower_case_name = LCASE(name)");
+                    }
+
+                    LOGGER.info("Updated arbitrary resources with lower case names for indexing purposes");
+
+                    String populateSql = "UPDATE ArbitraryResourcesCache SET latest_signature = ? WHERE lower_case_name = ? AND service = ? AND identifier = ?";
                     PreparedStatement preparedStatement = connection.prepareStatement(populateSql);
 
                     // preserve the auto commit enabling, so we can return to
@@ -157,7 +171,7 @@ public class ArbitraryDataCacheManager extends Thread {
                         preparedStatement.setBytes(1, entry.getValue());
 
                         ArbitraryTransactionDataHashWrapper wrapper = entry.getKey();
-                        preparedStatement.setString(2, wrapper.getName());
+                        preparedStatement.setString(2, wrapper.getName() == null ? null : wrapper.getName().toLowerCase(Locale.ROOT));
                         preparedStatement.setInt(3, entry.getKey().getService());
 
                         String identifier = entry.getKey().getIdentifier();
@@ -172,12 +186,6 @@ public class ArbitraryDataCacheManager extends Thread {
                         preparedStatement.executeBatch();
 
                     LOGGER.info("Updated arbitrary resources with latest signatures");
-
-                    try (Statement stmt = connection.createStatement()) {
-                        stmt.execute("UPDATE ArbitraryResourcesCache SET lower_case_name = LCASE(name)");
-                    }
-
-                    LOGGER.info("Updated arbitrary resources with lower case names for indexing purposes");
 
                     // update latest signature populated flag to database info
                     String updateFlagSql = "UPDATE DatabaseInfo SET latest_signature_populated = 1";
@@ -299,6 +307,50 @@ public class ArbitraryDataCacheManager extends Thread {
         this.interrupt();
     }
 
+    /**
+     * Synchronously drain every currently-due QDN cache update.
+     * <p>
+     * Production runs {@link #processResourceQueue()} on the cache-manager thread and lets it
+     * yield whenever chain work is queued. A test has no chain work and no worker thread, so a
+     * transaction's cache rows and metadata rows would otherwise stay missing until the worker
+     * happened to run. This is the same per-resource transaction the worker executes, minus the
+     * chain-work gate and the deferral backoff.
+     *
+     * @return the number of dirty resources processed
+     */
+    public int flushDirtyResources() {
+        int completed = 0;
+        while (true) {
+            List<ArbitraryResourceDirtyData> dirtyResources;
+            try (final Repository repository = RepositoryManager.getRepository()) {
+                dirtyResources = repository.getArbitraryRepository()
+                        .getDirtyResources(UPDATE_BATCH_SIZE, System.currentTimeMillis());
+                repository.discardChanges();
+            } catch (DataException e) {
+                LOGGER.error("Repository issue while reading arbitrary resource cache queue", e);
+                break;
+            }
+
+            if (dirtyResources.isEmpty())
+                break;
+
+            for (ArbitraryResourceDirtyData dirtyData : dirtyResources) {
+                try {
+                    if (processDirtyResourceTransaction(dirtyData))
+                        completed++;
+                } catch (Exception e) {
+                    LOGGER.warn("Unable to flush QDN cache update for {}/{}", dirtyData.getName(),
+                            dirtyData.getIdentifier(), e);
+                }
+            }
+
+            // A short page means the queue is drained; a full one may have more behind it.
+            if (dirtyResources.size() < UPDATE_BATCH_SIZE)
+                break;
+        }
+        return completed;
+    }
+
 
     private void processResourceQueue() {
         ReentrantLock blockchainLock = Controller.getInstance().getBlockchainLock();
@@ -384,6 +436,93 @@ public class ArbitraryDataCacheManager extends Thread {
             LOGGER.error("Repository issue while processing arbitrary resource cache update", e);
             return false;
         }
+    }
+
+    /**
+     * Re-derives one resource's cache rows from its transaction history.
+     * <p>
+     * Until now the only way to force a repair was {@code POST /arbitrary/resources/cache/rebuild},
+     * which walks every named transaction on the chain. On a large node that is an operator-hostile
+     * operation to reach for when a single resource is wrong, and it also discards the reason the
+     * resource was wrong. This is the targeted counterpart: it re-runs the exact write path for one
+     * {@code (service, name, identifier)} and commits it.
+     * <p>
+     * It deliberately re-uses {@link ArbitraryTransaction#updateArbitraryResourceCacheIncludingMetadata}
+     * rather than writing rows itself, so a resync cannot disagree with normal processing about what
+     * the row should contain. The three cases it has to handle are the same three the write path
+     * does, and it resolves them with the same rules:
+     * <ul>
+     * <li>No transaction exists at all - the resource row is deleted, and the metadata row with it
+     * through the foreign key's {@code ON DELETE CASCADE}.</li>
+     * <li>The latest transaction advertises no metadata hash - the publisher withdrew metadata, so
+     * any stale metadata row is deleted. This is the authoritative test, not "is the file on
+     * disk".</li>
+     * <li>Otherwise the row is left to the normal path, which rewrites it when the metadata file is
+     * present and leaves it alone when it is not.</li>
+     * </ul>
+     *
+     * @param service the resource service
+     * @param name the resource name
+     * @param identifier the identifier, or {@code null}/empty/{@code "default"} for the default
+     * @return true if a cache row exists for the resource afterwards, false if the resource has no
+     *         on-chain transaction and was therefore removed from the cache
+     */
+    public boolean resyncResource(Repository repository, Service service, String name, String identifier)
+            throws DataException {
+        // Match the normalisation every other resource-facing entry point applies, so that a caller
+        // passing "default" resyncs the default resource rather than a distinct one.
+        if (identifier == null || identifier.isEmpty() || identifier.equals("default")) {
+            identifier = null;
+        }
+
+        if (service == null || name == null) {
+            throw new DataException("Can't resync a resource without a service and name");
+        }
+
+        ArbitraryTransactionData latestTransactionData = repository.getArbitraryRepository()
+                .getLatestTransaction(name, service, null, identifier);
+
+        if (latestTransactionData == null) {
+            // Nothing on chain for this resource, so it should not be in the cache either.
+            LOGGER.info("Resync found no transactions for {}/{}/{}; removing cache row",
+                    name, service.value, identifier);
+            repository.getArbitraryRepository()
+                    .delete(new ArbitraryResourceData(service, name, identifier));
+            repository.saveChanges();
+            return false;
+        }
+
+        // Resolve the resource's canonical name so writes on a case-changed rename address the row
+        // that actually exists in ArbitraryResourcesCache.
+        ArbitraryResourceData existingResource = repository.getArbitraryRepository()
+                .getArbitraryResource(service, name, identifier);
+        if (existingResource != null) {
+            name = existingResource.name;
+            identifier = existingResource.identifier;
+        }
+
+        // Re-run the standard write path for the latest transaction. It resolves the resource's
+        // creation/update times and size, and writes the metadata row when the file is local.
+        ArbitraryTransaction arbitraryTransaction =
+                new ArbitraryTransaction(repository, latestTransactionData);
+        arbitraryTransaction.updateArbitraryResourceCacheIncludingMetadata(
+                repository, new HashSet<>(0), new HashMap<>(0));
+
+        if (latestTransactionData.getMetadataHash() == null) {
+            // The write path above deletes any stale metadata row when the latest transaction
+            // advertises no metadata. Log the withdrawal here for operators.
+            LOGGER.info("Resync cleared withdrawn metadata for {}/{}/{}", name, service.value, identifier);
+        }
+
+        repository.saveChanges();
+
+        // Status is a separate, disk-heavy computation and is committed on its own, exactly as the
+        // queue-driven path does, so a slow status scan cannot fail the cache repair.
+        arbitraryTransaction.updateArbitraryResourceStatus(repository);
+        repository.saveChanges();
+
+        LOGGER.info("Resynced arbitrary resource cache for {}/{}/{}", name, service.value, identifier);
+        return true;
     }
 
     private void deferDirtyResource(ArbitraryResourceDirtyData dirtyData, Exception originalException) {
@@ -605,7 +744,7 @@ public class ArbitraryDataCacheManager extends Thread {
                         arbitraryTransaction.updateArbitraryResourceCacheIncludingMetadata(repository, latestTransactionsWrapped, resourceByWrapper);
                     }
                     repository.saveChanges();
-                } catch (DataException e) {
+                } catch (DataException | RuntimeException e) {
                     repository.discardChanges();
 
                     LOGGER.error(e.getMessage(), e);

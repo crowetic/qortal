@@ -115,7 +115,11 @@
 		"ignoreLevelForRewardShareHeight": 0,
 		"adminQueryFixHeight": 0,
 		"multipleNamesPerAccountHeight": 0,
-		"mintedBlocksAdjustmentRemovalHeight": 0
+		"mintedBlocksAdjustmentRemovalHeight": 0,
+		"atValidateHeight": 9999999999999,
+		"adminCanKickBanHeight": 9999999,
+		"groupFeeHeight": 9999999,
+		"groupFeeTimestamp": 9999999999999
 	},
 	"genesisInfo": {
 		"version": 4,

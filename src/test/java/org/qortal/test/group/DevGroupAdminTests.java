@@ -47,7 +47,8 @@ import static org.junit.Assert.*;
  */
 public class DevGroupAdminTests extends Common {
 
-	public static final int NULL_GROUP_MEMBERSHIP_HEIGHT = BlockChain.getInstance().getNullGroupMembershipHeight();
+	public int NULL_GROUP_MEMBERSHIP_HEIGHT;
+	private int ADMIN_CAN_KICK_BAN_HEIGHT;
 	private static final int DEV_GROUP_ID = 1;
 
 	public static final String ALICE = "alice";
@@ -58,6 +59,10 @@ public class DevGroupAdminTests extends Common {
 	@Before
 	public void beforeTest() throws DataException {
 		Common.useDefaultSettings();
+		// Read after settings are loaded: test classes that use a different blockchain
+		// config (such as the wire-format tests) can otherwise leave stale static values.
+		NULL_GROUP_MEMBERSHIP_HEIGHT = BlockChain.getInstance().getNullGroupMembershipHeight();
+		ADMIN_CAN_KICK_BAN_HEIGHT = BlockChain.getInstance().getAdminCanKickBanHeight();
 	}
 
 	@After
@@ -665,6 +670,55 @@ public class DevGroupAdminTests extends Common {
 
 			// assert dilbert is not in the group
 			assertFalse(isMember(repository, dilbert.getAddress(), DEV_GROUP_ID));
+		}
+	}
+
+	/**
+	 * Between nullGroupMembershipHeight and adminCanKickBanHeight, a null-owned group still
+	 * moderates by group approval rather than failing with INVALID_GROUP_OWNER. This covers
+	 * the historical window on mainnet after null-owned groups became approval-based but
+	 * before non-owner admins could kick/ban directly.
+	 */
+	@Test
+	public void testNullOwnedGroupKickUsesApprovalInTriggerGap() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			Block block = BlockUtils.mintBlocks(repository, NULL_GROUP_MEMBERSHIP_HEIGHT - 1);
+			int gapHeight = block.getBlockData().getHeight();
+			assertEquals(NULL_GROUP_MEMBERSHIP_HEIGHT, gapHeight);
+			assertTrue("Test chain must have a gap between null ownership and admin kick/ban triggers",
+					gapHeight >= NULL_GROUP_MEMBERSHIP_HEIGHT && gapHeight < ADMIN_CAN_KICK_BAN_HEIGHT);
+
+			PrivateKeyAccount alice = Common.getTestAccount(repository, ALICE);
+			PrivateKeyAccount bob = Common.getTestAccount(repository, BOB);
+			PrivateKeyAccount chloe = Common.getTestAccount(repository, CHLOE);
+
+			// Use a fresh null-owned group at this height so the gap is exercised explicitly.
+			CreateGroupTransactionData create = new CreateGroupTransactionData(TestTransaction.generateBase(alice),
+					"gap-null-group", "null-owned group in trigger gap", false, Group.ApprovalThreshold.ONE, 0, 1440);
+			create.setTxGroupId(Group.NO_GROUP);
+			TransactionUtils.signAndMint(repository, create, alice);
+			int groupId = repository.getGroupRepository().fromGroupName("gap-null-group").getGroupId();
+
+			UpdateGroupTransactionData handover = new UpdateGroupTransactionData(TestTransaction.generateBase(alice),
+					groupId, Group.NULL_OWNER_ADDRESS, "null-owned group in trigger gap", false, Group.ApprovalThreshold.PCT40, 0, 1440, 0L);
+			TransactionUtils.signAndMint(repository, handover, alice);
+			assertEquals(Group.NULL_OWNER_ADDRESS, repository.getGroupRepository().fromGroupId(groupId).getOwner());
+
+			// Alice is the only human admin (and group member), so her approval alone meets PCT40
+			// against the null owner + Alice admin pair.
+			TransactionData invite = createGroupInviteForGroupApproval(repository, alice, groupId, chloe.getAddress(), 3600);
+			assertEquals(Transaction.ApprovalStatus.APPROVED, signForGroupApproval(repository, invite, List.of(alice)));
+			assertEquals(ValidationResult.OK, joinGroup(repository, chloe, groupId));
+			assertTrue(isMember(repository, chloe.getAddress(), groupId));
+
+			// A kick without txGroupId (no approval) must not fail as INVALID_GROUP_OWNER in the gap.
+			ValidationResult direct = groupKick(repository, alice, groupId, chloe.getAddress());
+			assertEquals(ValidationResult.GROUP_APPROVAL_REQUIRED, direct);
+
+			// A kick routed through group approval succeeds in the gap.
+			TransactionData kick = createGroupKickForGroupApproval(repository, alice, groupId, chloe.getAddress(), "gap kick");
+			assertEquals(Transaction.ApprovalStatus.APPROVED, signForGroupApproval(repository, kick, List.of(alice)));
+			assertFalse(isMember(repository, chloe.getAddress(), groupId));
 		}
 	}
 

@@ -3,6 +3,7 @@ package org.qortal.transaction;
 import com.google.common.base.Utf8;
 import org.qortal.account.Account;
 import org.qortal.asset.Asset;
+import org.qortal.block.BlockChain;
 import org.qortal.data.transaction.CreateGroupTransactionData;
 import org.qortal.data.transaction.TransactionData;
 import org.qortal.group.Group;
@@ -56,6 +57,15 @@ public class CreateGroupTransaction extends Transaction {
 
 		if (this.createGroupTransactionData.getMaximumBlockDelay() < this.createGroupTransactionData.getMinimumBlockDelay())
 			return ValidationResult.INVALID_GROUP_BLOCK_DELAY;
+
+		// Check join fee is within bounds
+		long joinFee = this.createGroupTransactionData.getJoinFee();
+		if (joinFee < 0 || joinFee > Asset.MAX_QUANTITY)
+			return ValidationResult.INVALID_GROUP_JOIN_FEE;
+
+		// Before the wire-format trigger the fee is not serialized, so only zero is valid.
+		if (joinFee != 0 && this.createGroupTransactionData.getTimestamp() < BlockChain.getInstance().getGroupFeeTimestamp())
+			return ValidationResult.INVALID_GROUP_JOIN_FEE;
 
 		String groupName = this.createGroupTransactionData.getGroupName();
 

@@ -8,9 +8,11 @@ import org.qortal.arbitrary.metadata.ArbitraryDataTransactionMetadata;
 import org.qortal.arbitrary.misc.Category;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.data.arbitrary.ArbitraryResourceCache;
+import org.qortal.data.arbitrary.ArbitraryResourceCursor;
 import org.qortal.data.arbitrary.ArbitraryResourceData;
 import org.qortal.data.arbitrary.ArbitraryResourceDirtyData;
 import org.qortal.data.arbitrary.ArbitraryResourceMetadata;
+import org.qortal.data.arbitrary.ArbitraryResourceRepairCandidate;
 import org.qortal.data.arbitrary.ArbitraryResourceStatus;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.ArbitraryTransactionData.Compression;
@@ -33,10 +35,11 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -965,10 +968,9 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 			byte[] latestSignature = resultSet.getBytes(16);
 
-			if (Objects.equals(identifierResult, "default")) {
-				// Map "default" back to null. This is optional but probably less confusing than returning "default".
-				identifierResult = null;
-			}
+			// Map the stored "default" identifier back to null, through the single shared mapping so
+			// every read path agrees with every write path about what the default resource is.
+			identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
 			ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
 			arbitraryResourceData.name = nameResult;
@@ -1020,7 +1022,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 		bindParams.add(name.toLowerCase());
 		bindParams.add(service.value);
-		bindParams.add(identifier != null ? identifier : "default");
+		bindParams.add(ArbitraryResourceCache.toStoredIdentifier(identifier));
 
 		try (ResultSet resultSet = this.repository.checkedExecute(sql.toString(), bindParams.toArray())) {
 			if (resultSet != null) {
@@ -1048,6 +1050,342 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 			return resultSet.getBytes(1);
 		} catch (SQLException e) {
 			throw new DataException("Unable to fetch metadata hash by signature", e);
+		}
+	}
+
+	/**
+	 * Resolve, in a single indexed anti-join, which cached resources are missing their metadata row.
+	 * <p>
+	 * The joins are all on primary keys of the cache tables, so this never degrades into the
+	 * full-table scan that a per-transaction loop performs.
+	 */
+	@Override
+	public List<ArbitraryResourceRepairCandidate> getResourcesMissingMetadataCacheRow(Integer limit, ArbitraryResourceCursor before) throws DataException {
+		StringBuilder sql = new StringBuilder(1024);
+		List<Object> bindParams = new ArrayList<>();
+
+		final Long beforeCreated = before == null ? null : before.created;
+		final String beforeCursorName = before == null ? null : before.name;
+		final String beforeCursorIdentifier = before == null ? null : before.identifier;
+		final Integer beforeCursorService = before == null ? null : before.service;
+
+		// The outer relation is bounded to one page *before* the correlated lookup runs. This is the
+		// difference between a batch being quick and a batch scanning the entire resource table.
+		//
+		// HSQLDB materialises a CROSS JOIN LATERAL as a nested loop over its left-hand side, and it
+		// does so before applying any outer LIMIT. Written as a flat join, "the newest N resources
+		// missing a metadata row" therefore resolves the latest transaction for every row in
+		// ArbitraryResourcesCache and only then discards all but N. A thread dump of a live sweep
+		// caught it doing exactly that:
+		//
+		//   IndexAVL$IndexRowIterator.getNextRow
+		//   RangeVariable$RangeIteratorMain.findNext
+		//   TableDerived.materialiseCorrelated
+		//
+		// That was tolerable while most rows needed repair, because a batch stopped as soon as it
+		// had N hits. Once the backlog is nearly cleared - the normal steady state - almost every
+		// page yields no hits at all, so the query degenerates into a full scan per cycle and the
+		// sweep stalls near the tail.
+		//
+		// Paging the resources first inverts that cost. The inner SELECT walks the existing
+		// created_when index with keyset pagination and stops after one page, so the correlated
+		// lookup only runs for that page.
+		//
+		// The latest transaction is resolved by (service, lower_case_name, identifier), matching the
+		// index added in migration 56. The cache tables store the literal "default" identifier while
+		// ArbitraryTransactions stores NULL, so the default lookup is a second lateral subquery on
+		// "identifier IS NULL". Using COALESCE on either side would prevent both index probes.
+		//
+		// Every page row is returned, together with a flag for whether it is repairable, rather than
+		// filtering non-repairable rows out. The caller needs an *unfiltered* page to advance its
+		// keyset cursor: "no rows returned" must mean "no page left in the table", not "this page
+		// happened to contain no repairable rows". With the filter in place, a page of already-clean
+		// recent resources looked identical to the end of the backlog and stopped the sweep.
+		//
+		// a.metadata_hash is selected, not merely filtered on: the caller needs it to locate the
+		// metadata file on disk, and returning it here saves one lookup per row in the repair pass.
+		//
+		// The repairable test is "no row" *or* "a row the read path would discard", not just
+		// "no row". HSQLDBCacheUtils.getResources() only attaches metadata when
+		// ArbitraryResourceMetadata.hasMetadata() is true, which requires at least one of title,
+		// description, tags or category to have content. A row written from a metadata file that
+		// parsed but was otherwise empty therefore satisfies "m.service IS NOT NULL" while being
+		// invisible in every search. Testing only for a missing row leaves those resources
+		// permanently unfixable: they never appear as candidates, so the empty row is never
+		// overwritten and the resource never surfaces.
+		sql.append("SELECT r.service, r.name, r.identifier, r.created_when, ")
+				.append("CASE WHEN r.identifier = 'default' THEN adef.signature ELSE a1.signature END, ")
+				.append("CASE WHEN r.identifier = 'default' THEN adef.metadata_hash ELSE a1.metadata_hash END, ")
+				.append("CASE WHEN m.service IS NULL THEN 1 ELSE 0 END, ")
+				.append("CASE WHEN m.service IS NOT NULL AND (m.title IS NULL AND m.description IS NULL AND m.category IS NULL ")
+				.append("AND m.tag1 IS NULL AND m.tag2 IS NULL AND m.tag3 IS NULL ")
+				.append("AND m.tag4 IS NULL AND m.tag5 IS NULL) THEN 1 ELSE 0 END, ")
+				.append("m.metadata_hash ")
+				.append("FROM (SELECT service, name, lower_case_name, identifier, created_when FROM ArbitraryResourcesCache ");
+
+		// Keyset pagination from the composite cursor. Repaired resources drop out of the anti-join
+		// by themselves, but a resource whose metadata file is not held locally never becomes
+		// repairable - without this bound a caller would keep seeing those rows at the top of every
+		// batch and could never reach the rest of the backlog.
+		//
+		// The comparison is a four-part tuple compare, not just created_when. created_when is the
+		// transaction timestamp, so every resource published in one transaction/second shares it,
+		// and the same name/identifier can exist under more than one service:
+		//
+		//   created_when <  ?                             skips every row tied at the page boundary
+		//   created_when <= ?                             re-reads a whole tie group forever
+		//   (created_when, name, identifier, service)     steps over every row exactly once
+		//
+		// HSQLDB supports row-value comparison, so the tuple form needs no expansion. The resource
+		// table stores "default" for the default identifier, so no COALESCE is needed on its side.
+		// The CASTs are not cosmetic. HSQLDB rejects a row-value comparison against untyped
+		// parameters outright ("data type cast needed for parameter or null literal"), so without
+		// them this query fails to compile at runtime rather than merely running slowly.
+		if (beforeCreated != null) {
+			int cursorService = beforeCursorService == null ? Short.MAX_VALUE
+					: Math.min(beforeCursorService, Short.MAX_VALUE);
+			// The leading bound keeps the plan on the (created_when, name, identifier, service)
+			// index; the tuple comparison then steps over ties at the page boundary without
+			// skipping or repeating rows.
+			sql.append("WHERE created_when <= CAST(? AS BIGINT) ")
+					.append("AND (created_when, name, identifier, service) ")
+					.append("< (CAST(? AS BIGINT), CAST(? AS VARCHAR(64)), CAST(? AS VARCHAR(64)), CAST(? AS SMALLINT)) ");
+			bindParams.add(beforeCreated);
+			bindParams.add(beforeCreated);
+			bindParams.add(beforeCursorName);
+			bindParams.add(ArbitraryResourceCache.toStoredIdentifier(beforeCursorIdentifier));
+			bindParams.add(cursorService);
+		}
+
+		// Descending so HSQLDB can walk the existing created_when index instead of sorting the
+		// whole resource table. Ascending would force a full scan-and-sort here.
+		sql.append("ORDER BY created_when DESC, name DESC, identifier DESC, service DESC ");
+
+		// No offset: this is a forward-only keyset walk.
+		HSQLDBRepository.limitOffsetSql(sql, limit, null);
+
+		// LEFT JOIN, not CROSS JOIN: a page row must survive even when it has no latest transaction
+		// (for example an expired resource), because the caller still needs it to advance the cursor.
+		sql.append(") r ")
+				.append("LEFT JOIN LATERAL (SELECT a.signature, a.metadata_hash FROM ArbitraryTransactions a ")
+				.append("WHERE a.service = r.service AND a.lower_case_name = r.lower_case_name ")
+				.append("AND a.identifier = r.identifier ")
+				.append("ORDER BY a.created_when DESC LIMIT 1) a1 ON 1 = 1 ")
+				.append("LEFT JOIN LATERAL (SELECT a.signature, a.metadata_hash FROM ArbitraryTransactions a ")
+				.append("WHERE a.service = r.service AND a.lower_case_name = r.lower_case_name ")
+				.append("AND a.identifier IS NULL ")
+				.append("ORDER BY a.created_when DESC LIMIT 1) adef ON 1 = 1 ")
+				.append("LEFT JOIN ArbitraryMetadataCache m ")
+				.append("ON m.service = r.service AND m.name = r.name AND m.identifier = r.identifier ");
+
+		// Only resources whose latest transaction advertises a metadata hash can have a metadata row,
+		// and only the latest transaction's hash is authoritative for the cache. That is a property
+		// of the row, not a reason to drop it, so it is reported rather than filtered here; the
+		// caller decides what to repair and always advances past the whole page.
+		sql.append("ORDER BY r.created_when DESC, r.name DESC, r.identifier DESC, r.service DESC");
+
+		List<ArbitraryResourceRepairCandidate> results = new ArrayList<>();
+		try (ResultSet resultSet = this.repository.checkedExecute(sql.toString(), bindParams.toArray())) {
+			if (resultSet == null)
+				return results;
+
+			do {
+				Service service = Service.valueOf(resultSet.getInt(1));
+				if (service == null)
+					continue;
+
+				String name = resultSet.getString(2);
+				String identifier = resultSet.getString(3);
+
+				ArbitraryResourceData resource = new ArbitraryResourceData(service, name,
+						ArbitraryResourceCache.fromStoredIdentifier(identifier));
+				resource.created = resultSet.getLong(4);
+				resource.latestSignature = resultSet.getBytes(5);
+
+				// The hash and the repairability flag are query bookkeeping, not properties of the
+				// resource, so they live on the candidate wrapper rather than on the resource. The
+				// resource type is serialised straight to the API; keeping this state beside it
+				// instead of on it is what stops internal fields reaching the search response.
+				final byte[] latestMetadataHash = resultSet.getBytes(6);
+				final boolean missingMetadataRow = resultSet.getInt(7) == 1;
+				final boolean emptyMetadataRow = resultSet.getInt(8) == 1;
+				final byte[] storedMetadataHash = resultSet.getBytes(9);
+
+				// A row needs repair when there is no row, when the existing row is empty, or when
+				// it was built from a different metadata hash than the latest transaction. A row
+				// is removable when the latest transaction advertises no metadata hash (metadata
+				// was withdrawn) and an old row still exists.
+				final boolean needsRepair = latestMetadataHash != null
+						&& (missingMetadataRow
+								|| emptyMetadataRow
+								|| storedMetadataHash == null
+								|| !Arrays.equals(storedMetadataHash, latestMetadataHash));
+				final boolean needsRemoval = latestMetadataHash == null
+						&& resource.latestSignature != null
+						&& !missingMetadataRow;
+
+				results.add(new ArbitraryResourceRepairCandidate(resource, latestMetadataHash, needsRepair, needsRemoval));
+			} while (resultSet.next());
+
+			return results;
+		} catch (SQLException e) {
+			throw new DataException("Unable to fetch resources missing metadata cache rows", e);
+		}
+	}
+
+	@Override
+	public boolean hasArbitraryMetadata(Service service, String name, String identifier) throws DataException {
+		return this.hasArbitraryMetadata(service, name, identifier, null);
+	}
+
+	@Override
+	public boolean hasArbitraryMetadata(Service service, String name, String identifier, byte[] metadataHash) throws DataException {
+		return this.hasUsableMetadata(service, name, identifier, metadataHash, false);
+	}
+
+	@Override
+	public boolean hasArbitraryMetadataWithMissingHash(Service service, String name, String identifier) throws DataException {
+		return this.hasUsableMetadata(service, name, identifier, null, true);
+	}
+
+	private boolean hasUsableMetadata(Service service, String name, String identifier, byte[] metadataHash,
+			boolean requireMissingHash) throws DataException {
+		if (service == null || name == null) {
+			return false;
+		}
+
+		// Match through the resource row's lower_case_name so a transaction carrying a differently
+		// cased name still finds the metadata row stored under the resource's canonical spelling.
+		// Identifiers are stored as "default" when null, matching save(ArbitraryResourceMetadata).
+		// A row is only usable when it has at least one field the read path exposes; an empty row
+		// must be treated as missing so the fetch/repair paths can rebuild it. When a metadata hash
+		// is supplied, the row must also have been built from that exact hash, otherwise an old
+		// row would hide a newer metadata file sitting on disk.
+		StringBuilder sql = new StringBuilder("SELECT 1 FROM ArbitraryResourcesCache r ")
+				.append("JOIN ArbitraryMetadataCache m ON m.service = r.service ")
+				.append("AND m.name = r.name AND m.identifier = r.identifier ")
+				.append("WHERE r.service = ? AND r.lower_case_name = ? AND m.identifier = ? ")
+				.append("AND (m.title IS NOT NULL OR m.description IS NOT NULL OR m.category IS NOT NULL ")
+				.append("OR m.tag1 IS NOT NULL OR m.tag2 IS NOT NULL OR m.tag3 IS NOT NULL ")
+				.append("OR m.tag4 IS NOT NULL OR m.tag5 IS NOT NULL)");
+		List<Object> bindParams = new ArrayList<>();
+		bindParams.add(service.value);
+		bindParams.add(name.toLowerCase(Locale.ROOT));
+		bindParams.add(ArbitraryResourceCache.toStoredIdentifier(identifier));
+		if (metadataHash != null) {
+			sql.append(" AND m.metadata_hash = ?");
+			bindParams.add(metadataHash);
+		}
+		if (requireMissingHash) {
+			sql.append(" AND m.metadata_hash IS NULL");
+		}
+
+		try (ResultSet resultSet = this.repository.checkedExecute(sql.toString(), bindParams.toArray())) {
+			return resultSet != null;
+		} catch (SQLException e) {
+			throw new DataException("Unable to check for arbitrary metadata in repository", e);
+		}
+	}
+
+	@Override
+	public int saveArbitraryMetadataBatch(List<ArbitraryResourceMetadata> metadataRows) throws DataException {
+		if (metadataRows == null || metadataRows.isEmpty()) {
+			return 0;
+		}
+
+		// Same column list and upsert semantics as save(ArbitraryResourceMetadata), so a batch write
+		// is indistinguishable from the normal single-row path - it just commits once per batch
+		// instead of twice per resource. The resource row and its status are already correct; only
+		// the metadata row is missing, so there is nothing else to update.
+		String sql = "INSERT INTO ArbitraryMetadataCache (service, name, identifier, title, description, "
+				+ "category, tag1, tag2, tag3, tag4, tag5, metadata_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+				+ "ON DUPLICATE KEY UPDATE title = ?, description = ?, category = ?, tag1 = ?, tag2 = ?, "
+				+ "tag3 = ?, tag4 = ?, tag5 = ?, metadata_hash = ?";
+
+		List<Object[]> batchedObjects = new ArrayList<>(metadataRows.size());
+		List<ArbitraryResourceMetadata> writtenMetadata = new ArrayList<>(metadataRows.size());
+
+		for (ArbitraryResourceMetadata metadata : metadataRows) {
+			if (metadata == null) {
+				continue;
+			}
+
+			ArbitraryResourceData resource = metadata.getArbitraryResourceData();
+			if (resource == null || resource.service == null || resource.name == null) {
+				continue;
+			}
+
+			// Mirrors the resource search API, which only exposes a metadata object when it has
+			// content. Writing a row with no metadata would create an empty entry that the API
+			// hides anyway, and would keep the resource out of the repair query for no benefit.
+			String title = ArbitraryDataTransactionMetadata.limitTitle(metadata.getTitle());
+			String description = ArbitraryDataTransactionMetadata.limitDescription(metadata.getDescription());
+			String category = metadata.getCategory() != null ? metadata.getCategory().toString() : null;
+
+			List<String> tags = ArbitraryDataTransactionMetadata.limitTags(metadata.getTags());
+			String tag1 = null;
+			String tag2 = null;
+			String tag3 = null;
+			String tag4 = null;
+			String tag5 = null;
+			if (tags != null) {
+				if (!tags.isEmpty()) tag1 = tags.get(0);
+				if (tags.size() > 1) tag2 = tags.get(1);
+				if (tags.size() > 2) tag3 = tags.get(2);
+				if (tags.size() > 3) tag4 = tags.get(3);
+				if (tags.size() > 4) tag5 = tags.get(4);
+			}
+
+			if (title == null && description == null && category == null && tag1 == null) {
+				continue;
+			}
+
+			String identifier = ArbitraryResourceCache.toStoredIdentifier(resource.identifier);
+
+			batchedObjects.add(new Object[] {
+					resource.service.value, resource.name, identifier, title, description, category,
+					tag1, tag2, tag3, tag4, tag5, metadata.getMetadataHash(),
+					title, description, category, tag1, tag2, tag3, tag4, tag5, metadata.getMetadataHash()
+			});
+			writtenMetadata.add(metadata);
+		}
+
+		if (batchedObjects.isEmpty()) {
+			return 0;
+		}
+
+		try {
+			int written = this.repository.executeCheckedBatchUpdate(sql, batchedObjects);
+			this.repository.saveChanges();
+
+			// The in-memory search cache is what the API reads from between periodic refreshes, so
+			// without this the repaired rows would not be visible until the next full cache fill.
+			if (Settings.getInstance().isDbCacheEnabled()) {
+				ArbitraryResourceCache cache = ArbitraryResourceCache.getInstance();
+				synchronized (cache.getDataByService()) {
+					for (ArbitraryResourceMetadata metadata : writtenMetadata) {
+						ArbitraryResourceData resource = metadata.getArbitraryResourceData();
+						if (resource == null || resource.service == null || resource.name == null) continue;
+
+						Map<String, ArbitraryResourceData> byKey = cache.getDataByService()
+								.computeIfAbsent(resource.service.value, k -> new HashMap<>());
+						ArbitraryResourceData cached = byKey.get(
+								ArbitraryResourceCache.resourceKey(resource.name, resource.identifier));
+						if (cached != null) {
+							// Reuse the cached resource object so the search cache keeps its size,
+							// status and creation time; only the metadata is new. Go through put()
+							// so the service search index picks up the new title/description too.
+							cached.metadata = metadata;
+							metadata.setArbitraryResourceData(null);
+							cache.put(cached);
+						}
+					}
+				}
+			}
+
+			return written;
+		} catch (SQLException e) {
+			throw new DataException("Unable to save arbitrary metadata batch into repository", e);
 		}
 	}
 
@@ -1095,10 +1433,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 				byte[] latestSignatureResult = resultSet.getBytes(16);
 
-				if (Objects.equals(identifierResult, "default")) {
-					// Map "default" back to null. This is optional but probably less confusing than returning "default".
-					identifierResult = null;
-				}
+				identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
 				ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
 				arbitraryResourceData.name = nameResult;
@@ -1244,10 +1579,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 				byte[] latestSignatureResult = resultSet.getBytes(16);
 
-				if (Objects.equals(identifierResult, "default")) {
-					// Map "default" back to null. This is optional but probably less confusing than returning "default".
-					identifierResult = null;
-				}
+				identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
 				ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
 				arbitraryResourceData.name = nameResult;
@@ -1569,10 +1901,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 				byte[] latestSignatureResult = resultSet.getBytes(8);
 
-				if (Objects.equals(identifierResult, "default")) {
-					// Map "default" back to null. This is optional but probably less confusing than returning "default".
-					identifierResult = null;
-				}
+				identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
 				ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
 				arbitraryResourceData.name = nameResult;
@@ -1719,10 +2048,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				Long updated = resultSet.getLong(7);
 				byte[] latestSignatureResult = resultSet.getBytes(8);
 
-				if (Objects.equals(identifierResult, "default")) {
-					// Map "default" back to null. This is optional but probably less confusing than returning "default".
-					identifierResult = null;
-				}
+				identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
 				ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
 				arbitraryResourceData.name = nameResult;
@@ -1756,7 +2082,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 		// "status" isn't saved here as we update this field separately
 		saveHelper.bind("service", arbitraryResourceData.service.value).bind("name", arbitraryResourceData.name)
-				.bind("lower_case_name", arbitraryResourceData.name.toLowerCase())
+				.bind("lower_case_name", arbitraryResourceData.name.toLowerCase(Locale.ROOT))
 				.bind("identifier", arbitraryResourceData.identifier).bind("size", arbitraryResourceData.size)
 				.bind("created_when", arbitraryResourceData.created).bind("updated_when", arbitraryResourceData.updated)
 				.bind( "latest_signature", arbitraryResourceData.latestSignature);
@@ -1832,10 +2158,12 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 		String category = metadata.getCategory() != null ? metadata.getCategory().toString() : null;
 
 		saveHelper.bind("service", arbitraryResourceData.service.value).bind("name", arbitraryResourceData.name)
-				.bind("identifier", arbitraryResourceData.identifier).bind("title", title)
+				.bind("identifier", ArbitraryResourceCache.toStoredIdentifier(arbitraryResourceData.identifier))
+				.bind("title", title)
 				.bind("description", description).bind("category", category)
 				.bind("tag1", tag1).bind("tag2", tag2).bind("tag3", tag3).bind("tag4", tag4)
-				.bind("tag5", tag5);
+				.bind("tag5", tag5)
+				.bind("metadata_hash", metadata.getMetadataHash());
 
 		try {
 			saveHelper.execute(this.repository);
@@ -1851,12 +2179,101 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 			throw new DataException("Can't delete metadata without a referenced resource");
 		}
 
+		// Resolve the canonical spelling through the resource table so deleting works even when the
+		// caller holds a differently-cased name after a rename.
+		ArbitraryResourceData resource = null;
+		if (arbitraryResourceData.service != null && arbitraryResourceData.name != null) {
+			resource = this.getArbitraryResource(arbitraryResourceData.service, arbitraryResourceData.name,
+					arbitraryResourceData.identifier);
+		}
+		final String name = resource != null ? resource.name : arbitraryResourceData.name;
+		final String identifier = resource != null
+				? ArbitraryResourceCache.toStoredIdentifier(resource.identifier)
+				: ArbitraryResourceCache.toStoredIdentifier(arbitraryResourceData.identifier);
+
 		try {
 			this.repository.delete("ArbitraryMetadataCache", "service = ? AND name = ? AND identifier = ?",
-					arbitraryResourceData.service.value, arbitraryResourceData.name, arbitraryResourceData.identifier);
+					arbitraryResourceData.service.value, name, identifier);
 
 		} catch (SQLException e) {
-			throw new DataException("Unable to delete account from repository", e);
+			throw new DataException("Unable to delete arbitrary metadata from repository", e);
 		}
 	}
+
+	@Override
+	public int deleteArbitraryMetadataBatch(List<ArbitraryResourceMetadata> metadataRows) throws DataException {
+		if (metadataRows == null || metadataRows.isEmpty()) {
+			return 0;
+		}
+
+		List<Object[]> batchedObjects = new ArrayList<>(metadataRows.size());
+		List<ArbitraryResourceMetadata> deletedMetadata = new ArrayList<>(metadataRows.size());
+
+		for (ArbitraryResourceMetadata metadata : metadataRows) {
+			if (metadata == null) {
+				continue;
+			}
+
+			ArbitraryResourceData resource = metadata.getArbitraryResourceData();
+			if (resource == null || resource.service == null || resource.name == null) {
+				continue;
+			}
+
+			String identifier = ArbitraryResourceCache.toStoredIdentifier(resource.identifier);
+			batchedObjects.add(new Object[] { resource.service.value, resource.name, identifier });
+			deletedMetadata.add(metadata);
+		}
+
+		if (batchedObjects.isEmpty()) {
+			return 0;
+		}
+
+		try {
+			// Check existence first so a batch of already-clean rows does not open an uncommitted
+			// repository transaction for nothing.
+			List<Object[]> existingObjects = new ArrayList<>();
+			List<ArbitraryResourceMetadata> existingMetadata = new ArrayList<>();
+			for (int i = 0; i < batchedObjects.size(); i++) {
+				Object[] objects = batchedObjects.get(i);
+				if (this.repository.exists("ArbitraryMetadataCache", "service = ? AND name = ? AND identifier = ?",
+						objects)) {
+					existingObjects.add(objects);
+					existingMetadata.add(deletedMetadata.get(i));
+				}
+			}
+
+			if (existingObjects.isEmpty()) {
+				return 0;
+			}
+
+			int deleted = this.repository.deleteBatch("ArbitraryMetadataCache",
+					"service = ? AND name = ? AND identifier = ?", existingObjects);
+			this.repository.saveChanges();
+
+			if (Settings.getInstance().isDbCacheEnabled()) {
+				ArbitraryResourceCache cache = ArbitraryResourceCache.getInstance();
+				synchronized (cache.getDataByService()) {
+					for (ArbitraryResourceMetadata metadata : existingMetadata) {
+						ArbitraryResourceData resource = metadata.getArbitraryResourceData();
+						if (resource == null || resource.service == null || resource.name == null) continue;
+
+						Map<String, ArbitraryResourceData> byKey = cache.getDataByService().get(resource.service.value);
+						if (byKey == null) continue;
+
+						ArbitraryResourceData cached = byKey.get(
+								ArbitraryResourceCache.resourceKey(resource.name, resource.identifier));
+						if (cached != null) {
+							cached.metadata = null;
+							cache.put(cached);
+						}
+					}
+				}
+			}
+
+			return deleted;
+		} catch (SQLException e) {
+			throw new DataException("Unable to delete arbitrary metadata batch from repository", e);
+		}
+	}
+
 }

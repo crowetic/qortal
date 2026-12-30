@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
@@ -24,7 +25,13 @@ import org.qortal.arbitrary.ArbitraryDataResource;
 import org.qortal.arbitrary.metadata.ArbitraryDataTransactionMetadata;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.controller.Controller;
+import org.qortal.data.arbitrary.ArbitraryResourceCache;
+import org.qortal.data.arbitrary.ArbitraryResourceCursor;
+import org.qortal.data.arbitrary.ArbitraryResourceData;
 import org.qortal.data.arbitrary.ArbitraryResourceDirtyData;
+import org.qortal.data.arbitrary.ArbitraryResourceMetadata;
+import org.qortal.data.arbitrary.ArbitraryResourceRepairCandidate;
+import org.qortal.data.arbitrary.ArbitraryResourceRepairProgress;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.TransactionData;
 import org.qortal.event.DataMonitorEvent;
@@ -72,6 +79,85 @@ public class ArbitraryDataManager extends Thread {
 
 	private long lastMetadataFetchTime = 0L;
 	private static long METADATA_FETCH_INTERVAL = 5 * 60 * 1000L;
+
+	/**
+	 * How often to run the local metadata cache repair sweep. Much shorter than
+	 * {@link #METADATA_FETCH_INTERVAL} because the sweep does no network I/O: it only reads metadata
+	 * files already on disk and writes rows, so its only real cost is the batch commits.
+	 */
+	private static final long METADATA_REPAIR_INTERVAL = 30 * 1000L;
+
+	/** Exit the sweep loop once this much wall-clock time has been spent in the current cycle. */
+	private static final long METADATA_REPAIR_MAX_DURATION_MS = 3 * 60 * 1000L;
+
+	/**
+	 * How many resources a single targeted metadata-repair batch may examine.
+	 * <p>
+	 * A batch is now repaired inline and written with one commit, so this bounds both the memory
+	 * held while reading metadata files and the size of a single database batch.
+	 */
+	private static final int METADATA_REPAIR_BATCH_LIMIT = 1000;
+
+	/**
+	 * How many batches to examine per metadata fetch cycle.
+	 * <p>
+	 * Each batch writes its own commit, so this caps the wall-clock cost of a sweep rather than its
+	 * throughput. Because the sweep is now a single keyset pass straight through the backlog, a
+	 * whole-restore backlog is cleared in one or two cycles.
+	 */
+	private static final int METADATA_REPAIR_MAX_BATCHES = 40;
+
+	/**
+	 * How long to wait after a sweep completes before starting another one. The sweep is a
+	 * full-table keyset walk, so repeating it every 30 seconds after it has finished only burns
+	 * database time until a new resource somehow loses its metadata row.
+	 */
+	private static final long METADATA_REPAIR_RECHECK_INTERVAL = 60 * 60 * 1000L;
+
+	/**
+	 * Keyset cursor for the targeted metadata repair sweep, carried across fetch cycles.
+	 * <p>
+	 * A sweep is bounded by {@link #METADATA_REPAIR_MAX_BATCHES}, so on a large backlog one cycle
+	 * only walks part of the way in. Starting the next cycle from the newest end again would re-read
+	 * everything the previous cycle already covered and never reach the old rows at the bottom -
+	 * which is precisely how a long-lived resource stays unrepairable. Carrying the cursor forward
+	 * makes progress monotonic across cycles.
+	 * <p>
+	 * Reset to {@code null} when a sweep runs out of candidates, i.e. it has reached the end of the
+	 * backlog. Newly restored metadata can always be picked up by the next sweep from the top.
+	 * <p>
+	 * Persisted to disk (see {@link #METADATA_REPAIR_CURSOR_FILE}) because the backlog can be far
+	 * larger than one cycle's worth of work. Restarting the node mid-sweep would otherwise throw the
+	 * position away and re-walk the newest tens of thousands of rows, which are the slowest to query
+	 * and the least likely to need repair.
+	 */
+	private volatile ArbitraryResourceCursor metadataRepairCursor = null;
+
+	/** Whether the last sweep reached the end of the resource table. */
+	private volatile boolean metadataRepairSweepCompleted = false;
+	private volatile long metadataRepairSweepCompletedAt = 0L;
+
+	/** File in the data directory holding the persisted repair cursor. */
+	private static final String METADATA_REPAIR_CURSOR_FILE = "_metadata_repair_cursor";
+
+	/**
+	 * Whether a repair cycle is currently in progress, and the counters behind
+	 * {@link #getMetadataRepairProgress()}.
+	 * <p>
+	 * These are written only by the repair thread and read by the API, so they are volatile rather
+	 * than synchronised: a read that straddles two cycles reports mixed numbers, which is acceptable
+	 * for a progress dashboard and not worth locking the sweep for.
+	 */
+	private volatile boolean metadataRepairCycleRunning = false;
+	private volatile int lastRepairCycleExamined = 0;
+	private volatile int lastRepairCycleRepaired = 0;
+	private volatile long totalRepairExamined = 0L;
+	private volatile long totalRepairRepaired = 0L;
+	private volatile long lastRepairCycleCompleted = 0L;
+	private volatile long lastMetadataRepairTime = 0L;
+
+	private volatile Thread metadataRepairThread;
+	private volatile boolean metadataRepairThreadStarted = false;
 
 	/** Latest-100 metadata fetcher: start only 5 mins after startup, then work up to 90s, pause 30s, repeat */
 	private static final long LATEST_100_INITIAL_DELAY_MS = 5 * 60 * 1000L;
@@ -131,6 +217,11 @@ public class ArbitraryDataManager extends Thread {
 
 			// Start concurrent "latest 100" metadata fetcher (runs 5 min after startup, then 90s work / 30s pause)
 			startLatest100MetadataFetchThread();
+
+			// Start the local metadata cache repair sweep on its own thread. It only needs the
+			// database and the local data directory, so it should not be paced by the network
+			// metadata fetch that shares this thread.
+			startMetadataRepairThread();
 
 			while (!isStopping) {
 				Thread.sleep(2000);
@@ -206,6 +297,9 @@ public class ArbitraryDataManager extends Thread {
 		isStopping = true;
 		if (latestMetadataFetchThread != null) {
 			latestMetadataFetchThread.interrupt();
+		}
+		if (metadataRepairThread != null) {
+			metadataRepairThread.interrupt();
 		}
 		this.interrupt();
 	}
@@ -436,21 +530,49 @@ public class ArbitraryDataManager extends Thread {
 				offset += limit;
 
 				// Loop through wrappers and remove ones we don't need to process.
-				// All fields needed for these checks are already in the wrapper — no DB calls required.
-				Iterator<ArbitraryTransactionDataHashWrapper> iterator = wrappers.iterator();
-				while (iterator.hasNext()) {
-					Thread.sleep(25L); // Reduce CPU usage
-					ArbitraryTransactionDataHashWrapper wrapper = iterator.next();
+				// All fields needed for these checks are already in the wrapper — no DB calls required,
+				// apart from the metadata cache row check which is a single primary key probe.
+				// The repository is scoped to this filter pass only, so it isn't held across the
+				// random sleep below.
+				try (final Repository repository = RepositoryManager.getRepository()) {
+					Iterator<ArbitraryTransactionDataHashWrapper> iterator = wrappers.iterator();
+					while (iterator.hasNext()) {
+						Thread.sleep(25L); // Reduce CPU usage
+						ArbitraryTransactionDataHashWrapper wrapper = iterator.next();
 
-					// Skip transactions that are blocked
-					if (ListUtils.isNameBlocked(wrapper.getName())) {
-						iterator.remove();
-						continue;
-					}
+						// Skip transactions that are blocked
+						if (ListUtils.isNameBlocked(wrapper.getName())) {
+							iterator.remove();
+							continue;
+						}
 
-					// Remove transactions that we already have local metadata for
-					if (hasLocalMetadata(wrapper.getSignature(), wrapper.getMetadataHash())) {
-						iterator.remove();
+						// The search API reads ArbitraryMetadataCache, so a metadata row is the real
+						// "up to date" signal. A metadata file on disk is not sufficient: a resource can
+						// have the file locally yet no cache row (restored/migrated data directory, or
+						// rows lost during a previous run), in which case the file check below would skip
+						// it forever and its search results would keep omitting `metadata`.
+						if (hasMetadataCacheRow(repository, wrapper.getService(), wrapper.getName(), wrapper.getIdentifier(),
+								wrapper.getSignature(), wrapper.getMetadataHash())) {
+							// Genuinely up to date - nothing to do
+							iterator.remove();
+						} else if (hasLocalMetadata(wrapper.getSignature(), wrapper.getMetadataHash())) {
+							// File is here but the DB row is missing - repair locally, no network traffic
+							boolean onlyHashMissing = isMetadataHashOnlyMissing(repository, wrapper.getService(),
+									wrapper.getName(), wrapper.getIdentifier());
+							if (healMetadataCacheRow(repository, wrapper)) {
+								if (onlyHashMissing) {
+									// Legacy rows are valid apart from the missing hash, which is
+									// backfilled on first use; not a problem worth a warning.
+									LOGGER.debug("Backfilled metadata hash for {}/{}/{}",
+											wrapper.getName(), wrapper.getService(), wrapper.getIdentifier());
+								} else {
+									LOGGER.warn("Repaired metadata cache row for {}/{}/{} (local metadata file exists but ArbitraryMetadataCache row was missing or stale)",
+											wrapper.getName(), wrapper.getService(), wrapper.getIdentifier());
+								}
+							}
+							iterator.remove();
+						}
+						// else: leave it in the list so the existing network fetch runs as before
 					}
 				}
 
@@ -498,6 +620,59 @@ public class ArbitraryDataManager extends Thread {
 		}
 	}
 }
+
+	/**
+	 * Starts the local metadata cache repair sweep as an independent thread.
+	 * <p>
+	 * The sweep shares nothing with the network metadata fetch except the stop flag, but when it was
+	 * driven from the main loop it only ran in the gap between {@code fetchAllMetadata()} calls.
+	 * That method walks transactions sequentially and can block for minutes, so the sweep was
+	 * getting a couple of batches per cycle and the backlog took hours to clear. Repair is entirely
+	 * local - a metadata file already on disk plus a single batched upsert - so it is safe to run
+	 * concurrently, and it now gets its full allocation every cycle.
+	 */
+	private void startMetadataRepairThread() {
+		synchronized (this) {
+			if (metadataRepairThreadStarted) {
+				return;
+			}
+			metadataRepairThreadStarted = true;
+		}
+		metadataRepairThread = new Thread(() -> {
+			Thread.currentThread().setName("Arbitrary Metadata Repair");
+			Thread.currentThread().setPriority(NORM_PRIORITY);
+			try {
+				// Wait for the node to finish starting up and making connections, matching the
+				// delay the rest of this manager observes before touching the network.
+				Thread.sleep(2 * 60 * 1000L);
+
+				while (!isStopping) {
+					if (!Settings.getInstance().isQdnEnabled()) {
+						Thread.sleep(METADATA_REPAIR_INTERVAL);
+						continue;
+					}
+
+					this.metadataRepairCycleRunning = true;
+					try {
+						final int repaired = repairMissingMetadataCacheRows(
+								METADATA_REPAIR_BATCH_LIMIT, METADATA_REPAIR_MAX_BATCHES);
+						if (repaired > 0) {
+							LOGGER.info("Metadata cache repair wrote {} row(s) this cycle", repaired);
+						}
+					} catch (Exception e) {
+						LOGGER.error("Unable to run targeted metadata cache repair", e);
+					} finally {
+						this.metadataRepairCycleRunning = false;
+					}
+
+					Thread.sleep(METADATA_REPAIR_INTERVAL);
+				}
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		});
+		metadataRepairThread.start();
+	}
 
 	/** Starts the concurrent "latest 100" metadata fetch thread once (5 min delay, then 90s work / 30s pause). */
 	private void startLatest100MetadataFetchThread() {
@@ -554,14 +729,47 @@ public class ArbitraryDataManager extends Thread {
 			for (ArbitraryTransactionDataHashWrapper txData : recent) {
 				if (isStopping) break;
 				try {
-					if (txData.getMetadataHash() == null) continue;
-					// Deduplicate: only keep the most recent tx per (name, service, identifier)
-					String resourceKey = txData.getName() + "/" + txData.getService() + "/" + txData.getIdentifier();
+					// Deduplicate before the metadata-hash check: a latest transaction that withdrew
+					// metadata must still claim the resource key, otherwise the next older transaction
+					// with a hash is mistaken for the latest and its withdrawn metadata is fetched again.
+					String nameForKey = txData.getName() == null ? "" : txData.getName().toLowerCase(Locale.ROOT);
+					String resourceKey = nameForKey + "/" + txData.getService() + "/"
+							+ ArbitraryResourceCache.toStoredIdentifier(txData.getIdentifier());
 					if (!seenResources.add(resourceKey)) continue;
-					if (!ListUtils.isNameBlocked(txData.getName())
-							&& !hasLocalMetadata(txData.getSignature(), txData.getMetadataHash())) {
-						candidates.add(txData);
+					if (txData.getMetadataHash() == null) continue;
+					if (ListUtils.isNameBlocked(txData.getName())) {
+						continue;
 					}
+
+					// A cached metadata row is the real "up to date" signal (see fetchAllMetadata),
+					// but only when the file for the latest metadata hash is also local.
+					if (hasMetadataCacheRow(repository, txData.getService(), txData.getName(),
+							txData.getIdentifier(), txData.getSignature(), txData.getMetadataHash())) {
+						continue;
+					}
+
+					if (hasLocalMetadata(txData.getSignature(), txData.getMetadataHash())) {
+						// File is here but the DB row is missing - repair locally instead of refetching
+						boolean onlyHashMissing = isMetadataHashOnlyMissing(repository, txData.getService(),
+								txData.getName(), txData.getIdentifier());
+						if (healMetadataCacheRow(repository, txData)) {
+							if (onlyHashMissing) {
+								// Legacy rows are valid apart from the missing hash, which is
+								// backfilled on first use; not a problem worth a warning.
+								LOGGER.debug("Backfilled metadata hash for {}/{}/{}",
+										txData.getName(), txData.getService(), txData.getIdentifier());
+							} else {
+								// WARN rather than INFO: this is a detected inconsistency between the local
+								// data directory and the database, not routine progress. It is repaired
+								// promptly, but a flood of these means the write path is failing and the log
+								// should say so without the operator having to enable debug logging.
+								LOGGER.warn("Repaired metadata cache row for {}/{}/{} (local metadata file exists but ArbitraryMetadataCache row was missing or stale)",
+										txData.getName(), txData.getService(), txData.getIdentifier());
+							}
+						}
+						continue;
+					}
+					candidates.add(txData);
 				} catch (Exception e) {
 					// skip this entry
 				}
@@ -581,7 +789,14 @@ public class ArbitraryDataManager extends Thread {
 
 			Thread.sleep(200L);
 
-			fetchMetadataForBurst(txData);
+			try {
+				fetchMetadataForBurst(txData);
+			} catch (Exception e) {
+				// One bad candidate must not abort the rest of the burst
+				LOGGER.debug("Unable to fetch metadata for {}/{}/{}: {}",
+						txData.getName(), txData.getService(), txData.getIdentifier(), e.getMessage());
+				continue;
+			}
 
 			Service service = Service.valueOf(txData.getService());
 			if (service != null) {
@@ -696,13 +911,461 @@ public class ArbitraryDataManager extends Thread {
 		}
 	}
 
+	/**
+	 * Whether the resource cache is fully up to date for this transaction's metadata.
+	 * <p>
+	 * A row alone is not enough: the latest transaction's metadata hash can point at a newer
+	 * metadata file than the one the row was built from. The file for the latest hash must also be
+	 * local, otherwise the network fetch path is allowed to run.
+	 * <p>
+	 * When the latest transaction has no metadata hash there is nothing to cache, so this returns
+	 * {@code true} to mean "nothing missing". On a repository error it also returns {@code true},
+	 * matching {@link #hasLocalMetadata(byte[], byte[])}'s existing conservative behaviour of
+	 * avoiding network traffic when the state cannot be determined.
+	 */
+	private boolean hasMetadataCacheRow(final Repository repository, int service, String name, String identifier,
+			byte[] signature, byte[] metadataHash) {
+		if (metadataHash == null) {
+			// This transaction doesn't have metadata associated with it, so nothing can be missing
+			return true;
+		}
+		Service serviceEnum = Service.valueOf(service);
+		if (serviceEnum == null) {
+			// Unsupported service - it is never cached, so there is nothing for us to repair
+			return true;
+		}
+		try {
+			if (!repository.getArbitraryRepository()
+					.hasArbitraryMetadata(serviceEnum, name, identifier, metadataHash)) {
+				return false;
+			}
+		} catch (DataException e) {
+			LOGGER.error("Repository issue when checking arbitrary metadata cache row", e);
+			return true; // Assume true for now, to avoid network spam on error
+		}
+		// Row exists and matches the latest hash, but the file may still need to be on disk for
+		// readers that use the local metadata file. Only treat it as up to date when both match.
+		return hasLocalMetadata(signature, metadataHash);
+	}
+
+	/**
+	 * Whether the usable metadata cache row for this resource is only missing its metadata hash.
+	 * Such rows predate hash tracking and are backfilled quietly rather than logged as repairs.
+	 */
+	private boolean isMetadataHashOnlyMissing(final Repository repository, int service, String name,
+			String identifier) {
+		Service serviceEnum = Service.valueOf(service);
+		if (serviceEnum == null)
+			return false;
+		try {
+			return repository.getArbitraryRepository()
+					.hasArbitraryMetadataWithMissingHash(serviceEnum, name, identifier);
+		} catch (DataException e) {
+			LOGGER.debug("Repository issue when checking arbitrary metadata hash for {}/{}/{}: {}",
+					name, service, identifier, e.getMessage());
+			return false;
+		}
+	}
+
+	private boolean hasMetadataCacheRow(final Repository repository, ArbitraryTransactionData transactionData) {
+		if (transactionData.getService() == null) {
+			// Unsupported service - it is never cached
+			return true;
+		}
+		return hasMetadataCacheRow(repository, transactionData.getService().value, transactionData.getName(),
+				transactionData.getIdentifier(), transactionData.getSignature(), transactionData.getMetadataHash());
+	}
+
+	/**
+	 * Repairs missing {@code ArbitraryMetadataCache} rows using a keyed anti-join rather than the
+	 * sequential walk in {@link #fetchAllMetadata()}.
+	 * <p>
+	 * The sequential walk paginates every arbitrary transaction newest-first and sleeps briefly
+	 * between rows to stay polite. That is fine for topping up a handful of recent resources, but it
+	 * cannot clear a large backlog: the missing rows on a restored data directory number in the tens
+	 * of thousands, while the walk only reaches a window at the newest end of the table. Resources
+	 * older than that window are therefore never reached, which is exactly what leaves long-lived
+	 * resources permanently without metadata.
+	 * <p>
+	 * This method asks the database which resources are missing a metadata row and have a metadata
+	 * hash on their latest transaction, then queues each one whose metadata file is already on disk.
+	 * Both the lookup and the repair are local, so no network traffic is generated.
+	 * <p>
+	 * Batches advance with a keyset cursor over
+	 * {@code (created_when, name, identifier, service)}. That matters for resources whose metadata
+	 * file is not held locally: those can never be repaired, so without a cursor they would occupy
+	 * a slot at the top of every batch and the backlog behind them would never be reached.
+	 * <p>
+	 * Each batch is repaired inline and committed once, rather than being handed to the cache
+	 * manager's queue. That queue rewrites the resource row and its status as well and commits twice
+	 * per resource, which measures at roughly nine rows a second - far slower than the backlog can
+	 * grow, so a queued sweep can never converge. A missing metadata row needs neither of those
+	 * writes: the resource row and status are already correct and the metadata file is already on
+	 * disk, so it can be repaired with a single upsert, and a whole batch of them in one commit.
+	 *
+	 * @param batchLimit maximum number of resources to examine per batch
+	 * @param maxBatches maximum number of batches to run in this call
+	 * @return number of metadata rows written
+	 */
+	private int repairMissingMetadataCacheRows(int batchLimit, int maxBatches) {
+		// A finished sweep is only re-run after a long quiet period. Calling it every 30 seconds
+		// meant the complete keyset walk restarted from the newest resource for no benefit.
+		final long nowBeforeSweep = System.currentTimeMillis();
+		if (this.metadataRepairSweepCompleted
+				&& nowBeforeSweep - this.metadataRepairSweepCompletedAt < METADATA_REPAIR_RECHECK_INTERVAL) {
+			return 0;
+		}
+		this.metadataRepairSweepCompleted = false;
+
+		int repaired = 0;
+		int examined = 0;
+
+		// Resume where the previous cycle stopped rather than restarting from the newest end. See
+		// metadataRepairCursor for why this is required for a backlog larger than one cycle.
+		ArbitraryResourceCursor cursor = this.metadataRepairCursor;
+		if (cursor == null) {
+			cursor = loadMetadataRepairCursor();
+			this.metadataRepairCursor = cursor;
+		}
+		final long sweepDeadline = System.currentTimeMillis() + METADATA_REPAIR_MAX_DURATION_MS;
+
+		for (int batch = 0; batch < maxBatches && !isStopping; batch++) {
+			// Yield to the rest of the manager after a bounded amount of work, so a large backlog is
+			// walked across several short cycles instead of blocking this thread for a long time.
+			if (System.currentTimeMillis() > sweepDeadline) {
+				LOGGER.debug("Pausing metadata cache repair sweep after {} batch(es) to yield to other work", batch);
+				break;
+			}
+
+			// The page is read once and serves both purposes: its repairable rows are candidates, and
+			// its last row is the new cursor. Deriving the cursor from the page it came from is what
+			// makes progress proportional to rows walked rather than rows returned - an earlier
+			// version asked a separate query for "the next timestamp" and got the top of the page
+			// back instead of the bottom, so each 1,000-row batch advanced by one row and re-read
+			// 999 of them.
+			final List<ArbitraryResourceRepairCandidate> page = findRepairCandidates(batchLimit, cursor);
+			if (page == null) {
+				// Repository issue, not end of data. Keep the cursor so the next cycle resumes
+				// here; treating this as exhaustion would throw away a long walk over one
+				// transient error.
+				break;
+			}
+			if (page.isEmpty()) {
+				// Genuinely exhausted: the next sweep (after the recheck interval) starts from the top again.
+				this.metadataRepairCursor = null;
+				clearPersistedMetadataRepairCursor();
+				this.metadataRepairSweepCompleted = true;
+				this.metadataRepairSweepCompletedAt = System.currentTimeMillis();
+				break;
+			}
+
+			examined += page.size();
+
+			// Advance past the whole page, whatever the repair outcome. This is what guarantees
+			// forward progress across pages that contain nothing repairable.
+			final ArbitraryResourceData last = page.get(page.size() - 1).resource;
+			cursor = new ArbitraryResourceCursor(last.created, last.name, last.identifier, last.service.value);
+			this.metadataRepairCursor = cursor;
+			persistMetadataRepairCursor(cursor);
+
+			final List<ArbitraryResourceRepairCandidate> candidates = new ArrayList<>();
+			for (ArbitraryResourceRepairCandidate candidate : page) {
+				// A row is repairable when it is missing/empty/stale and the latest transaction
+				// advertises a hash to rebuild it from, or when the latest transaction withdrew
+				// metadata and an old row needs removing.
+				if ((candidate.needsRepair && candidate.latestMetadataHash != null) || candidate.needsRemoval) {
+					candidates.add(candidate);
+				}
+			}
+
+			final int batchRepaired = repairCandidatesInline(candidates);
+			repaired += batchRepaired;
+
+			if (!candidates.isEmpty()) {
+				LOGGER.info("Targeted metadata cache repair batch {} examined {} candidate {} repaired {} (total examined {} / repaired {})",
+						batch + 1, page.size(), candidates.size(), batchRepaired, examined, repaired);
+			}
+		}
+
+		if (examined > 0) {
+			LOGGER.info("Targeted metadata cache repair swept {} resource(s), repaired {}; cursor now {}",
+					examined, repaired, this.metadataRepairCursor == null ? "(end of backlog)" : this.metadataRepairCursor);
+		}
+
+		// Publish the cycle's numbers for the admin API. Recorded here rather than in the caller so
+		// that a cycle interrupted by shutdown still reports what it managed to do.
+		final long now = System.currentTimeMillis();
+		this.lastRepairCycleExamined = examined;
+		this.lastRepairCycleRepaired = repaired;
+		this.totalRepairExamined += examined;
+		this.totalRepairRepaired += repaired;
+		this.lastRepairCycleCompleted = now;
+		if (repaired > 0) {
+			this.lastMetadataRepairTime = now;
+		}
+
+		return repaired;
+	}
+
+	/**
+		* Snapshot of the repair sweep's position and throughput, for the admin API.
+		* <p>
+		* A sweep can legitimately take hours on a large backlog, so the question an operator actually
+		* asks is not "is it finished" but "is it moving". {@code lastCycleExamined} and
+		* {@code lastCycleRepaired} answer that: both should be non-zero while a backlog exists, and
+		* once {@code cursor} is {@code null} and the totals stop rising the sweep is idle.
+		*/
+	public ArbitraryResourceRepairProgress getMetadataRepairProgress() {
+		final ArbitraryResourceCursor cursor = this.metadataRepairCursor;
+		return new ArbitraryResourceRepairProgress(
+				this.metadataRepairCycleRunning,
+				cursor != null ? cursor.serialise() : null,
+				this.lastRepairCycleExamined,
+				this.lastRepairCycleRepaired,
+				this.totalRepairExamined,
+				this.totalRepairRepaired,
+				this.lastRepairCycleCompleted,
+				this.lastMetadataRepairTime);
+	}
+
+	/**
+	 * Reads the metadata files for one batch of candidates and writes the resulting cache rows with
+	 * a single commit.
+	 * <p>
+	 * Candidates whose metadata file is not held locally are skipped; they are left to the network
+	 * fetch path rather than being fetched here. Reading a metadata file is cheap - they are a few
+	 * hundred bytes of JSON - and entirely local, so unlike a network-backed repair it cannot stall
+	 * the sweep.
+	 *
+	 * @param candidates resources found by {@link #findRepairCandidates(int, ArbitraryResourceCursor)}
+	 * @return number of metadata rows written
+	 */
+	private int repairCandidatesInline(List<ArbitraryResourceRepairCandidate> candidates) {
+		final List<ArbitraryResourceMetadata> metadataRows = new ArrayList<>();
+		final List<ArbitraryResourceMetadata> metadataRowsToDelete = new ArrayList<>();
+
+		// Build the batch with no database access at all. The metadata hash arrives with the
+		// candidate row, and everything else this loop needs is a file read, so the repository is
+		// only touched once at the end to write the batch. Re-querying the hash per row instead
+		// costs a round-trip per resource, which dominated the sweep once the writes were batched.
+		for (ArbitraryResourceRepairCandidate candidate : candidates) {
+			if (isStopping) {
+				break;
+			}
+
+			final ArbitraryResourceData resource = candidate.resource;
+
+			if (candidate.needsRemoval) {
+				if (resource.service != null && resource.name != null) {
+					ArbitraryResourceMetadata staleMetadata = new ArbitraryResourceMetadata();
+					staleMetadata.setArbitraryResourceData(resource);
+					metadataRowsToDelete.add(staleMetadata);
+				}
+				continue;
+			}
+
+			final byte[] metadataHash = candidate.latestMetadataHash;
+			if (metadataHash == null) {
+				continue;
+			}
+
+			if (resource.service == null || resource.name == null || resource.latestSignature == null) {
+				continue;
+			}
+
+			try {
+				// Only repair what we can read locally. Everything else is the network path's job.
+				final ArbitraryDataFile metadataFile =
+						ArbitraryDataFile.fromHash(metadataHash, resource.latestSignature);
+				if (metadataFile == null || !metadataFile.exists()) {
+					continue;
+				}
+
+				final ArbitraryDataTransactionMetadata transactionMetadata =
+						new ArbitraryDataTransactionMetadata(metadataFile.getFilePath());
+				transactionMetadata.read();
+
+				final ArbitraryResourceMetadata metadata = new ArbitraryResourceMetadata();
+				metadata.setArbitraryResourceData(resource);
+				metadata.setMetadataHash(metadataHash);
+				metadata.setTitle(transactionMetadata.getTitle());
+				metadata.setDescription(transactionMetadata.getDescription());
+				metadata.setCategory(transactionMetadata.getCategory());
+				metadata.setTags(transactionMetadata.getTags());
+
+				// A row with no metadata at all is invisible to the resource search API, so writing
+				// one would neither fix the symptom nor stop the resource reappearing in the next
+				// batch. Any existing stale row must be removed instead. Resources with only a
+				// description, tags or category are valid and must be repaired too.
+				if (!metadata.hasMetadata()) {
+					metadataRowsToDelete.add(metadata);
+					continue;
+				}
+
+				metadataRows.add(metadata);
+			} catch (DataException | IOException | RuntimeException e) {
+				LOGGER.debug("Unable to repair metadata cache row for resource {}/{}/{}: {}",
+						resource.name, resource.service.value, resource.identifier, e.getMessage());
+			}
+		}
+
+		if (metadataRows.isEmpty() && metadataRowsToDelete.isEmpty()) {
+			return 0;
+		}
+
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			int written = 0;
+			if (!metadataRows.isEmpty()) {
+				written = repository.getArbitraryRepository().saveArbitraryMetadataBatch(metadataRows);
+			}
+			if (!metadataRowsToDelete.isEmpty()) {
+				repository.getArbitraryRepository().deleteArbitraryMetadataBatch(metadataRowsToDelete);
+			}
+			return written;
+		} catch (DataException e) {
+			LOGGER.error("Repository issue when repairing resources missing metadata cache rows", e);
+			return 0;
+		}
+	}
+
+	private Path metadataRepairCursorPath() {
+		return Paths.get(Settings.getInstance().getDataPath(), METADATA_REPAIR_CURSOR_FILE);
+	}
+
+	/**
+	 * Reads the persisted repair cursor, or {@code null} if there is none or it is unreadable.
+	 * <p>
+	 * An unreadable cursor is treated as "start from the top" rather than an error: the sweep then
+	 * simply re-examines recent rows, which is wasteful but never incorrect.
+	 */
+	private ArbitraryResourceCursor loadMetadataRepairCursor() {
+		try {
+			Path path = metadataRepairCursorPath();
+			if (!Files.exists(path)) {
+				return null;
+			}
+			return ArbitraryResourceCursor.parse(Files.readString(path));
+		} catch (IOException e) {
+			LOGGER.debug("Ignoring unreadable metadata repair cursor: {}", e.getMessage());
+			return null;
+		}
+	}
+
+	private void persistMetadataRepairCursor(ArbitraryResourceCursor cursor) {
+		if (cursor == null) {
+			clearPersistedMetadataRepairCursor();
+			return;
+		}
+		try {
+			Files.writeString(metadataRepairCursorPath(), cursor.serialise());
+		} catch (IOException e) {
+			LOGGER.debug("Unable to persist metadata repair cursor: {}", e.getMessage());
+		}
+	}
+
+	private void clearPersistedMetadataRepairCursor() {
+		try {
+			Files.deleteIfExists(metadataRepairCursorPath());
+		} catch (IOException e) {
+			LOGGER.debug("Unable to clear metadata repair cursor: {}", e.getMessage());
+		}
+	}
+
+	/**
+	 * Finds one batch of resources that advertise a metadata hash but have no metadata cache row.
+	 * Reads one page of resources at or before {@code before}.
+	 *
+	 * @param limit maximum number of resources to return
+	 * @param before keyset cursor: only resources before this position, or {@code null}
+	 * @return the page, which may be empty when the table is exhausted, or {@code null} if the
+	 *         repository could not be read. The distinction matters: an empty page means the sweep
+	 *         is done and the cursor may be reset, whereas an error must leave the cursor alone.
+	 */
+	private List<ArbitraryResourceRepairCandidate> findRepairCandidates(int limit, ArbitraryResourceCursor before) {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			return repository.getArbitraryRepository()
+					.getResourcesMissingMetadataCacheRow(limit, before);
+		} catch (DataException e) {
+			LOGGER.error("Repository issue when finding resources missing metadata cache rows", e);
+			return null;
+		}
+	}
+
+	/**
+	 * Repairs a missing {@code ArbitraryMetadataCache} row for a single resource whose metadata file
+	 * is already present locally.
+	 * <p>
+	 * This is the burst fetcher's path. It writes just the metadata row, so no resource row or status
+	 * rewrite is needed and no network traffic is generated - the same reasoning as
+	 * {@link #repairCandidatesInline(List)}.
+	 *
+	 * @return true if a metadata row was actually written
+	 */
+	private boolean healMetadataCacheRow(final Repository repository, ArbitraryTransactionDataHashWrapper wrapper) {
+		final Service service = Service.valueOf(wrapper.getService());
+		if (service == null || wrapper.getName() == null) {
+			return false;
+		}
+
+		try {
+			final byte[] metadataHash = wrapper.getMetadataHash();
+			if (metadataHash == null) {
+				return false;
+			}
+
+			final ArbitraryDataFile metadataFile = ArbitraryDataFile.fromHash(metadataHash, wrapper.getSignature());
+			if (metadataFile == null || !metadataFile.exists()) {
+				return false;
+			}
+
+			final ArbitraryDataTransactionMetadata transactionMetadata =
+					new ArbitraryDataTransactionMetadata(metadataFile.getFilePath());
+			transactionMetadata.read();
+
+			// Resolve the resource row so the metadata row uses the canonical spelling of the
+			// name. The transaction may carry a differently-cased name after a rename, and the
+			// metadata table's foreign key only matches the resource row's exact name.
+			final ArbitraryResourceData resource = repository.getArbitraryRepository()
+					.getArbitraryResource(service, wrapper.getName(), wrapper.getIdentifier());
+			if (resource == null) {
+				return false;
+			}
+
+			final ArbitraryResourceMetadata metadata = new ArbitraryResourceMetadata();
+			metadata.setArbitraryResourceData(resource);
+			metadata.setMetadataHash(metadataHash);
+			metadata.setTitle(transactionMetadata.getTitle());
+			metadata.setDescription(transactionMetadata.getDescription());
+			metadata.setCategory(transactionMetadata.getCategory());
+			metadata.setTags(transactionMetadata.getTags());
+
+			if (!metadata.hasMetadata()) {
+				// The latest metadata file is local but carries no searchable fields. Any old row
+				// is stale and must go, otherwise the previous title stays in search results.
+				// Batch delete checks for an existing row and commits only when it removed one.
+				repository.getArbitraryRepository()
+						.deleteArbitraryMetadataBatch(Collections.singletonList(metadata));
+				return false;
+			}
+
+			final int written = repository.getArbitraryRepository()
+					.saveArbitraryMetadataBatch(Collections.singletonList(metadata));
+
+			return written > 0;
+		} catch (DataException | IOException | RuntimeException e) {
+			LOGGER.warn("Unable to repair metadata cache row for resource {}/{}/{}: {}", wrapper.getName(),
+					wrapper.getService(), wrapper.getIdentifier(), e.getMessage());
+			return false;
+		}
+	}
+
 	private boolean hasLocalMetadata(byte[] signature, byte[] metadataHash) {
 		if (metadataHash == null) {
 			return true;
 		}
 		try {
 			ArbitraryDataFile metadataFile = ArbitraryDataFile.fromHash(metadataHash, signature);
-			return metadataFile.exists();
+			return metadataFile != null && metadataFile.exists();
 		} catch (DataException e) {
 			LOGGER.error("Repository issue when checking arbitrary transaction's metadata is local", e);
 			return true; // Assume true for now, to avoid network spam on error
@@ -722,7 +1385,7 @@ public class ArbitraryDataManager extends Thread {
 
 			ArbitraryDataFile metadataFile = ArbitraryDataFile.fromHash(metadataHash, signature);
 
-			return metadataFile.exists();
+			return metadataFile != null && metadataFile.exists();
 
 		} catch (DataException e) {
 			LOGGER.error("Repository issue when checking arbitrary transaction's metadata is local", e);

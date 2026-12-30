@@ -1120,6 +1120,7 @@ public class HSQLDBDatabaseUpdates {
 							+ "name RegisteredName NOT NULL, identifier VARCHAR(64), "
 							+ "title VARCHAR(80), description VARCHAR(240), category VARCHAR(64), "
 							+ "tag1 VARCHAR(20), tag2 VARCHAR(20), tag3 VARCHAR(20), tag4 VARCHAR(20), tag5 VARCHAR(20), "
+							+ "metadata_hash VARBINARY(32), "
 							+ "PRIMARY KEY (service, name, identifier), FOREIGN KEY (service, name, identifier) "
 							+ "REFERENCES ArbitraryResourcesCache (service, name, identifier) ON DELETE CASCADE)");
 					// For finding metadata by title.
@@ -1198,6 +1199,49 @@ public class HSQLDBDatabaseUpdates {
 							+ "revision BIGINT NOT NULL, retry_count INTEGER NOT NULL, next_attempt EpochMillis NOT NULL, "
 							+ "updated_when EpochMillis NOT NULL, PRIMARY KEY (service, lower_case_name, identifier))");
 					stmt.execute("CREATE INDEX IF NOT EXISTS ArbitraryResourceDirtyAttemptIndex ON ArbitraryResourceDirty (next_attempt, updated_when)");
+					break;
+
+
+				case 57:
+					// The arbitrary metadata repair sweep pages through ArbitraryResourcesCache with a
+					// keyset cursor on (created_when, name, identifier, service). created_when alone is
+					// not unique - it is the transaction timestamp, so resources published at the same
+					// time share it - and the existing ArbitraryResourcesCreatedIndex covers only that
+					// first column. The walk therefore gets a range scan but still has to filter ties
+					// within each timestamp in memory, which degrades as more resources share a time.
+					//
+					// This index matches the leading tuple comparison exactly, so the walk can seek to
+					// the cursor position directly. It is additive: the single-column index is left
+					// alone so other queries ordering by created_when alone keep their existing plan.
+					stmt.execute("CREATE INDEX IF NOT EXISTS ArbitraryResourcesCreatedNameIdIndex ON ArbitraryResourcesCache (created_when, name, identifier)");
+
+					break;
+
+				case 58:
+					// Group join fee: stored on the group and recorded on the transactions that set
+					// or pay it. The update transaction's column is named new_join_fee to match the
+					// other new_* columns on that table. IF NOT EXISTS keeps the DDL re-runnable
+					// after a partial migration.
+					stmt.execute("ALTER TABLE `GROUPS` ADD COLUMN IF NOT EXISTS join_fee QortalAmount NOT NULL DEFAULT 0");
+					stmt.execute("ALTER TABLE CreateGroupTransactions ADD COLUMN IF NOT EXISTS join_fee QortalAmount NOT NULL DEFAULT 0");
+					stmt.execute("ALTER TABLE UpdateGroupTransactions ADD COLUMN IF NOT EXISTS new_join_fee QortalAmount NOT NULL DEFAULT 0");
+					stmt.execute("ALTER TABLE JoinGroupTransactions ADD COLUMN IF NOT EXISTS join_fee QortalAmount NOT NULL DEFAULT 0");
+					break;
+
+				case 59:
+					// Metadata rows record the metadata hash they were built from, so a stale row
+					// cannot hide a newer metadata file. The repair sweep also pages by service, so
+					// replace the three-column cursor index with the matching four-column one.
+					stmt.execute("ALTER TABLE ArbitraryMetadataCache ADD COLUMN IF NOT EXISTS metadata_hash VARBINARY(32)");
+					stmt.execute("DROP INDEX IF EXISTS ArbitraryResourcesCreatedNameIdIndex");
+					stmt.execute("CREATE INDEX IF NOT EXISTS ArbitraryResourcesCreatedNameIdIndex ON ArbitraryResourcesCache (created_when, name, identifier, service)");
+					break;
+
+				case 60:
+					// LEAVE_GROUP can withdraw a pending join request, saving the reference to the
+					// JOIN_GROUP transaction so orphaning can rebuild the request. IF NOT EXISTS
+					// keeps the DDL re-runnable after a partial migration.
+					stmt.execute("ALTER TABLE LeaveGroupTransactions ADD COLUMN IF NOT EXISTS join_reference Signature");
 					break;
 
 				default:

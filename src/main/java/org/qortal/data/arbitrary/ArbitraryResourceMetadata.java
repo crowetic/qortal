@@ -1,10 +1,13 @@
 package org.qortal.data.arbitrary;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import io.swagger.v3.oas.annotations.media.Schema;
 import org.qortal.arbitrary.metadata.ArbitraryDataTransactionMetadata;
 import org.qortal.arbitrary.misc.Category;
 
 import javax.xml.bind.annotation.XmlAccessType;
 import javax.xml.bind.annotation.XmlAccessorType;
+import javax.xml.bind.annotation.XmlTransient;
 import java.util.List;
 
 @XmlAccessorType(XmlAccessType.FIELD)
@@ -20,6 +23,15 @@ public class ArbitraryResourceMetadata {
 
     // Only included when updating database
     private ArbitraryResourceData arbitraryResourceData;
+
+    /**
+     * Metadata hash the cached row was built from. Internal bookkeeping only: the cache uses it
+     * to tell whether a row is current for the latest transaction's metadata file.
+     */
+    @XmlTransient
+    @JsonIgnore
+    @Schema(hidden = true)
+    private byte[] metadataHash;
 
     public ArbitraryResourceMetadata() {
     }
@@ -53,7 +65,15 @@ public class ArbitraryResourceMetadata {
             files = transactionMetadata.getFiles();
         }
 
-        if (title == null && description == null && tags == null && category == null && files == null && mimeType == null) {
+        // Unlike hasMetadata(), this API-facing helper also considers file lists and MIME type:
+        // a resource with only those fields still has metadata to return to clients.
+        boolean hasAnyMetadata = (title != null && !title.isEmpty())
+                || (description != null && !description.isEmpty())
+                || (tags != null && !tags.isEmpty())
+                || category != null
+                || (files != null && !files.isEmpty())
+                || (mimeType != null && !mimeType.isEmpty());
+        if (!hasAnyMetadata) {
             return null;
         }
 
@@ -101,8 +121,17 @@ public class ArbitraryResourceMetadata {
         return this.category;
     }
 
+    /**
+     * Whether this metadata has any field that the metadata cache can store and search.
+     * <p>
+     * The cache table only holds title, description, category and tags; file lists and MIME type
+     * are transaction metadata fields that are never persisted in {@code ArbitraryMetadataCache}.
+     */
     public boolean hasMetadata() {
-        return title != null || description != null || tags != null || category != null || files != null || mimeType != null;
+        return (title != null && !title.isEmpty())
+                || (description != null && !description.isEmpty())
+                || (tags != null && !tags.isEmpty())
+                || category != null;
     }
 
     public void setArbitraryResourceData(ArbitraryResourceData arbitraryResourceData) {
@@ -110,5 +139,13 @@ public class ArbitraryResourceMetadata {
     }
     public ArbitraryResourceData getArbitraryResourceData() {
         return this.arbitraryResourceData;
+    }
+
+    public byte[] getMetadataHash() {
+        return this.metadataHash;
+    }
+
+    public void setMetadataHash(byte[] metadataHash) {
+        this.metadataHash = metadataHash;
     }
 }

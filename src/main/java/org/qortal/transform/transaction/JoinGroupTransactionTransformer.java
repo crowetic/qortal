@@ -2,6 +2,7 @@ package org.qortal.transform.transaction;
 
 import com.google.common.primitives.Ints;
 import com.google.common.primitives.Longs;
+import org.qortal.block.BlockChain;
 import org.qortal.data.transaction.BaseTransactionData;
 import org.qortal.data.transaction.JoinGroupTransactionData;
 import org.qortal.data.transaction.TransactionData;
@@ -17,6 +18,7 @@ public class JoinGroupTransactionTransformer extends TransactionTransformer {
 
 	// Property lengths
 	private static final int GROUPID_LENGTH = INT_LENGTH;
+	private static final int JOIN_FEE_LENGTH = LONG_LENGTH;
 
 	private static final int EXTRAS_LENGTH = GROUPID_LENGTH;
 
@@ -30,6 +32,7 @@ public class JoinGroupTransactionTransformer extends TransactionTransformer {
 		layout.add("reference", TransformationType.SIGNATURE);
 		layout.add("joiner's public key", TransformationType.PUBLIC_KEY);
 		layout.add("group ID", TransformationType.INT);
+		layout.add("join fee", TransformationType.AMOUNT);
 		layout.add("fee", TransformationType.AMOUNT);
 		layout.add("signature", TransformationType.SIGNATURE);
 	}
@@ -46,6 +49,12 @@ public class JoinGroupTransactionTransformer extends TransactionTransformer {
 
 		int groupId = byteBuffer.getInt();
 
+		// The join fee field is only part of the wire format at/after the feature trigger,
+		// leaving historical transactions in their original byte layout.
+		long joinFee = 0L;
+		if (timestamp >= BlockChain.getInstance().getGroupFeeTimestamp())
+			joinFee = byteBuffer.getLong();
+
 		long fee = byteBuffer.getLong();
 
 		byte[] signature = new byte[SIGNATURE_LENGTH];
@@ -53,11 +62,16 @@ public class JoinGroupTransactionTransformer extends TransactionTransformer {
 
 		BaseTransactionData baseTransactionData = new BaseTransactionData(timestamp, txGroupId, reference, joinerPublicKey, fee, signature);
 
-		return new JoinGroupTransactionData(baseTransactionData, groupId);
+		return new JoinGroupTransactionData(baseTransactionData, groupId, joinFee);
 	}
 
 	public static int getDataLength(TransactionData transactionData) throws TransformationException {
-		return getBaseLength(transactionData) + EXTRAS_LENGTH;
+		int length = getBaseLength(transactionData) + EXTRAS_LENGTH;
+
+		if (transactionData.getTimestamp() >= BlockChain.getInstance().getGroupFeeTimestamp())
+			length += JOIN_FEE_LENGTH;
+
+		return length;
 	}
 
 	public static byte[] toBytes(TransactionData transactionData) throws TransformationException {
@@ -69,6 +83,9 @@ public class JoinGroupTransactionTransformer extends TransactionTransformer {
 			transformCommonBytes(transactionData, bytes);
 
 			bytes.write(Ints.toByteArray(joinGroupTransactionData.getGroupId()));
+
+			if (joinGroupTransactionData.getTimestamp() >= BlockChain.getInstance().getGroupFeeTimestamp())
+				bytes.write(Longs.toByteArray(joinGroupTransactionData.getJoinFee()));
 
 			bytes.write(Longs.toByteArray(joinGroupTransactionData.getFee()));
 
