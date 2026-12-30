@@ -42,7 +42,6 @@ import org.qortal.utils.NamedThreadFactory;
 import org.qortal.utils.Triple;
 
 import java.io.FileNotFoundException;
-import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -65,6 +64,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public class ForeignFeesManager implements Listener {
@@ -346,24 +346,26 @@ public class ForeignFeesManager implements Listener {
      *
      * Backup member data used by this manager.
      */
-    private void backup() {
+    void backup() {
+        backupIfNeeded(needToBackupLockingForeignFees, LOCKING_FOREIGN_FEES_FILE_NAME, LOCKING_FOREIGN_FEES_TYPE,
+                () -> foreignFeesJson(chain -> chain.getFeePerKb().value));
+        backupIfNeeded(needToBackupRequiredForeignFees, REQUIRED_FOREIGN_FEES_FILE_NAME, REQUIRED_FOREIGN_FEES_TYPE,
+                () -> foreignFeesJson(Bitcoiny::getFeeRequired));
+        backupIfNeeded(needToBackupSignedForeignFees, SIGNED_FOREIGN_FEES_FILE_NAME, SIGNED_FOREIGN_FEES_TYPE,
+                this::signedForeignFeesJson);
+    }
+
+    private static void backupIfNeeded(AtomicBoolean pending, String filename, String type, Supplier<JSONArray> snapshot) {
+        // Claim before reading so changes during the save stay pending for the next cycle.
+        if (!pending.compareAndSet(true, false))
+            return;
 
         try {
-            if( this.needToBackupLockingForeignFees.compareAndSet( true, false )) {
-                LOGGER.debug("backing up locking foreign fees");
-                backupForeignFeeData( bitcoiny -> bitcoiny.getFeePerKb().value, LOCKING_FOREIGN_FEES_FILE_NAME, LOCKING_FOREIGN_FEES_TYPE);
-            }
-            if( this.needToBackupRequiredForeignFees.compareAndSet(true, false) ) {
-                LOGGER.debug("backing up required foreign fees");
-                backupForeignFeeData(Bitcoiny::getFeeRequired, REQUIRED_FOREIGN_FEES_FILE_NAME, REQUIRED_FOREIGN_FEES_TYPE);
-            }
-
-            if( this.needToBackupSignedForeignFees.compareAndSet( true, false ) ) {
-                LOGGER.debug("backing up signed foreign fees");
-                backupSignedForeignFeeData();
-            }
-        } catch (DataException e) {
-            LOGGER.error(e.getMessage(), e);
+            Path target = HSQLDBImportExport.getExportDirectory(true).resolve(filename);
+            HSQLDBImportExport.writeBackup(target, type, CURRENT_DATASET_LABEL, snapshot.get());
+        } catch (DataException | IOException | RuntimeException e) {
+            pending.set(true);
+            LOGGER.error("Unable to save {}. Will retry on the next backup cycle.", filename, e);
         }
     }
 
@@ -983,108 +985,22 @@ public class ForeignFeesManager implements Listener {
             LOGGER.debug("Added {} foreign to queue", importCount);
     }
 
-    /**
-     * Backup Signed Foreign Fee Data
-     *
-     * @throws DataException
-     */
-    private void backupSignedForeignFeeData() throws DataException {
-        try {
-            Path backupDirectory = HSQLDBImportExport.getExportDirectory(true);
-
-            // get all signed foreigh fee data on this node
-            List<ForeignFeeDecodedData> signedForeignFees
-                = this.signedByAT.values().stream()
-                    .filter(Optional::isPresent)
-                    .map(Optional::get)
-                    .collect(Collectors.toList());
-
-            // get the JSON for the signed foreign fees
-            JSONArray currentSignedForeignFeeDataJson = new JSONArray();
-            for (ForeignFeeDecodedData signedForeignFee : signedForeignFees) {
-                JSONObject foreignFeeSignatureJson = signedForeignFee.toJson();
-                currentSignedForeignFeeDataJson.put(foreignFeeSignatureJson);
-            }
-
-            // put data into a JSON
-            JSONObject currentSignedForeignFeeDataJsonWrapper = new JSONObject();
-            currentSignedForeignFeeDataJsonWrapper.put("type", SIGNED_FOREIGN_FEES_TYPE);
-            currentSignedForeignFeeDataJsonWrapper.put("dataset", CURRENT_DATASET_LABEL);
-            currentSignedForeignFeeDataJsonWrapper.put("data", currentSignedForeignFeeDataJson);
-
-            // write signed fee data to backup file
-            String fileName = Paths.get(backupDirectory.toString(), SIGNED_FOREIGN_FEES_FILE_NAME).toString();
-            FileWriter writer = new FileWriter(fileName);
-            writer.write(currentSignedForeignFeeDataJsonWrapper.toString(2));
-            writer.close();
-
-        }
-        catch (DataException e) {
-            throw new DataException("Unable to export foreign fee signatures.");
-        }
-        catch (Exception e) {
-            LOGGER.error(e.getMessage(), e);
-        }
+    private JSONArray signedForeignFeesJson() {
+        JSONArray fees = new JSONArray();
+        for (Optional<ForeignFeeDecodedData> entry : signedByAT.values())
+            entry.ifPresent(fee -> fees.put(fee.toJson()));
+        return fees;
     }
 
-    /**
-     * Backup Foreign Fee Data
-     *
-     * @param feeGetter the fee from the Bitcoiny instance
-     * @param filename the backup file name
-     * @param type the type of fee label
-     *
-     * @throws DataException
-     */
-    private void backupForeignFeeData(Function<Bitcoiny, Long> feeGetter, String filename, String type) throws DataException {
-        try {
-            Path backupDirectory = HSQLDBImportExport.getExportDirectory(true);
-
-            // get the names of the supported blockchains
-            List<String> names
-                = Arrays.stream(SupportedBlockchain.values())
-                    .map( value -> value.getLatestAcct().getClass().getSimpleName())
-                    .collect(Collectors.toList());
-
-            // start list of required foreign fees
-            List<ForeignFeeData> foreignFees = new ArrayList<>(names.size());
-
-            // for each blockchain name, get the blockchain and collect the foreign fee for this node
-            for( String name : names) {
-                ForeignBlockchain blockchain = SupportedBlockchain.getAcctByName(name).getBlockchain();
-
-                // if the blockchain supports fees, add the data to the list
-                if( blockchain instanceof Bitcoiny ) {
-                    foreignFees.add( new ForeignFeeData(name, feeGetter.apply((Bitcoiny) blockchain)) );
-                }
-            }
-
-            // put the list of fee data into a JSON array
-            JSONArray currentForeignFeesJson = new JSONArray();
-            for (ForeignFeeData foreignFee : foreignFees) {
-                JSONObject requiredForeignFeeJson = foreignFee.toJson();
-                currentForeignFeesJson.put(requiredForeignFeeJson);
-            }
-
-            // put the JSON array and some metadata into a JSON object
-            JSONObject currentForeignFeeDataJsonWrapper = new JSONObject();
-            currentForeignFeeDataJsonWrapper.put("type", type);
-            currentForeignFeeDataJsonWrapper.put("dataset", CURRENT_DATASET_LABEL);
-            currentForeignFeeDataJsonWrapper.put("data", currentForeignFeesJson);
-
-            // write the JSON to the backup file
-            String fileName = Paths.get(backupDirectory.toString(), filename).toString();
-            FileWriter writer = new FileWriter(fileName);
-            writer.write(currentForeignFeeDataJsonWrapper.toString(2));
-            writer.close();
-
+    private static JSONArray foreignFeesJson(Function<Bitcoiny, Long> feeGetter) {
+        JSONArray fees = new JSONArray();
+        for (SupportedBlockchain supported : SupportedBlockchain.values()) {
+            String name = supported.getLatestAcct().getClass().getSimpleName();
+            ForeignBlockchain blockchain = SupportedBlockchain.getAcctByName(name).getBlockchain();
+            if (blockchain instanceof Bitcoiny)
+                fees.put(new ForeignFeeData(name, feeGetter.apply((Bitcoiny) blockchain)).toJson());
         }
-        catch (DataException e) {
-            throw new DataException("Unable to export required foreign fees.");
-        }
-        catch (Exception e) {
-            LOGGER.error(e.getMessage(), e);
-        }
+        return fees;
     }
 
     /**

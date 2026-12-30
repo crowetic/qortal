@@ -37,6 +37,10 @@ Use a filesystem that supports atomic replacement within that directory.
 Core writes and flushes each file separately before replacing its previous copy.
 If one export fails, the other files may already have been updated.
 
+Core also uses atomic replacement for `SignedForeignFees.json`, `LockingForeignFees.json`
+and `RequiredForeignFees.json`. If a save fails, Core continues with the other fee files
+and retries the failed one on the next scheduled five-minute backup cycle.
+
 If Core detects a malformed trade archive, it saves the original bytes as
 `TradeBotStatesArchive.damaged-<UUID>.json` before rebuilding from current trade records.
 If that copy fails, Core leaves the archive in place. Trades present only in the damaged

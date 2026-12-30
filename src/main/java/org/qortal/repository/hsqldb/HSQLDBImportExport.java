@@ -82,7 +82,7 @@ public class HSQLDBImportExport {
         LOGGER.info("Exported sensitive/node-local data: trade bot states");
     }
 
-    private static void writeBackup(Path path, String type, String dataset, JSONArray data) throws IOException {
+    public static void writeBackup(Path path, String type, String dataset, JSONArray data) throws IOException {
         JSONObject wrapper = new JSONObject();
         wrapper.put("type", type);
         wrapper.put("dataset", dataset);
