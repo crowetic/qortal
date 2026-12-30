@@ -134,11 +134,13 @@ public class ArbitraryDataChunkRequestTracker {
             return;
         }
 
-        if (isFullChunk) {
+        // A clock correction can put receipt before the request. Accept the chunk
+        // but keep the previous timing estimate and window size.
+        if (isFullChunk && now >= firstRequest.time) {
             resizeWindow(window, now - firstRequest.time, firstRequest.isRepeated);
         }
         window.lastDelivery = now;
-        window.latestAnswered = Math.max(window.latestAnswered, firstRequest.time);
+        window.latestAnswered = Math.min(now, Math.max(window.latestAnswered, firstRequest.time));
         window.silentUntil = 0L;
 
         // All resources share the peer's queue. But an answer to a later request says nothing about ours:

@@ -29,6 +29,29 @@ public class ArbitraryDataChunkRequestTrackerTests {
     private final ArbitraryDataChunkRequestTracker tracker = new ArbitraryDataChunkRequestTracker();
 
     @Test
+    public void clockCorrectionDoesNotTrainTheWindow() {
+        ask(START, "a");
+        receive(START - 10_000L, "a");
+        assertFalse(tracker.isRequested("a"));
+        assertEquals(Long.MAX_VALUE, tracker.getQuickestAnswer(PEER));
+        assertEquals(4, tracker.getRoom(FILE, PEER));
+
+        ask(START - 9_000L, "next");
+        assertTrue(tracker.removeLostRequests(START - 4_000L).isEmpty());
+        tracker.forget("next");
+
+        ask(START, "b");
+        receive(START + 250L, "b");
+        int room = tracker.getRoom(FILE, PEER);
+        ask(START + 500L, "c");
+        receive(START + 400L, "c");
+        assertEquals(250L, tracker.getQuickestAnswer(PEER));
+        assertEquals(room, tracker.getRoom(FILE, PEER));
+        ask(START + 600L, "d");
+        assertTrue(tracker.removeLostRequests(START + 601L).isEmpty());
+    }
+
+    @Test
     public void requestsTakeRoom() {
         assertEquals(4, tracker.getRoom(FILE, PEER));
         ask(START, "a", "b", "c");
