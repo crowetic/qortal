@@ -70,6 +70,7 @@
 		"minutesPerBlock": 1
 	},
 	"featureTriggers": {
+		"atValidateHeight": 2147483647,
 		"messageHeight": 0,
 		"atHeight": 0,
 		"assetsTimestamp": 0,
