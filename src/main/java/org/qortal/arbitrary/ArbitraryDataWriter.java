@@ -47,7 +47,7 @@ public class ArbitraryDataWriter {
     private static final Logger LOGGER = LogManager.getLogger(ArbitraryDataWriter.class);
 
     /** A larger file may only be publishable if it gets smaller in the zip. Headers and encryption add less than the difference. */
-    private static final long MAX_STORED_SIZE = ArbitraryDataFile.MAX_FILE_SIZE - 10 * 1024;
+    private static final long MAX_STORED_SIZE = ArbitraryDataFile.MAX_LOCAL_FILE_SIZE - 10 * 1024;
 
     private Path filePath;
     private final String name;

@@ -41,6 +41,12 @@ public class HSQLDBDatabaseUpdates {
 		ensureTradeBotFundingColumns(connection);
 		ensureTradeBotRecoveryColumns(connection);
 
+		// Migration numbers are shared between branches, so a node may have passed
+		// the number this widening used to occupy without ever widening the columns.
+		// Check and widen the actual columns on every start instead.
+		widenArbitrarySizeColumn(connection, "ArbitraryTransactions");
+		widenArbitrarySizeColumn(connection, "ArbitraryResourcesCache");
+
 		String text = String.format("Starting Qortal Core v%s...", Controller.getInstance().getVersionStringWithoutPrefix());
 		SplashFrame.getInstance().updateStatus(text);
 
@@ -129,12 +135,12 @@ public class HSQLDBDatabaseUpdates {
 		}
 
 		if (columnType == null) {
-			LOGGER.warn("Skipping arbitrary size migration: {}.size does not exist", tableName);
+			LOGGER.debug("Skipping arbitrary size migration: {}.size does not exist", tableName);
 			return;
 		}
 
 		if ("BIGINT".equalsIgnoreCase(columnType)) {
-			LOGGER.info("{}.size is already BIGINT; skipping", tableName);
+			LOGGER.debug("{}.size is already BIGINT; skipping", tableName);
 			return;
 		}
 
@@ -1161,17 +1167,6 @@ public class HSQLDBDatabaseUpdates {
 				case 54:
 					// Bind settlement to one outpoint and preserve definitive deletions across startup imports.
 					ensureTradeBotRecoveryColumns(connection);
-					break;
-
-				case 55:
-					// Widen arbitrary data sizes from 32-bit INT to 64-bit BIGINT, so files larger than 2 GiB can be represented.
-					// Measured on mainnet scale, a plain ALTER COLUMN is lossless and fast enough (a few minutes) for a one-off
-					// upgrade pause, so no chunked rebuild or data verification is needed. Existing values are preserved as-is,
-					// including the historical overflowed negative row; range validation is enforced in ArbitraryTransaction.isValid()
-					// for transaction version 6 and above.
-					widenArbitrarySizeColumn(connection, "ArbitraryTransactions");
-					// Cache is non-consensus and rebuildable, but must hold the widened values copied from ArbitraryTransactions.
-					widenArbitrarySizeColumn(connection, "ArbitraryResourcesCache");
 					break;
 
 				default:

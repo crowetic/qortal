@@ -1,5 +1,6 @@
 package org.qortal.test.arbitrary;
 
+import com.google.common.primitives.Longs;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.junit.After;
 import org.junit.Before;
@@ -204,6 +205,107 @@ public class ArbitraryTransactionSizeTests extends Common {
 		} finally {
 			setTransactionV6Timestamp(v6PreviousTimestamp);
 		}
+	}
+
+	@Test
+	public void testVersion6FixedSigningBytesAndSerializedBytes() throws Exception {
+		// Fixed expected wire bytes for one v6 publish, including the bytes covered by the signature.
+		long previousV6Timestamp = setTransactionV6Timestamp(0L);
+		try {
+			long timestamp = 1_700_000_000_000L;
+			byte[] reference = new byte[64];
+			for (int i = 0; i < reference.length; i++) reference[i] = (byte) i;
+			byte[] publicKey = new byte[32];
+			for (int i = 0; i < publicKey.length; i++) publicKey[i] = (byte) (i + 100);
+			byte[] data = new byte[] { 1, 2, 3, 4, 5 };
+			byte[] metadataHash = null;
+			long size = 5_000_000_000L;
+			long fee = 10_000_000L;
+
+			BaseTransactionData base = new BaseTransactionData(timestamp, Group.NO_GROUP, reference, publicKey, fee,
+					null, null, null, null);
+			ArbitraryTransactionData txData = new ArbitraryTransactionData(base, 6, Service.ARBITRARY_DATA.value,
+					7, size, null, null, ArbitraryTransactionData.Method.PUT, null,
+					ArbitraryTransactionData.Compression.ZIP, data, ArbitraryTransactionData.DataType.RAW_DATA,
+					metadataHash, new ArrayList<>());
+
+			String expectedSigningHex =
+					"0000000a" + // transaction type ARBITRARY
+					"0000018bcfe56800" + // timestamp
+					"00000000" + // txGroupId
+					"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" + // reference
+					"6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283" + // creator public key
+					"00000007" + // nonce
+					"00000000" + "00000000" + // name length + identifier length
+					"00000000" + "00000000" + // method + secret length
+					"00000001" + // compression ZIP
+					"00000000" + // payments
+					"00000064" + // service ARBITRARY_DATA (100)
+					"00000005" + // data length
+					"74f81fe167d99b4cb41d6d0ccda82278caee9f3e2f25d5e5a3936ff3dcec60d0" + // SHA-256 of RAW_DATA payload
+					"000000012a05f200" + // size as 8 bytes (v6)
+					"00000000" + // metadata hash length
+					"0000000000989680"; // fee
+
+			// The signature covers everything above.
+			byte[] signing = TransactionTransformer.toBytesForSigning(txData);
+			assertEquals(expectedSigningHex, bytesToHex(signing));
+			assertEquals(expectedSigningHex.length() / 2, signing.length);
+
+			// Serialized bytes carry the isRaw byte and raw data instead of the digest used for signing.
+			txData.setSignature(new byte[64]);
+			byte[] serialized = TransactionTransformer.toBytes(txData);
+			String expectedSerializedHex =
+					"0000000a" + // transaction type ARBITRARY
+					"0000018bcfe56800" + // timestamp
+					"00000000" + // txGroupId
+					"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" + // reference
+					"6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283" + // creator public key
+					"00000007" + // nonce
+					"00000000" + "00000000" + // name length + identifier length
+					"00000000" + "00000000" + // method + secret length
+					"00000001" + // compression ZIP
+					"00000000" + // payments
+					"00000064" + // service ARBITRARY_DATA (100)
+					"01" + // RAW_DATA flag
+					"00000005" + // data length
+					"0102030405" + // raw data
+					"000000012a05f200" + // size as 8 bytes (v6)
+					"00000000" + // metadata hash length
+					"0000000000989680" + // fee
+					"0000000000000000000000000000000000000000000000000000000000000000" +
+					"0000000000000000000000000000000000000000000000000000000000000000"; // zero signature
+			assertEquals(238, serialized.length);
+			assertEquals(expectedSerializedHex, bytesToHex(serialized));
+		} finally {
+			setTransactionV6Timestamp(previousV6Timestamp);
+		}
+	}
+
+	@Test
+	public void testVersion6LargeSizeSurvivesDatabaseRoundTrip() throws Exception {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+			ArbitraryTransactionData txData = buildTransactionData(repository, alice, 6,
+					ArbitraryTransactionData.DataType.DATA_HASH, 3_000_000_000L);
+			txData.setSignature(new byte[64]);
+			new java.util.Random(1).nextBytes(txData.getSignature());
+			txData.setApprovalStatus(Transaction.ApprovalStatus.NOT_REQUIRED);
+
+			repository.getTransactionRepository().save(txData);
+			repository.saveChanges();
+
+			ArbitraryTransactionData stored = repository.getArbitraryRepository().getSingleTransactionBySignature(txData.getSignature());
+			assertEquals(6, stored.getVersion());
+			assertEquals(3_000_000_000L, stored.getSize());
+		}
+	}
+
+	private static String bytesToHex(byte[] bytes) {
+		StringBuilder builder = new StringBuilder(bytes.length * 2);
+		for (byte b : bytes)
+			builder.append(String.format("%02x", b));
+		return builder.toString();
 	}
 
 	private static ArbitraryTransactionData buildTransactionData(PrivateKeyAccount account, int version,

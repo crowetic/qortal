@@ -13,37 +13,29 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Exercises the case-55 widening migration directly against an in-memory HSQLDB schema.
+ * Exercises the arbitrary size column widening directly against an in-memory HSQLDB schema.
  */
 public class HSQLDBDatabaseUpdatesTests {
 
-	@Test
-	public void case55WidensArbitrarySizeColumnsAndIsIdempotent() throws Exception {
-		try (Connection connection = DriverManager.getConnection("jdbc:hsqldb:mem:arbitrary-size-migration-" + System.nanoTime(), "SA", "");
-			 Statement statement = connection.createStatement()) {
-			statement.execute("CREATE TABLE DatabaseInfo (version INT, latest_signature_populated TINYINT DEFAULT 0 NOT NULL)");
-			statement.execute("INSERT INTO DatabaseInfo (version) VALUES (55)");
-			statement.execute("CREATE TABLE TradeBotStates (trade_private_key VARBINARY(32) PRIMARY KEY, "
-					+ "funding_fee BIGINT DEFAULT NULL, funding_output_index INT DEFAULT 0 NOT NULL, funding_txid VARCHAR(64))");
-			statement.execute("CREATE TABLE ArbitraryTransactions (signature VARBINARY(64) PRIMARY KEY, sender VARBINARY(32) NOT NULL, "
+	private static final String CREATE_ARBITRARY_TABLES =
+			"CREATE TABLE ArbitraryTransactions (signature VARBINARY(64) PRIMARY KEY, sender VARBINARY(32) NOT NULL, "
 					+ "version TINYINT NOT NULL, service SMALLINT NOT NULL, is_data_raw BOOLEAN NOT NULL, data VARBINARY(256) NOT NULL, "
 					+ "nonce INT DEFAULT 0 NOT NULL, size INT DEFAULT 0 NOT NULL, metadata_hash VARBINARY(32), "
 					+ "name VARCHAR(128), update_method INTEGER DEFAULT 0 NOT NULL, secret VARBINARY(32), "
-					+ "compression INTEGER DEFAULT 0 NOT NULL, identifier VARCHAR(64), created_when BIGINT NOT NULL)");
-			statement.execute("CREATE INDEX ArbitraryServiceIndex ON ArbitraryTransactions (service)");
-			statement.execute("CREATE INDEX ArbitraryNameCreatedIndex ON ArbitraryTransactions (name, created_when DESC)");
-			statement.execute("CREATE TABLE ArbitraryResourcesCache (service SMALLINT NOT NULL, name VARCHAR(128) NOT NULL, "
-					+ "identifier VARCHAR(64), size INT NOT NULL, status INTEGER DEFAULT 1, created_when BIGINT NOT NULL, "
-					+ "updated_when BIGINT, PRIMARY KEY (service, name, identifier))");
-			statement.execute("CREATE INDEX ArbitraryResourcesServiceIndex ON ArbitraryResourcesCache (service)");
-			statement.execute("INSERT INTO ArbitraryTransactions (signature, sender, version, service, is_data_raw, data, size, created_when) "
-					+ "VALUES (X'01', X'02', 5, 0, FALSE, X'03', -1407093152, 1000)");
-			statement.execute("INSERT INTO ArbitraryResourcesCache (service, name, identifier, size, created_when) "
-					+ "VALUES (0, 'name', 'identifier', 1073741824, 1000)");
+					+ "compression INTEGER DEFAULT 0 NOT NULL, identifier VARCHAR(64), created_when BIGINT NOT NULL)";
 
+	private static final String CREATE_ARBITRARY_CACHE =
+			"CREATE TABLE ArbitraryResourcesCache (service SMALLINT NOT NULL, name VARCHAR(128) NOT NULL, "
+					+ "identifier VARCHAR(64), size INT NOT NULL, status INTEGER DEFAULT 1, created_when BIGINT NOT NULL, "
+					+ "updated_when BIGINT, PRIMARY KEY (service, name, identifier))";
+
+	@Test
+	public void widensArbitrarySizeColumnsAndIsIdempotent() throws Exception {
+		try (Connection connection = createSchema(54);
+			 Statement statement = connection.createStatement()) {
 			HSQLDBDatabaseUpdates.updateDatabase(connection);
 
-			assertEquals(56, HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+			assertEquals(55, HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
 			assertBigIntColumn(connection, "ArbitraryTransactions", "0");
 			assertBigIntColumn(connection, "ArbitraryResourcesCache", null);
 
@@ -71,12 +63,62 @@ public class HSQLDBDatabaseUpdatesTests {
 
 			// Re-running the update must be a no-op.
 			HSQLDBDatabaseUpdates.updateDatabase(connection);
-			assertEquals(56, HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+			assertEquals(55, HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
 			assertBigIntColumn(connection, "ArbitraryTransactions", "0");
 			assertBigIntColumn(connection, "ArbitraryResourcesCache", null);
 
 			statement.execute("SHUTDOWN");
 		}
+	}
+
+	@Test
+	public void widensArbitrarySizeColumnsAboveCurrentSchemaVersion() throws Exception {
+		// A branch may have already advanced the database past the number this widening used to use.
+		try (Connection connection = createSchema(60)) {
+			HSQLDBDatabaseUpdates.updateDatabase(connection);
+
+			assertEquals(60, HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+			assertBigIntColumn(connection, "ArbitraryTransactions", "0");
+			assertBigIntColumn(connection, "ArbitraryResourcesCache", null);
+		}
+	}
+
+	@Test
+	public void toleratesMissingArbitraryTables() throws Exception {
+		try (Connection connection = DriverManager.getConnection("jdbc:hsqldb:mem:tolerate-missing-" + System.nanoTime(), "SA", "");
+			 Statement statement = connection.createStatement()) {
+			statement.execute("CREATE TABLE DatabaseInfo (version INT, latest_signature_populated TINYINT DEFAULT 0 NOT NULL)");
+			statement.execute("INSERT INTO DatabaseInfo (version) VALUES (60)");
+			statement.execute("CREATE TABLE TradeBotStates (trade_private_key VARBINARY(32) PRIMARY KEY, "
+					+ "funding_fee BIGINT DEFAULT NULL, funding_output_index INT DEFAULT 0 NOT NULL, funding_txid VARCHAR(64), "
+					+ "recovery_txid VARCHAR(64), recovery_vout INT, recovery_acknowledged BOOLEAN DEFAULT FALSE NOT NULL)");
+
+			HSQLDBDatabaseUpdates.updateDatabase(connection);
+
+			assertEquals(60, HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+			statement.execute("SHUTDOWN");
+		}
+	}
+
+	private static Connection createSchema(int version) throws Exception {
+		Connection connection = DriverManager.getConnection("jdbc:hsqldb:mem:arbitrary-size-migration-" + System.nanoTime(), "SA", "");
+		try (Statement statement = connection.createStatement()) {
+			statement.execute("CREATE TABLE DatabaseInfo (version INT, latest_signature_populated TINYINT DEFAULT 0 NOT NULL)");
+			statement.execute("INSERT INTO DatabaseInfo (version) VALUES (" + version + ")");
+			statement.execute("CREATE TABLE TradeBotStates (trade_private_key VARBINARY(32) PRIMARY KEY, "
+					+ "funding_fee BIGINT DEFAULT NULL, funding_output_index INT DEFAULT 0 NOT NULL, funding_txid VARCHAR(64), "
+					+ "recovery_txid VARCHAR(64), recovery_vout INT, recovery_acknowledged BOOLEAN DEFAULT FALSE NOT NULL)");
+			statement.execute(CREATE_ARBITRARY_TABLES);
+			statement.execute("CREATE INDEX ArbitraryServiceIndex ON ArbitraryTransactions (service)");
+			statement.execute("CREATE INDEX ArbitraryNameCreatedIndex ON ArbitraryTransactions (name, created_when DESC)");
+			statement.execute(CREATE_ARBITRARY_CACHE);
+			statement.execute("CREATE INDEX ArbitraryResourcesServiceIndex ON ArbitraryResourcesCache (service)");
+			statement.execute("INSERT INTO ArbitraryTransactions (signature, sender, version, service, is_data_raw, data, size, created_when) "
+					+ "VALUES (X'01', X'02', 5, 0, FALSE, X'03', -1407093152, 1000)");
+			statement.execute("INSERT INTO ArbitraryResourcesCache (service, name, identifier, size, created_when) "
+					+ "VALUES (0, 'name', 'identifier', 1073741824, 1000)");
+		}
+		return connection;
 	}
 
 	private static void assertBigIntColumn(Connection connection, String tableName, String expectedDefault) throws Exception {

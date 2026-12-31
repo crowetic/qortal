@@ -48,9 +48,15 @@ public class ArbitraryTransactionTransformer extends TransactionTransformer {
 			METHOD_LENGTH + SECRET_SIZE_LENGTH + COMPRESSION_LENGTH + RAW_DATA_SIZE_LENGTH + METADATA_HASH_SIZE_LENGTH;
 
 	protected static final TransactionLayout layout;
+	protected static final TransactionLayout layoutV5;
 
 	static {
-		layout = new TransactionLayout();
+		layout = buildLayout(TransformationType.LONG);
+		layoutV5 = buildLayout(TransformationType.INT);
+	}
+
+	private static TransactionLayout buildLayout(TransformationType rawDataSizeType) {
+		TransactionLayout layout = new TransactionLayout();
 		layout.add("txType: " + TransactionType.ARBITRARY.valueString, TransformationType.INT);
 		layout.add("timestamp", TransformationType.TIMESTAMP);
 		layout.add("transaction's groupID", TransformationType.INT);
@@ -77,12 +83,18 @@ public class ArbitraryTransactionTransformer extends TransactionTransformer {
 		layout.add("data length", TransformationType.INT);
 		layout.add("data", TransformationType.DATA);
 
-		layout.add("raw data size", TransformationType.LONG); // Version 5 only: this field is INT in version 5, LONG in version 6+
+		// Version 5 uses INT; version 6+ uses LONG.
+		layout.add("raw data size", rawDataSizeType);
 		layout.add("metadata hash length", TransformationType.INT); // Version 5+
 		layout.add("metadata hash", TransformationType.DATA); // Version 5+
 
 		layout.add("fee", TransformationType.AMOUNT);
 		layout.add("signature", TransformationType.SIGNATURE);
+		return layout;
+	}
+
+	public static TransactionLayout getLayout(int version) {
+		return version >= 6 ? layout : layoutV5;
 	}
 
 	public static TransactionData fromByteBuffer(ByteBuffer byteBuffer) throws TransformationException {

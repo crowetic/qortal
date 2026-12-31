@@ -146,7 +146,7 @@ public class ArbitraryDataWriterZipTests extends Common {
     public void testFileThatMayBeTooLargeIsDeflated() throws Exception {
         Path file = createFile("video.mp4", MP4);
         for (long difference : new long[] {-1, 0, 1}) {
-            long size = ArbitraryDataFile.MAX_FILE_SIZE - 10 * 1024 + difference;
+            long size = ArbitraryDataFile.MAX_LOCAL_FILE_SIZE - 10 * 1024 + difference;
             try (RandomAccessFile out = new RandomAccessFile(file.toFile(), "rw")) {
                 out.setLength(size); // Sparse
             }

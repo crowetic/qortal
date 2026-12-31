@@ -79,9 +79,11 @@ public class ArbitraryDataFile {
     // Legacy file size cap applied to transaction version 5 and below (and to pre-fork local validation): 2 GiB
     public static final long MAX_FILE_SIZE_V5 = 2L * 1024 * 1024 * 1024; // 2 GiB
 
-    // Consensus cap for the size field of transaction version 6 and above: 2^53 - 1 bytes (approx. 8 PiB).
-    // Chosen so sizes remain exact when represented as JavaScript numbers (IEEE-754 doubles) in API responses.
-    public static final long MAX_FILE_SIZE = (1L << 53) - 1; // 2^53 - 1
+    // Consensus cap for the size field of transaction version 6 and above: 8 GiB.
+    // The 64-bit wire field can represent more (up to 2^53 - 1 to stay exact in JavaScript numbers), but a
+    // metadata message has to list every 512 KiB chunk and must fit the peer message buffer. Start with a
+    // tested, serviceable cap and raise it later once larger metadata transport is available.
+    public static final long MAX_FILE_SIZE = 8L * 1024 * 1024 * 1024; // 8 GiB
 
     // Local file sanity cap, applied by isValid(). Must never be lower than MAX_FILE_SIZE, otherwise a file
     // accepted by Core could be rejected locally. Separate constant so it can be tuned without affecting consensus.
