@@ -33,7 +33,7 @@ public class TradeBotCreateRequest {
 	@XmlJavaTypeAdapter(value = org.qortal.api.AmountTypeAdapter.class)
 	public Long foreignAmount;
 
-	@Schema(description = "Suggested trade timeout (minutes)", example = "10080")
+	@Schema(description = "Suggested trade timeout (minutes)", example = "1440")
 	public int tradeTimeout;
 
 	@Schema(description = "Foreign blockchain address for receiving", example = "1BitcoinEaterAddressDontSendf59kuE")

@@ -149,6 +149,10 @@ public class PirateChainACCTv3 implements ACCT {
 	 * @param tradeTimeout suggested timeout for entire trade
 	 */
 	public static byte[] buildQortalAT(String creatorTradeAddress, byte[] pirateChainPublicKeyHash, long qortAmount, long arrrAmount, int tradeTimeout) {
+		return buildQortalAT(creatorTradeAddress, pirateChainPublicKeyHash, qortAmount, arrrAmount, tradeTimeout, false);
+	}
+
+	private static byte[] buildQortalAT(String creatorTradeAddress, byte[] pirateChainPublicKeyHash, long qortAmount, long arrrAmount, int tradeTimeout, boolean constantsOnly) {
 		if (pirateChainPublicKeyHash.length != 33)
 			throw new IllegalArgumentException("PirateChain public key hash should be 33 bytes");
 
@@ -325,6 +329,9 @@ public class PirateChainACCTv3 implements ACCT {
 		dataByteBuffer.putLong(addrPartnerReceivingAddress);
 
 		assert dataByteBuffer.position() == addrEndOfConstants * MachineState.VALUE_SIZE : "dataByteBuffer position not at end of constants";
+		if (constantsOnly)
+			return java.util.Arrays.copyOf(dataByteBuffer.array(), dataByteBuffer.position());
+
 
 		// Code labels
 		Integer labelRefund = null;
@@ -701,6 +708,12 @@ public class PirateChainACCTv3 implements ACCT {
 
 		// Skip pointer to partner's receiving address
 		dataByteBuffer.position(dataByteBuffer.position() + 8);
+
+		// Reuse the deployment layout, including padding, offsets and the full-width timeout.
+		byte[] constants = buildQortalAT(tradeData.qortalCreatorTradeAddress, tradeData.creatorForeignPKH,
+				tradeData.qortAmount, tradeData.expectedForeignAmount, tradeData.tradeTimeout, true);
+		tradeData.constantsVerified = java.util.Arrays.equals(constants, 0, constants.length,
+				stateData, MachineState.HEADER_LENGTH, dataByteBuffer.position());
 
 		/* End of constants / begin variables */
 

@@ -153,6 +153,10 @@ public class RavencoinACCTv3 implements ACCT {
 	 * @param tradeTimeout suggested timeout for entire trade
 	 */
 	public static byte[] buildQortalAT(String creatorTradeAddress, byte[] ravencoinPublicKeyHash, long qortAmount, long ravencoinAmount, int tradeTimeout) {
+		return buildQortalAT(creatorTradeAddress, ravencoinPublicKeyHash, qortAmount, ravencoinAmount, tradeTimeout, false);
+	}
+
+	private static byte[] buildQortalAT(String creatorTradeAddress, byte[] ravencoinPublicKeyHash, long qortAmount, long ravencoinAmount, int tradeTimeout, boolean constantsOnly) {
 		if (ravencoinPublicKeyHash.length != 20)
 			throw new IllegalArgumentException("Ravencoin public key hash should be 20 bytes");
 
@@ -316,6 +320,9 @@ public class RavencoinACCTv3 implements ACCT {
 		dataByteBuffer.putLong(addrPartnerReceivingAddress);
 
 		assert dataByteBuffer.position() == addrEndOfConstants * MachineState.VALUE_SIZE : "dataByteBuffer position not at end of constants";
+		if (constantsOnly)
+			return java.util.Arrays.copyOf(dataByteBuffer.array(), dataByteBuffer.position());
+
 
 		// Code labels
 		Integer labelRefund = null;
@@ -684,6 +691,12 @@ public class RavencoinACCTv3 implements ACCT {
 
 		// Skip pointer to partner's receiving address
 		dataByteBuffer.position(dataByteBuffer.position() + 8);
+
+		// Reuse the deployment layout, including padding, offsets and the full-width timeout.
+		byte[] constants = buildQortalAT(tradeData.qortalCreatorTradeAddress, tradeData.creatorForeignPKH,
+				tradeData.qortAmount, tradeData.expectedForeignAmount, tradeData.tradeTimeout, true);
+		tradeData.constantsVerified = java.util.Arrays.equals(constants, 0, constants.length,
+				stateData, MachineState.HEADER_LENGTH, dataByteBuffer.position());
 
 		/* End of constants / begin variables */
 

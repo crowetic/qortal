@@ -30,7 +30,7 @@ public class CrossChainBuildRequest {
 	@XmlJavaTypeAdapter(value = org.qortal.api.AmountTypeAdapter.class)
 	public long bitcoinAmount;
 
-	@Schema(description = "Trade time window (minutes) from trade agreement to automatic refund", example = "10080")
+	@Schema(description = "Trade time window (minutes) from trade agreement to automatic refund", example = "1440")
 	public Integer tradeTimeout;
 
 	public CrossChainBuildRequest() {

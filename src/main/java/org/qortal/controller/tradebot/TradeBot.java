@@ -411,6 +411,25 @@ public class TradeBot implements Listener {
 		updateTradeBotState(repository, tradeBotData, tradeBotData.getState(), tradeBotData.getStateValue(), logMessageSupplier);
 	}
 
+	/** A restart can leave a seller waiting for offers after the AT already accepted its lock message. */
+	static boolean resumeLockedSeller(Repository repository, TradeBotData seller, CrossChainTradeData trade,
+			StateNameAndValueSupplier lockedState, StateNameAndValueSupplier redeemedState) throws DataException {
+		if (trade.mode != AcctMode.TRADING && trade.mode != AcctMode.REDEEMED)
+			return false;
+
+		// Never treat an already redeemed AT as cancellation, or send a second lock.
+		if (trade.constantsVerified && trade.creatorForeignPKH != null && seller.getAtAddress().equals(trade.qortalAtAddress)
+				&& seller.getTradeNativeAddress().equals(trade.qortalCreatorTradeAddress)
+				&& seller.getQortAmount() == trade.qortAmount && seller.getForeignAmount() == trade.expectedForeignAmount
+				&& (trade.hashOfSecretB == null || java.util.Arrays.equals(trade.hashOfSecretB, seller.getHashOfSecret()))
+				&& java.util.Arrays.equals(trade.creatorForeignPKH, trade.creatorForeignPKH.length == 33
+						? seller.getTradeForeignPublicKey() : seller.getTradeForeignPublicKeyHash())) {
+			updateTradeBotState(repository, seller, trade.mode == AcctMode.REDEEMED ? redeemedState : lockedState,
+					() -> "Resuming seller from confirmed AT state " + trade.mode);
+		}
+		return true;
+	}
+
 	/*package*/ static void notifyStateChange(TradeBotData tradeBotData) {
 		StateChangeEvent stateChangeEvent = new StateChangeEvent(tradeBotData);
 		EventBus.INSTANCE.notify(stateChangeEvent);

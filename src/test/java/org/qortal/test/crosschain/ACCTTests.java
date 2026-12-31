@@ -410,7 +410,7 @@ public abstract class ACCTTests extends Common {
 			long deployersInitialBalance = deployer.getConfirmedBalance(Asset.QORT);
 			long partnersInitialBalance = partner.getConfirmedBalance(Asset.QORT);
 
-			DeployAtTransaction deployAtTransaction = doDeploy(repository, deployer, tradeAccount.getAddress());
+			DeployAtTransaction deployAtTransaction = doDeploy(repository, deployer, tradeAccount.getAddress(), 60);
 			Account at = deployAtTransaction.getATAccount();
 			String atAddress = at.getAddress();
 
@@ -419,8 +419,16 @@ public abstract class ACCTTests extends Common {
 			assertEquals(redeemAmount, offer.qortAmount);
 			assertTrue(TradeBacking.currentOffer(repository, getInstance(), offer));
 
+			// A noncanonical padding byte must invalidate the listing without changing the stored AT.
+			byte[] copy = repository.getATRepository().getLatestATState(atAddress).getStateData().clone();
+			copy[org.ciyam.at.MachineState.HEADER_LENGTH + 31] = 1;
+			ATStateData snapshot = new ATStateData(atAddress, 1, copy, null, 0L, false, null);
+			CrossChainTradeData altered = getInstance().populateTradeData(repository, initial.getCreatorPublicKey(),
+					initial.getCreation(), snapshot, java.util.OptionalLong.of(offer.qortBalance));
+			assertFalse(TradeBacking.usable(initial, altered, AcctMode.OFFERING));
+
 			long partnersOfferMessageTransactionTimestamp = System.currentTimeMillis();
-			int lockTimeA = calcTestLockTimeA(partnersOfferMessageTransactionTimestamp);
+			int lockTimeA = TradeBacking.newLockTime(partnersOfferMessageTransactionTimestamp, 60);
 			int refundTimeout = calcRefundTimeout(partnersOfferMessageTransactionTimestamp, lockTimeA);
 
 			// Send trade info to AT
@@ -448,10 +456,10 @@ public abstract class ACCTTests extends Common {
 			doReturn(blocks).when(late).getBlockRepository();
 			CrossChainTradeData expected = getInstance().populateTradeData(repository, locked);
 			int deadline = expected.tradeRefundHeight;
-			when(blocks.getBlockchainHeight()).thenReturn(deadline - 4);
+			when(blocks.getBlockchainHeight()).thenReturn(deadline - 10);
 			assertTrue(TradeBacking.canRedeem(late, buyer));
 			MessageTransaction withheld = mock(MessageTransaction.class);
-			for (int remaining : new int[] { 3, 2, 1, 0, -1 }) {
+			for (int remaining : new int[] { 9, 4, 3, 2, 1, 0, -1 }) {
 				when(blocks.getBlockchainHeight()).thenReturn(deadline - remaining);
 				assertEquals(ValidationResult.INVALID_AT_TRANSACTION, TradeBacking.submitRedemption(late, buyer, withheld));
 				assertEquals(ValidationResult.INVALID_AT_TRANSACTION, TradeBacking.submitManualRedemption(
@@ -720,7 +728,11 @@ public abstract class ACCTTests extends Common {
 	}
 
 	protected DeployAtTransaction doDeploy(Repository repository, PrivateKeyAccount deployer, String tradeAddress) throws DataException {
-		byte[] creationBytes = buildQortalAT(tradeAddress, getPublicKey(), redeemAmount, foreignAmount, tradeTimeout);
+		return doDeploy(repository, deployer, tradeAddress, tradeTimeout);
+	}
+
+	private DeployAtTransaction doDeploy(Repository repository, PrivateKeyAccount deployer, String tradeAddress, int minutes) throws DataException {
+		byte[] creationBytes = buildQortalAT(tradeAddress, getPublicKey(), redeemAmount, foreignAmount, minutes);
 
 		long txTimestamp = System.currentTimeMillis();
 		byte[] lastReference = deployer.getLastReference();

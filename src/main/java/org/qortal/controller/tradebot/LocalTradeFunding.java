@@ -33,7 +33,7 @@ public final class LocalTradeFunding {
         for (TradeBotData existing : repository.getCrossChainRepository().getAllTradeBotData()) {
             if (offer.qortalAtAddress.equals(existing.getAtAddress()) && xpub.equals(existing.getForeignKey())) {
                 if (existing.getStateValue() != State.ALICE_WAITING_FOR_FUNDING.value
-                        || !receiveAddress.equals(existing.getCreatorAddress()) || existing.getLockTimeA() * 1000L < now + 300000)
+                        || !receiveAddress.equals(existing.getCreatorAddress()) || !TradeBacking.canFund(offer, existing.getLockTimeA(), now))
                     throw new IllegalArgumentException("Trade already started or expired");
                 data = existing;
                 break;
@@ -44,7 +44,8 @@ public final class LocalTradeFunding {
             byte[] secret = TradeBot.generateSecret();
             byte[] nativeKey = TradeBot.deriveTradeNativePublicKey(privateKey);
             byte[] foreignKey = TradeBot.deriveTradeForeignPublicKey(privateKey);
-            int lockTime = Math.toIntExact(now / 1000 + offer.tradeTimeout * 60L);
+            int lockTime = TradeBacking.newLockTime(now, offer.tradeTimeout);
+            if (lockTime == 0) throw new IllegalArgumentException("Invalid funding deadline");
             data = new TradeBotData(privateKey, acct.getClass().getSimpleName(),
                 State.ALICE_WAITING_FOR_FUNDING.name(), State.ALICE_WAITING_FOR_FUNDING.value,
                 receiveAddress, offer.qortalAtAddress, now, offer.qortAmount,
@@ -68,8 +69,9 @@ public final class LocalTradeFunding {
         result.put("lockTime", data.getLockTimeA());
         result.put("refundPublicKeyHash", HashCode.fromBytes(data.getTradeForeignPublicKeyHash()).toString());
         result.put("hashOfSecret", HashCode.fromBytes(data.getHashOfSecret()).toString());
-        if (!TradeBacking.currentOffer(repository, acct, offer))
-            throw new IllegalArgumentException("Offer no longer backed");
+        if (!TradeBacking.currentOffer(repository, acct, offer)
+                || !TradeBacking.canFund(offer, data.getLockTimeA(), NTP.getTime()))
+            throw new IllegalArgumentException("Offer unavailable or funding deadline too close");
         return result;
     }
 

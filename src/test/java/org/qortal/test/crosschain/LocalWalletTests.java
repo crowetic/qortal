@@ -125,6 +125,15 @@ public class LocalWalletTests extends org.qortal.test.common.Common {
             Map<String, Object> first = org.qortal.controller.tradebot.LocalTradeFunding.prepare(funded.repository, funded.acct, offer, xpub, receiver, coin);
             Map<String, Object> second = org.qortal.controller.tradebot.LocalTradeFunding.prepare(funded.repository, funded.acct, offer, xpub, receiver, coin);
             assertEquals(first, second);
+            org.qortal.utils.NTP.setFixedOffset(16 * 60_000L);
+            try {
+                org.qortal.controller.tradebot.LocalTradeFunding.prepare(funded.repository, funded.acct, offer, xpub, receiver, coin);
+                fail("Stale funding instructions must not be returned");
+            } catch (IllegalArgumentException expected) {
+                // Leave the original recovery entry in place.
+            } finally {
+                org.qortal.utils.NTP.setFixedOffset(0L);
+            }
             assertEquals("100003090", first.get("amount"));
             assertEquals("3090", first.get("fundingReserve"));
             assertFalse(new ObjectMapper().writeValueAsString(first).contains(f.get("xprv")));

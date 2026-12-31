@@ -26,6 +26,8 @@ public class TradeOffersBackingTests extends Common {
 		ATData at = new ATData("test", new byte[32], 0, Asset.QORT);
 		CrossChainTradeData trade = new CrossChainTradeData();
 		trade.mode = AcctMode.OFFERING;
+		trade.tradeTimeout = 60;
+		trade.constantsVerified = true;
 		trade.qortalAtAddress = "test";
 		trade.qortAmount = 111_00000000L;
 		trade.expectedForeignAmount = 4440000;
@@ -36,6 +38,10 @@ public class TradeOffersBackingTests extends Common {
 		when(acct.populateTradeData(repo, state)).thenReturn(trade);
 
 		assertEquals(AcctMode.OFFERING, TradeOffersWebSocket.readForListing(repo, acct, state).mode);
+		trade.constantsVerified = false;
+		assertEquals(AcctMode.UNAVAILABLE, TradeOffersWebSocket.readForListing(repo, acct, state).mode);
+		trade.constantsVerified = true;
+		trade.mode = AcctMode.OFFERING;
 		trade.qortBalance = 1_000_000;
 		assertEquals(AcctMode.UNAVAILABLE, TradeOffersWebSocket.readForListing(repo, acct, state).mode);
 		at.setIsFinished(true);

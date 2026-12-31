@@ -426,7 +426,33 @@ public class PirateChainRefundTests extends Common {
         noBroadcast();
     }
 
+    @Test public void restartResumesLockedOrRedeemedSellerOutsideNewTimeoutRange() throws Exception {
+        for (AcctMode mode : List.of(AcctMode.TRADING, AcctMode.REDEEMED)) {
+            TradeBotData seller = seller(3, SAPLING);
+            seller.setState("BOB_WAITING_FOR_MESSAGE"); seller.setStateValue(15);
+            sellerData(seller);
+            data.constantsVerified = true;
+            data.tradeTimeout = 10080;
+            data.mode = mode;
+            data.qortalAtAddress = seller.getAtAddress();
+            data.qortalCreatorTradeAddress = seller.getTradeNativeAddress();
+            data.qortAmount = seller.getQortAmount();
+            when(at.getIsFinished()).thenReturn(mode == AcctMode.REDEEMED);
+            PirateChainACCTv3 acct = mock(PirateChainACCTv3.class);
+            when(acct.populateTradeData(repository, at)).thenReturn(data);
+            try (MockedStatic<PirateChainACCTv3> accts = mockStatic(PirateChainACCTv3.class);
+                 MockedStatic<TradeBot> bots = mockStatic(TradeBot.class, CALLS_REAL_METHODS)) {
+                accts.when(PirateChainACCTv3::getInstance).thenReturn(acct);
+                bots.when(TradeBot::getInstance).thenReturn(mock(TradeBot.class));
+                freshBot().progress(repository, seller);
+                assertEquals("BOB_WAITING_FOR_AT_REDEEM", seller.getState());
+                noBroadcast();
+            }
+        }
+    }
+
     @Test public void spentOfferCandidatesDoNotCompleteSellerOrHideALaterFundedCandidate() throws Exception {
+        data.constantsVerified = true;
         for (BitcoinyHTLC.Status spent : List.of(BitcoinyHTLC.Status.REDEEM_IN_PROGRESS, BitcoinyHTLC.Status.REDEEMED)) {
             TradeBotData seller = seller(3, SAPLING);
             seller.setState("BOB_WAITING_FOR_MESSAGE"); seller.setStateValue(15);
@@ -437,7 +463,7 @@ public class PirateChainRefundTests extends Common {
             var second = mock(org.qortal.data.transaction.MessageTransactionData.class);
             for (var message : List.of(first, second)) {
                 byte[] partner = new byte[33]; partner[0] = (byte) (message == first ? 1 : 2);
-                when(message.getData()).thenReturn(org.qortal.api.resource.CrossChainUtils.buildOfferMessage(partner, new byte[20], 2000));
+                when(message.getData()).thenReturn(org.qortal.api.resource.CrossChainUtils.buildOfferMessage(partner, new byte[20], 4600));
                 when(message.getTimestamp()).thenReturn(1_000_000L);
                 when(message.getCreatorPublicKey()).thenReturn(new byte[32]);
             }

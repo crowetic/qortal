@@ -161,6 +161,10 @@ public class BitcoinACCTv1 implements ACCT {
 	 * @param tradeTimeout suggested timeout for entire trade
 	 */
 	public static byte[] buildQortalAT(String creatorTradeAddress, byte[] bitcoinPublicKeyHash, byte[] hashOfSecretB, long qortAmount, long bitcoinAmount, int tradeTimeout) {
+		return buildQortalAT(creatorTradeAddress, bitcoinPublicKeyHash, hashOfSecretB, qortAmount, bitcoinAmount, tradeTimeout, false);
+	}
+
+	private static byte[] buildQortalAT(String creatorTradeAddress, byte[] bitcoinPublicKeyHash, byte[] hashOfSecretB, long qortAmount, long bitcoinAmount, int tradeTimeout, boolean constantsOnly) {
 		// Labels for data segment addresses
 		int addrCounter = 0;
 
@@ -339,6 +343,9 @@ public class BitcoinACCTv1 implements ACCT {
 		dataByteBuffer.putLong(addrPartnerReceivingAddress);
 
 		assert dataByteBuffer.position() == addrEndOfConstants * MachineState.VALUE_SIZE : "dataByteBuffer position not at end of constants";
+		if (constantsOnly)
+			return java.util.Arrays.copyOf(dataByteBuffer.array(), dataByteBuffer.position());
+
 
 		// Code labels
 		Integer labelRefund = null;
@@ -731,6 +738,12 @@ public class BitcoinACCTv1 implements ACCT {
 
 		// Skip pointer to partner's receiving address
 		dataByteBuffer.position(dataByteBuffer.position() + 8);
+
+		// Reuse the deployment layout, including padding, offsets and the full-width timeout.
+		byte[] constants = buildQortalAT(tradeData.qortalCreatorTradeAddress, tradeData.creatorForeignPKH,
+				tradeData.hashOfSecretB, tradeData.qortAmount, tradeData.expectedForeignAmount, tradeData.tradeTimeout, true);
+		tradeData.constantsVerified = java.util.Arrays.equals(constants, 0, constants.length,
+				stateData, MachineState.HEADER_LENGTH, dataByteBuffer.position());
 
 		/* End of constants / begin variables */
 

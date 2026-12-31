@@ -137,6 +137,9 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 	 * @throws DataException
 	 */
 	public byte[] createTrade(Repository repository, TradeBotCreateRequest tradeBotCreateRequest) throws DataException {
+		if (!TradeBacking.validTimeout(tradeBotCreateRequest.tradeTimeout))
+			return null;
+
 		byte[] tradePrivateKey = TradeBot.generateTradePrivateKey();
 
 		byte[] tradeNativePublicKey = TradeBot.deriveTradeNativePublicKey(tradePrivateKey);
@@ -256,8 +259,10 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 		byte[] receivingPublicKeyHash = Base58.decode(receivingAddress); // Actually the whole address, not just PKH
 
 		// We need to generate lockTime-A: add tradeTimeout to now
-		long now = NTP.getTime();
-		int lockTimeA = crossChainTradeData.tradeTimeout * 60 + (int) (now / 1000L);
+		Long now = NTP.getTime();
+		int lockTimeA = TradeBacking.newLockTime(now, crossChainTradeData.tradeTimeout);
+		if (lockTimeA == 0)
+			return ResponseResult.INVALID_OFFER;
 
 		TradeBotData tradeBotData =  new TradeBotData(tradePrivateKey, PirateChainACCTv3.NAME,
 				State.ALICE_WAITING_FOR_FUNDING.name(), State.ALICE_WAITING_FOR_FUNDING.value,
@@ -277,7 +282,8 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 			return ResponseResult.NETWORK_ISSUE;
 		}
 
-		if (!TradeBacking.currentOffer(repository, acct, crossChainTradeData))
+		if (!TradeBacking.currentOffer(repository, acct, crossChainTradeData)
+				|| !TradeBacking.canFund(crossChainTradeData, lockTimeA, NTP.getTime()))
 			return ResponseResult.INVALID_OFFER;
 
 		tradeBotData.setFundingFee(p2shFee);
@@ -622,6 +628,10 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 	 */
 	private void handleBobWaitingForMessage(Repository repository, TradeBotData tradeBotData,
 			ATData atData, CrossChainTradeData crossChainTradeData) throws DataException, ForeignBlockchainException {
+		if (TradeBot.resumeLockedSeller(repository, tradeBotData, crossChainTradeData,
+				State.BOB_WAITING_FOR_AT_REDEEM, State.BOB_WAITING_FOR_AT_REDEEM))
+			return;
+
 		// If AT has finished then Bob likely cancelled his trade offer
 		if (atData.getIsFinished()) {
 			TradeBot.updateTradeBotState(repository, tradeBotData, State.BOB_REFUNDED,
@@ -646,6 +656,8 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 
 			byte[] aliceForeignPublicKey = offerMessageData.partnerPirateChainPublicKey;
 			byte[] hashOfSecretA = offerMessageData.hashOfSecretA;
+			if (!TradeBacking.canLock(crossChainTradeData, messageTransactionData.getTimestamp(), offerMessageData.lockTimeA, NTP.getTime()))
+				continue;
 			int lockTimeA = (int) offerMessageData.lockTimeA;
 			long messageTimestamp = messageTransactionData.getTimestamp();
 			int refundTimeout = PirateChainACCTv3.calcRefundTimeout(messageTimestamp, lockTimeA);
@@ -701,6 +713,8 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 				repository.discardChanges();
 
 				if (outgoingMessageTransaction.isSignatureValid()) {
+					if (!TradeBacking.canLock(crossChainTradeData, messageTransactionData.getTimestamp(), offerMessageData.lockTimeA, NTP.getTime()))
+						continue;
 					ValidationResult result = outgoingMessageTransaction.importAsUnconfirmed();
 
 					if (result != ValidationResult.OK) {

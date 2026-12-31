@@ -170,7 +170,7 @@ public class CrossChainTradeBotResource {
 		if (!foreignBlockchain.isValidAddress(tradeBotCreateRequest.receivingAddress))
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_ADDRESS);
 
-		if (tradeBotCreateRequest.tradeTimeout < 60)
+		if (!TradeBacking.validTimeout(tradeBotCreateRequest.tradeTimeout))
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
 
 		if (tradeBotCreateRequest.foreignAmount == null || tradeBotCreateRequest.foreignAmount <= 0)

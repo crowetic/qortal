@@ -93,10 +93,9 @@ public class CrossChainBitcoinACCTv1Resource {
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_DATA);
 
 		if (tradeRequest.tradeTimeout == null)
-			tradeRequest.tradeTimeout = 7 * 24 * 60; // 7 days
-		else
-			if (tradeRequest.tradeTimeout < 10 || tradeRequest.tradeTimeout > 50000)
-				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_DATA);
+			tradeRequest.tradeTimeout = TradeBacking.MAX_TIMEOUT_MINUTES;
+		if (!TradeBacking.validTimeout(tradeRequest.tradeTimeout))
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_DATA);
 
 		if (tradeRequest.qortAmount <= 0)
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_DATA);
@@ -219,6 +218,8 @@ public class CrossChainBitcoinACCTv1Resource {
 
 			byte[] aliceForeignPublicKeyHash = offerMessageData.partnerBitcoinPKH;
 			byte[] hashOfSecretA = offerMessageData.hashOfSecretA;
+			if (!TradeBacking.canLock(crossChainTradeData, messageTransactionData.getTimestamp(), offerMessageData.lockTimeA, NTP.getTime()))
+				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_DATA);
 			int lockTimeA = (int) offerMessageData.lockTimeA;
 
 			String aliceNativeAddress = Crypto.toAddress(messageTransactionData.getCreatorPublicKey());

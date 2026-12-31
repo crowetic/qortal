@@ -32,7 +32,7 @@ public class CrossChainTradeData {
 	@Schema(description = "Timestamp when AT was created (milliseconds since epoch)")
 	public long creationTimestamp;
 
-	@Schema(description = "Suggested trade timeout (minutes)", example = "10080")
+	@Schema(description = "Suggested trade timeout (minutes)", example = "1440")
 	public int tradeTimeout;
 
 	@Schema(description = "AT's current QORT balance")
@@ -42,6 +42,9 @@ public class CrossChainTradeData {
 	// Populated on individual lookups. Keep the raw mode for incident investigation.
 	public Boolean atFinished;
 	public Boolean backingValid;
+
+	// Only set by the local AT decoder. Never trust a serialized listing for this check.
+	public transient boolean constantsVerified;
 
 	@Schema(description = "HASH160 of 32-byte secret-A")
 	public byte[] hashOfSecretA;

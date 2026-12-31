@@ -97,7 +97,9 @@ public class TradeBotUtils {
                 return AcctTradeBot.ResponseResult.INVALID_OFFER;
 
         // Check we have enough funds via foreignKey to fund P2SH to cover expectedForeignAmount
-        long now = NTP.getTime();
+        Long now = NTP.getTime();
+        if (now == null)
+            return AcctTradeBot.ResponseResult.NETWORK_ISSUE;
         long p2shFee;
         try {
             p2shFee = BitcoinyHtlcFees.fundingReserve(bitcoiny, now);
@@ -134,7 +136,9 @@ public class TradeBotUtils {
             byte[] tradeForeignPublicKey = TradeBot.deriveTradeForeignPublicKey(tradePrivateKey);
             byte[] tradeForeignPublicKeyHash = Crypto.hash160(tradeForeignPublicKey);
             // We need to generate lockTime-A: add tradeTimeout to now
-            int lockTimeA = (crossChainTradeData.tradeTimeout * 60) + (int) (now / 1000L);
+            int lockTimeA = TradeBacking.newLockTime(now, crossChainTradeData.tradeTimeout);
+            if (lockTimeA == 0)
+                return AcctTradeBot.ResponseResult.INVALID_OFFER;
             byte[] receivingPublicKeyHash = Base58.decode(receiveAddress); // Actually the whole address, not just PKH
 
             TradeBotData tradeBotData = new TradeBotData(tradePrivateKey, acct.getClass().getSimpleName(),
@@ -176,8 +180,9 @@ public class TradeBotUtils {
             return AcctTradeBot.ResponseResult.BALANCE_ISSUE;
         }
 
-        for (CrossChainTradeData offer : crossChainTradeDataList)
-            if (!TradeBacking.currentOffer(repository, acct, offer))
+        for (DataCombiner entry : dataToProcess)
+            if (!TradeBacking.currentOffer(repository, acct, entry.crossChainTradeData)
+                    || !TradeBacking.canFund(entry.crossChainTradeData, entry.tradeBotData.getLockTimeA(), NTP.getTime()))
                 return AcctTradeBot.ResponseResult.INVALID_OFFER;
 
         try {

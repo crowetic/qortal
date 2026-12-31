@@ -19,6 +19,7 @@ public class FundedOfferFixture {
 
 	public FundedOfferFixture(Repository real, ACCT implementation, CrossChainTradeData offer) throws DataException {
 		offer.mode = AcctMode.OFFERING;
+		offer.constantsVerified = true;
 		offer.qortBalance = offer.qortAmount + 100_000_000L;
 		repository = mock(Repository.class, delegatesTo(real));
 		ATRepository ats = mock(ATRepository.class, delegatesTo(real.getATRepository()));

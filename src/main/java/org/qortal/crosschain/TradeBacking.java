@@ -14,9 +14,49 @@ import org.qortal.repository.Repository;
 import org.qortal.transaction.MessageTransaction;
 import org.qortal.transaction.Transaction.ValidationResult;
 
-/** Local buyer safety policy. Never changes AT execution or the stored mode. */
+/** Local trade safety policy. Never changes AT execution or the stored mode. */
 public final class TradeBacking {
 	private TradeBacking() {}
+
+	public static final int MIN_TIMEOUT_MINUTES = 60;
+	public static final int MAX_TIMEOUT_MINUTES = 1440;
+	public static final int MIN_REDEMPTION_BLOCKS = 10;
+
+	public static boolean validTimeout(int minutes) {
+		return minutes >= MIN_TIMEOUT_MINUTES && minutes <= MAX_TIMEOUT_MINUTES;
+	}
+
+	/** The existing HTLC implementation stores epoch seconds in a signed int. */
+	public static int newLockTime(Long nowMillis, int minutes) {
+		if (nowMillis == null || nowMillis <= 0 || !validTimeout(minutes))
+			return 0;
+		long deadline = nowMillis / 1000L + minutes * 60L;
+		return deadline <= Integer.MAX_VALUE ? (int) deadline : 0;
+	}
+
+	/** Do not hand out or broadcast funding that a seller would already refuse. */
+	public static boolean canFund(CrossChainTradeData offer, Integer lockSeconds, Long nowMillis) {
+		return lockSeconds != null && nowMillis != null && canLock(offer, nowMillis, lockSeconds, nowMillis);
+	}
+
+	/**
+	 * The AT receives roughly half the interval from the buyer's message to lock A.
+	 * Allow funding/confirmation to consume at most one quarter of the advertised
+	 * lifetime, leaving at least another quarter for the seller to collect.
+	 * Check both clocks before narrowing the wire value and again before submission.
+	 */
+	public static boolean canLock(CrossChainTradeData trade, long messageMillis, long lockSeconds, Long nowMillis) {
+		if (trade == null || !trade.constantsVerified || trade.mode != AcctMode.OFFERING
+				|| !validTimeout(trade.tradeTimeout) || nowMillis == null || nowMillis <= 0 || messageMillis <= 0
+				|| lockSeconds <= 0 || lockSeconds > Integer.MAX_VALUE)
+			return false;
+		long duration = trade.tradeTimeout * 60L;
+		long fromMessage = lockSeconds - messageMillis / 1000L;
+		long remaining = lockSeconds - nowMillis / 1000L;
+		long minimum = duration * 3 / 4;
+		return fromMessage >= minimum && fromMessage <= duration
+				&& remaining >= minimum && remaining <= duration;
+	}
 
 	// Allow a full execution round for locking and another for redemption.
 	// Recheck at redemption because intervening execution can consume more fees.
@@ -28,7 +68,8 @@ public final class TradeBacking {
 
 	public static boolean usable(ATData at, CrossChainTradeData trade, AcctMode required) {
 		return at != null && at.getAssetId() == Asset.QORT && !at.getIsFinished() && !at.getHadFatalError() && !at.getIsFrozen()
-				&& trade != null && trade.mode == required && trade.expectedForeignAmount > 0
+				&& trade != null && trade.constantsVerified && trade.mode == required && trade.expectedForeignAmount > 0
+				&& (required != AcctMode.OFFERING || validTimeout(trade.tradeTimeout))
 				&& at.getATAddress().equals(trade.qortalAtAddress)
 				&& (required == AcctMode.OFFERING || required == AcctMode.TRADING)
 				&& covers(trade.qortBalance, trade.qortAmount, required == AcctMode.OFFERING ? 2 : 1);
@@ -45,16 +86,18 @@ public final class TradeBacking {
 		return usable(at, current, AcctMode.OFFERING) && current.qortAmount == offer.qortAmount
 				&& current.expectedForeignAmount == offer.expectedForeignAmount
 				&& current.tradeTimeout == offer.tradeTimeout
+				&& java.util.Objects.equals(current.qortalCreatorTradeAddress, offer.qortalCreatorTradeAddress)
+				&& Arrays.equals(current.hashOfSecretB, offer.hashOfSecretB)
 				&& Arrays.equals(current.creatorForeignPKH, offer.creatorForeignPKH);
 	}
 
-	// At tip H, allow H+1 for inclusion, H+2 for execution and H+3 for one
-	// delayed block. Refund takes precedence at equality, so require H+4.
+	// Leave time for delayed inclusion, AT execution and a short reorganization.
+	// Refund takes precedence at equality. Recheck under the chain lock before import.
 	public static boolean hasRedemptionWindow(Repository repository, CrossChainTradeData trade) throws DataException {
 		if (trade == null || trade.tradeRefundHeight == null)
 			return false;
 		int tip = repository.getBlockRepository().getBlockchainHeight();
-		return tip > 0 && (long) trade.tradeRefundHeight - tip >= 4;
+		return tip > 0 && (long) trade.tradeRefundHeight - tip >= MIN_REDEMPTION_BLOCKS;
 	}
 
 	/** Called after discarding repository changes. Keep the final check and import on the same tip. */

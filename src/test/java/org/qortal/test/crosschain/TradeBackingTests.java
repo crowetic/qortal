@@ -27,6 +27,8 @@ public class TradeBackingTests extends Common {
 		offer.qortAmount = 111_00000000L;
 		offer.expectedForeignAmount = 4440000;
 		offer.mode = AcctMode.OFFERING;
+		offer.constantsVerified = true;
+		offer.tradeTimeout = 60;
 		offer.qortBalance = 112_00000000L;
 	}
 
@@ -77,6 +79,8 @@ public class TradeBackingTests extends Common {
 		CrossChainTradeData live = new CrossChainTradeData();
 		live.qortalAtAddress = "test";
 		live.mode = AcctMode.OFFERING;
+		live.constantsVerified = true;
+		live.tradeTimeout = offer.tradeTimeout;
 		live.expectedForeignAmount = offer.expectedForeignAmount;
 		live.qortAmount = offer.qortAmount;
 		live.qortBalance = 1_000_000;
@@ -87,5 +91,38 @@ public class TradeBackingTests extends Common {
 		assertTrue(TradeBacking.currentOffer(repo, acct, offer));
 		assertEquals(AcctTradeBot.ResponseResult.INVALID_OFFER,
 				TradeBotUtils.startResponseMultiple(repo, acct, List.of(offer, offer), null, null, null));
+	}
+
+	@Test
+	public void timeoutBoundsOnlyApplyToNewOffers() {
+		for (int minutes : new int[] { Integer.MIN_VALUE, 0, 59, 60, 1440, 1441, Integer.MAX_VALUE }) {
+			offer.tradeTimeout = minutes;
+			boolean allowed = minutes == 60 || minutes == 1440;
+			assertEquals(allowed, TradeBacking.usable(at, offer, AcctMode.OFFERING));
+			assertEquals(allowed, TradeBacking.newLockTime(1_800_000_000_000L, minutes) > 0);
+		}
+		offer.mode = AcctMode.TRADING;
+		assertTrue(TradeBacking.usable(at, offer, AcctMode.TRADING));
+		offer.constantsVerified = false;
+		assertFalse(TradeBacking.usable(at, offer, AcctMode.TRADING));
+		assertEquals(0, TradeBacking.newLockTime(null, 60));
+		assertEquals(0, TradeBacking.newLockTime(Integer.MAX_VALUE * 1000L, 60));
+	}
+
+	@Test
+	public void sellerChecksMessageTimeAndRemainingTimeIndependently() {
+		long now = 1_800_000_000_000L;
+		for (int minutes : new int[] {60, 1440}) {
+			offer.tradeTimeout = minutes;
+			long deadline = TradeBacking.newLockTime(now, minutes);
+			long quarter = minutes * 15_000L;
+			assertTrue(TradeBacking.canLock(offer, now, deadline, now));
+			assertTrue(TradeBacking.canLock(offer, now, deadline, now + quarter));
+			assertFalse(TradeBacking.canLock(offer, now, deadline, now + quarter + 1000));
+			assertFalse(TradeBacking.canLock(offer, now - 1000, deadline, now));
+			assertFalse(TradeBacking.canLock(offer, now, deadline + 1, now));
+			assertFalse(TradeBacking.canLock(offer, now, deadline + (1L << 32), now));
+			assertFalse(TradeBacking.canLock(offer, now, deadline, null));
+		}
 	}
 }
