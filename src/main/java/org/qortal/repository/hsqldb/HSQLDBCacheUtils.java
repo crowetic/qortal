@@ -933,7 +933,7 @@ public class HSQLDBCacheUtils {
                 String nameResult = resultSet.getString(1);
                 int serviceResult = resultSet.getInt(2);
                 String identifierResult = resultSet.getString(3);
-                Integer sizeResult = resultSet.getInt(4);
+                Long sizeResult = resultSet.getLong(4);
                 Integer status = resultSet.getInt(5);
                 Long created = resultSet.getLong(6);
                 Long updated = resultSet.getLong(7);

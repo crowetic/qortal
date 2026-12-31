@@ -44,7 +44,7 @@ public class OldestNamedResourceCacheTests extends Common {
                                         String identifier) throws Exception {
         ArbitraryResourceData resource = new ArbitraryResourceData(service, name, identifier);
         resource.created = 1L;
-        resource.size = 1;
+        resource.size = 1L;
         repository.getArbitraryRepository().save(resource);
         return resource;
     }

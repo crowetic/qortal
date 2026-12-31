@@ -18,7 +18,7 @@ public class ArbitraryResourceData {
 	public ArbitraryResourceStatus status;
 	public ArbitraryResourceMetadata metadata;
 
-	public Integer size;
+	public Long size;
 	public Long created;
 	public Long updated;
 

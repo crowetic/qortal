@@ -44,7 +44,7 @@ public final class MirroringManager {
 
     // File-list requests return before all chunks arrive. Share short-lived reservations across scanners.
     private static final long RESERVATION_TTL = TimeUnit.MINUTES.toNanos(15);
-    private record Reservation(int bytes, long expires, Object scanId) {}
+    private record Reservation(long bytes, long expires, Object scanId) {}
     private final Map<String, LinkedHashMap<String, Reservation>> reservations = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     private final Path file;
     private volatile Snapshot active;
@@ -89,8 +89,8 @@ public final class MirroringManager {
         };
     }
 
-    private synchronized Map<String, Integer> pending(String name) {
-        Map<String, Integer> pending = new HashMap<>();
+    private synchronized Map<String, Long> pending(String name) {
+        Map<String, Long> pending = new HashMap<>();
         var current = reservations.get(name);
         if (current != null) {
             long now = System.nanoTime();

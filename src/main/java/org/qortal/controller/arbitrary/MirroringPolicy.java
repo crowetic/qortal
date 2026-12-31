@@ -74,7 +74,7 @@ public record MirroringPolicy(Integer version, Long revision, Rule defaults,
         }
 
         /** A null reason means this policy imposes no further restriction. */
-        public String rejection(Service service, int size, String identifier, long published, long now) {
+        public String rejection(Service service, long size, String identifier, long published, long now) {
             if (Boolean.FALSE.equals(enabled))
                 return "mirroring paused";
             if (sizeUnderBytes != null && (size <= 0 || size >= sizeUnderBytes))

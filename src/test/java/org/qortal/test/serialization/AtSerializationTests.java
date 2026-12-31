@@ -1,11 +1,15 @@
 package org.qortal.test.serialization;
 
 import com.google.common.hash.HashCode;
+import com.google.common.primitives.Bytes;
 import com.google.common.primitives.Ints;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.qortal.account.PrivateKeyAccount;
+import org.qortal.block.BlockChain;
+import org.qortal.crypto.Crypto;
 import org.qortal.data.transaction.ATTransactionData;
 import org.qortal.data.transaction.TransactionData;
 import org.qortal.repository.DataException;
@@ -20,10 +24,14 @@ import org.qortal.transform.TransformationException;
 import org.qortal.transform.transaction.TransactionTransformer;
 import org.qortal.utils.Base58;
 
+import java.util.Arrays;
+import java.util.Map;
 import java.util.Random;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.fail;
 
 public class AtSerializationTests extends Common {
@@ -180,6 +188,149 @@ public class AtSerializationTests extends Common {
                 // Expected
             }
         }
+    }
+
+    /** Pre-v6 PAYMENT-type AT transactions must keep the legacy layout, with no type discriminator. */
+    @Test
+    public void testPaymentTypeAtSerializationPreV6() throws DataException, TransformationException, IllegalAccessException {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount signingAccount = Common.getTestAccount(repository, "alice");
+            ATTransactionData transactionData = (ATTransactionData) AtTestTransaction.paymentType(repository, signingAccount, true);
+            Transaction transaction = Transaction.fromData(repository, transactionData);
+            transaction.sign(signingAccount);
+
+            long previousV6Timestamp = setTransactionV6Timestamp(9999999999999L);
+            try {
+                assertEquals(5, Transaction.getVersionByTimestamp(transactionData.getTimestamp()));
+
+                final int legacyLength = Transformer.INT_LENGTH
+                        + Transformer.LONG_LENGTH
+                        + Transformer.SIGNATURE_LENGTH
+                        + Transformer.ADDRESS_LENGTH
+                        + Transformer.ADDRESS_LENGTH
+                        + Transformer.ASSET_ID_LENGTH
+                        + Transformer.AMOUNT_LENGTH
+                        + Transformer.AMOUNT_LENGTH
+                        + Transformer.SIGNATURE_LENGTH;
+
+                final int claimedLength = TransactionTransformer.getDataLength(transactionData);
+                assertEquals("Declared pre-v6 AT transaction length should use the legacy layout", legacyLength, claimedLength);
+
+                byte[] serializedTransaction = TransactionTransformer.toBytes(transactionData);
+                assertEquals("Serialized pre-v6 PAYMENT-type AT transaction length differs from declared length", claimedLength, serializedTransaction.length);
+
+                ATTransactionData deserializedTransactionData = (ATTransactionData) TransactionTransformer.fromBytes(serializedTransaction);
+                assertEquals("Deserialized pre-v6 PAYMENT-type AT transaction amount differs", transactionData.getAmount(), deserializedTransactionData.getAmount());
+                assertEquals("Deserialized pre-v6 PAYMENT-type AT transaction assetId differs", transactionData.getAssetId(), deserializedTransactionData.getAssetId());
+                assertNull("Deserialized pre-v6 PAYMENT-type AT transaction should not have a message", deserializedTransactionData.getMessage());
+
+                assertEquals("Reserialized pre-v6 PAYMENT-type AT transaction declared length differs", claimedLength, TransactionTransformer.getDataLength(deserializedTransactionData));
+                byte[] reserializedTransaction = TransactionTransformer.toBytes(deserializedTransactionData);
+                assertEquals("Reserialized pre-v6 PAYMENT-type AT transaction bytes differ", HashCode.fromBytes(serializedTransaction).toString(), HashCode.fromBytes(reserializedTransaction).toString());
+            } finally {
+                setTransactionV6Timestamp(previousV6Timestamp);
+            }
+        }
+    }
+
+    /** An unknown v6 type discriminator must be rejected, not silently parsed as PAYMENT-type. */
+    @Test
+    public void testMessageTypeAtSerializationRejectsUnknownType() throws DataException, TransformationException {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount signingAccount = Common.getTestAccount(repository, "alice");
+            ATTransactionData transactionData = (ATTransactionData) AtTestTransaction.messageType(repository, signingAccount, true);
+            Transaction transaction = Transaction.fromData(repository, transactionData);
+            transaction.sign(signingAccount);
+
+            assertEquals(6, Transaction.getVersionByTimestamp(transactionData.getTimestamp()));
+
+            byte[] serializedTransaction = TransactionTransformer.toBytes(transactionData);
+
+            int atTypeOffset = Transformer.INT_LENGTH
+                    + Transformer.LONG_LENGTH
+                    + Transformer.SIGNATURE_LENGTH
+                    + Transformer.ADDRESS_LENGTH
+                    + Transformer.ADDRESS_LENGTH;
+
+            for (int invalidType : new int[] { 2, -1 }) {
+                byte[] mutatedTransaction = serializedTransaction.clone();
+                System.arraycopy(Ints.toByteArray(invalidType), 0, mutatedTransaction, atTypeOffset, Transformer.INT_LENGTH);
+
+                try {
+                    TransactionTransformer.fromBytes(mutatedTransaction);
+                    fail("Expected unknown AT transaction type " + invalidType + " to be rejected");
+                } catch (TransformationException expected) {
+                    // Expected
+                }
+            }
+        }
+    }
+
+    /**
+     * The AT pseudo-signature is the digest of the serialized transaction, so it must be derivable
+     * from the serialized bytes and must survive a serialization round-trip unchanged.
+     */
+    @Test
+    public void testAtPseudoSignatureDerivableAndStable() throws DataException, TransformationException {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount signingAccount = Common.getTestAccount(repository, "alice");
+            ATTransactionData transactionData = (ATTransactionData) AtTestTransaction.paymentType(repository, signingAccount, true);
+            assertNull("Generated AT transaction data should start with no signature", transactionData.getSignature());
+
+            // Constructing the AtTransaction generates the pseudo-signature
+            new AtTransaction(repository, transactionData);
+            byte[] signature = transactionData.getSignature();
+            assertEquals("AT transaction should have a 64-byte signature", Transformer.SIGNATURE_LENGTH, signature.length);
+
+            byte[] serializedTransaction = TransactionTransformer.toBytes(transactionData);
+            byte[] expectedDigest = Crypto.digest(Arrays.copyOf(serializedTransaction, serializedTransaction.length - Transformer.SIGNATURE_LENGTH));
+            assertArrayEquals("AT pseudo-signature should be the duplicated digest of the signed data", Bytes.concat(expectedDigest, expectedDigest), signature);
+
+            // Round-trip through the wire format
+            ATTransactionData deserializedTransactionData = (ATTransactionData) TransactionTransformer.fromBytes(serializedTransaction);
+            assertArrayEquals("Deserialized AT transaction signature differs", signature, deserializedTransactionData.getSignature());
+
+            // Re-constructing from deserialized data must not alter the signature
+            new AtTransaction(repository, deserializedTransactionData);
+            assertArrayEquals("Re-constructed AT transaction signature differs", signature, deserializedTransactionData.getSignature());
+            byte[] reserializedTransaction = TransactionTransformer.toBytes(deserializedTransactionData);
+            assertEquals("Reserialized AT transaction bytes differ", HashCode.fromBytes(serializedTransaction).toString(), HashCode.fromBytes(reserializedTransaction).toString());
+        }
+    }
+
+    /** The v6 type discriminator changes the serialized bytes, so it changes the AT pseudo-signature. */
+    @Test
+    public void testVersion6DiscriminatorChangesPseudoSignature() throws DataException, TransformationException, IllegalAccessException {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount signingAccount = Common.getTestAccount(repository, "alice");
+            ATTransactionData transactionData = (ATTransactionData) AtTestTransaction.paymentType(repository, signingAccount, true);
+
+            // v6 (default test settings)
+            assertEquals(6, Transaction.getVersionByTimestamp(transactionData.getTimestamp()));
+            byte[] v6Bytes = TransactionTransformer.toBytes(transactionData);
+            byte[] v6Digest = Crypto.digest(v6Bytes);
+
+            long previousV6Timestamp = setTransactionV6Timestamp(9999999999999L);
+            try {
+                assertEquals(5, Transaction.getVersionByTimestamp(transactionData.getTimestamp()));
+                byte[] legacyBytes = TransactionTransformer.toBytes(transactionData);
+
+                assertEquals("Pre-v6 serialization should be shorter by the type discriminator", v6Bytes.length, legacyBytes.length + Transformer.INT_LENGTH);
+                assertFalse("Type discriminator must be included in the hashed bytes",
+                        HashCode.fromBytes(v6Digest).toString().equals(HashCode.fromBytes(Crypto.digest(legacyBytes)).toString()));
+            } finally {
+                setTransactionV6Timestamp(previousV6Timestamp);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static long setTransactionV6Timestamp(long timestamp) throws IllegalAccessException {
+        Map<String, Long> featureTriggers = (Map<String, Long>) FieldUtils.readField(BlockChain.getInstance(), "featureTriggers", true);
+        String featureTrigger = BlockChain.FeatureTrigger.transactionV6Timestamp.name();
+        long previousTimestamp = featureTriggers.get(featureTrigger);
+        featureTriggers.put(featureTrigger, timestamp);
+        return previousTimestamp;
     }
 
 }

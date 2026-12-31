@@ -225,7 +225,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				int version = resultSet.getInt(11);
 				int nonce = resultSet.getInt(12);
 				int serviceInt = resultSet.getInt(13);
-				int size = resultSet.getInt(14);
+				long size = resultSet.getLong(14);
 				boolean isDataRaw = resultSet.getBoolean(15); // NOT NULL, so no null to false
 				DataType dataType = isDataRaw ? DataType.RAW_DATA : DataType.DATA_HASH;
 				byte[] data = resultSet.getBytes(16);
@@ -394,7 +394,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 		int version = resultSet.getInt(11);
 		int nonce = resultSet.getInt(12);
 		int serviceInt = resultSet.getInt(13);
-		int size = resultSet.getInt(14);
+		long size = resultSet.getLong(14);
 		boolean isDataRaw = resultSet.getBoolean(15); // NOT NULL, so no null to false
 		DataType dataType = isDataRaw ? DataType.RAW_DATA : DataType.DATA_HASH;
 		byte[] data = resultSet.getBytes(16);
@@ -515,7 +515,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				int version = resultSet.getInt(11);
 				int nonce = resultSet.getInt(12);
 				int serviceInt = resultSet.getInt(13);
-				int size = resultSet.getInt(14);
+				long size = resultSet.getLong(14);
 				boolean isDataRaw = resultSet.getBoolean(15); // NOT NULL, so no null to false
 				DataType dataType = isDataRaw ? DataType.RAW_DATA : DataType.DATA_HASH;
 				byte[] data = resultSet.getBytes(16);
@@ -613,7 +613,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 			int version = resultSet.getInt(11);
 			int nonce = resultSet.getInt(12);
 			int serviceInt = resultSet.getInt(13);
-			int size = resultSet.getInt(14);
+			long size = resultSet.getLong(14);
 			boolean isDataRaw = resultSet.getBoolean(15); // NOT NULL, so no null to false
 			DataType dataType = isDataRaw ? DataType.RAW_DATA : DataType.DATA_HASH;
 			byte[] data = resultSet.getBytes(16);
@@ -674,7 +674,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 			int version = resultSet.getInt(11);
 			int nonce = resultSet.getInt(12);
 			int serviceInt = resultSet.getInt(13);
-			int size = resultSet.getInt(14);
+			long size = resultSet.getLong(14);
 			boolean isDataRaw = resultSet.getBoolean(15); // NOT NULL, so no null to false
 			DataType dataType = isDataRaw ? DataType.RAW_DATA : DataType.DATA_HASH;
 			byte[] data = resultSet.getBytes(16);
@@ -803,7 +803,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				int version = resultSet.getInt(11);
 				int nonce = resultSet.getInt(12);
 				int serviceInt = resultSet.getInt(13);
-				int size = resultSet.getInt(14);
+				long size = resultSet.getLong(14);
 				boolean isDataRaw = resultSet.getBoolean(15); // NOT NULL, so no null to false
 				DataType dataType = isDataRaw ? DataType.RAW_DATA : DataType.DATA_HASH;
 				byte[] data = resultSet.getBytes(16);
@@ -948,7 +948,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 			String nameResult = resultSet.getString(1);
 			Service serviceResult = Service.valueOf(resultSet.getInt(2));
 			String identifierResult = resultSet.getString(3);
-			Integer sizeResult = resultSet.getInt(4);
+			Long sizeResult = resultSet.getLong(4);
 			Integer status = resultSet.getInt(5);
 			Long created = resultSet.getLong(6);
 			Long updated = resultSet.getLong(7);
@@ -1078,7 +1078,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				String nameResult = resultSet.getString(1);
 				Service serviceResult = Service.valueOf(resultSet.getInt(2));
 				String identifierResult = resultSet.getString(3);
-				Integer sizeResult = resultSet.getInt(4);
+				Long sizeResult = resultSet.getLong(4);
 				Integer status = resultSet.getInt(5);
 				Long created = resultSet.getLong(6);
 				Long updated = resultSet.getLong(7);
@@ -1227,7 +1227,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				String nameResult = resultSet.getString(1);
 				Service serviceResult = Service.valueOf(resultSet.getInt(2));
 				String identifierResult = resultSet.getString(3);
-				Integer sizeResult = resultSet.getInt(4);
+				Long sizeResult = resultSet.getLong(4);
 				Integer status = resultSet.getInt(5);
 				Long created = resultSet.getLong(6);
 				Long updated = resultSet.getLong(7);
@@ -1562,7 +1562,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				String nameResult = resultSet.getString(1);
 				Service serviceResult = Service.valueOf(resultSet.getInt(2));
 				String identifierResult = resultSet.getString(3);
-				Integer sizeResult = resultSet.getInt(4);
+				Long sizeResult = resultSet.getLong(4);
 				Integer status = resultSet.getInt(5);
 				Long created = resultSet.getLong(6);
 				Long updated = resultSet.getLong(7);
@@ -1713,7 +1713,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				String nameResult = resultSet.getString(1);
 				Service serviceResult = Service.valueOf(resultSet.getInt(2));
 				String identifierResult = resultSet.getString(3);
-				Integer sizeResult = resultSet.getInt(4);
+				Long sizeResult = resultSet.getLong(4);
 				Integer status = resultSet.getInt(5);
 				Long created = resultSet.getLong(6);
 				Long updated = resultSet.getLong(7);

@@ -37,7 +37,7 @@ public class ArbitraryResourceCacheRefreshTests {
 
         ArbitraryResourceData updated = resource(1, "Title", "Description");
         updated.setStatus(Status.READY);
-        updated.size = 123;
+        updated.size = 123L;
         updated.created = 2L;
         updated.updated = 3L;
         updated.latestSignature = new byte[]{1, 2, 3};

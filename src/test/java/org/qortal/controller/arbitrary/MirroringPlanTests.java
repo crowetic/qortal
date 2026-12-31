@@ -61,7 +61,7 @@ class MirroringPlanTests {
         var old = tx(2, 50, "site", Method.PUT);
         var current = tx(3, 100, "local", Method.PUT);
         var plan = new MirroringPlan(List.of(patch, old, current), manager().effective("alice"),
-                Map.of(Base58.encode(current.getSignature()), 100), t -> t == current, t -> true, 100);
+                Map.of(Base58.encode(current.getSignature()), 100L), t -> t == current, t -> true, 100);
         assertEquals(1, plan.summary.localResources());
         assertEquals(0, plan.summary.pendingBytes());
         assertEquals(0, plan.summary.selectedResources());
@@ -85,7 +85,7 @@ class MirroringPlanTests {
         assertTrue(manager.stale("alice", a));
         assertFalse(manager.reserve(small, a));
         var next = new MirroringPlan(List.of(other), manager.effective("alice"),
-                Map.of(Base58.encode(first.getSignature()), 80), t -> false, t -> true, 100);
+                Map.of(Base58.encode(first.getSignature()), 80L), t -> false, t -> true, 100);
         assertEquals(80, next.summary.pendingBytes());
         assertEquals(0, next.summary.additionalBytes());
     }

@@ -130,4 +130,17 @@ public class ArbitraryEncryptionTests extends Common {
         }
     }
 
+    @Test
+    public void testEncryptionSizeArithmeticAboveTwoGiB() {
+        // The old int arithmetic wrapped to a negative size above 2 GiB. These sizes are checked without
+        // allocating any file.
+        assertEquals(2_147_483_680L, AES.getEncryptedFileSize(2_147_483_648L));
+        assertEquals(3_000_000_032L, AES.getEncryptedFileSize(3_000_000_000L));
+        assertEquals(5_000_000_032L, AES.getEncryptedFileSize(5_000_000_000L));
+        assertEquals(8_589_934_624L, AES.getEncryptedFileSize(8_589_934_592L));
+        assertEquals(32L, AES.getEncryptedFileSize(1L));
+        assertEquals(48L, AES.getEncryptedFileSize(16L));
+        assertEquals(272L, AES.getEncryptedFileSize(255L));
+    }
+
 }
