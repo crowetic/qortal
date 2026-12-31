@@ -38,6 +38,21 @@ public interface TransactionRepository {
 
 	public void deleteParticipants(TransactionData transactionData) throws DataException;
 
+	// Last references
+
+	/**
+	 * Returns last reference that the transaction's creator had before this transaction's block, if it differs from the transaction's reference.
+	 *
+	 * @param signature
+	 * @return last reference, empty array if creator had none, or null if nothing was saved
+	 * @throws DataException
+	 */
+	public byte[] getPreviousReference(byte[] signature) throws DataException;
+
+	public void savePreviousReference(byte[] signature, byte[] previousReference) throws DataException;
+
+	public void deletePreviousReference(byte[] signature) throws DataException;
+
 	// Searching transactions
 
 	/**

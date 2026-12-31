@@ -15,6 +15,7 @@ import org.qortal.repository.RepositoryManager;
 import org.qortal.test.common.AssetUtils;
 import org.qortal.test.common.BlockUtils;
 import org.qortal.test.common.Common;
+import org.qortal.test.common.TransactionUtils;
 import org.qortal.test.common.transaction.TestTransaction;
 import org.qortal.transaction.MultiPaymentTransaction;
 import org.qortal.utils.Amounts;
@@ -70,6 +71,26 @@ public class MultiPaymentValidationTests extends Common {
 
 	private MultiPaymentTransaction pay(long first, long second) {
 		return transaction(List.of(new PaymentData(bob, Asset.QORT, first), new PaymentData(chloe, Asset.QORT, second)));
+	}
+
+	@Test
+	public void repeatedRecipientSurvivesMintOrphanAndRemint() throws Exception {
+		triggers.put(TRIGGER, nextHeight);
+		PrivateKeyAccount recipient = Common.generateRandomSeedAccount(repository);
+		PrivateKeyAccount other = Common.generateRandomSeedAccount(repository);
+		PaymentData payment = new PaymentData(recipient.getAddress(), Asset.QORT, Amounts.MULTIPLIER);
+		MultiPaymentTransactionData data = new MultiPaymentTransactionData(base,
+				List.of(payment, new PaymentData(other.getAddress(), Asset.QORT, 3 * Amounts.MULTIPLIER), payment));
+		TransactionUtils.signAndMint(repository, data, sender);
+		for (int round = 0; round < 2; round++) {
+			if (round > 0)
+				BlockUtils.mintBlock(repository);
+			assertEquals(2 * Amounts.MULTIPLIER, recipient.getConfirmedBalance(Asset.QORT));
+			assertEquals(3 * Amounts.MULTIPLIER, other.getConfirmedBalance(Asset.QORT));
+			BlockUtils.orphanLastBlock(repository);
+			assertEquals(0, recipient.getConfirmedBalance(Asset.QORT));
+			assertEquals(0, other.getConfirmedBalance(Asset.QORT));
+		}
 	}
 
 	@Test

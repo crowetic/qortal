@@ -37,6 +37,13 @@ public class Payment {
 		return activation != Long.MAX_VALUE && this.repository.getBlockRepository().getBlockchainHeight() + 1L >= activation;
 	}
 
+	/** Preserve historical amount-plus-fee behavior until the payment totals activation. */
+	public boolean canCoverAmountAndFee(long balance, long amount, long fee) throws DataException {
+		if (amount > 0 && fee > Long.MAX_VALUE - amount && isPaymentValidationFixActive())
+			return false;
+		return balance >= amount + fee;
+	}
+
 	// isValid
 
 	/** Are payments valid? */

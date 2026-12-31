@@ -14,6 +14,7 @@ import org.qortal.data.asset.AssetData;
 import org.qortal.data.at.ATData;
 import org.qortal.data.transaction.DeployAtTransactionData;
 import org.qortal.data.transaction.TransactionData;
+import org.qortal.payment.Payment;
 import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
 import org.qortal.transform.TransformationException;
@@ -162,9 +163,7 @@ public class DeployAtTransaction extends Transaction {
 		// Check creator has enough funds
 		if (assetId == Asset.QORT) {
 			// Simple case: amount and fee both in QORT
-			long minimumBalance = this.deployAtTransactionData.getFee() + this.deployAtTransactionData.getAmount();
-
-			if (creator.getConfirmedBalance(Asset.QORT) < minimumBalance)
+			if (!new Payment(this.repository).canCoverAmountAndFee(creator.getConfirmedBalance(Asset.QORT), this.deployAtTransactionData.getAmount(), this.deployAtTransactionData.getFee()))
 				return ValidationResult.NO_BALANCE;
 		} else {
 			if (creator.getConfirmedBalance(Asset.QORT) < this.deployAtTransactionData.getFee())
@@ -229,9 +228,7 @@ public class DeployAtTransaction extends Transaction {
 		// Check creator has enough funds
 		if (assetId == Asset.QORT) {
 			// Simple case: amount and fee both in QORT
-			long minimumBalance = this.deployAtTransactionData.getFee() + this.deployAtTransactionData.getAmount();
-
-			if (creator.getConfirmedBalance(Asset.QORT) < minimumBalance)
+			if (!new Payment(this.repository).canCoverAmountAndFee(creator.getConfirmedBalance(Asset.QORT), this.deployAtTransactionData.getAmount(), this.deployAtTransactionData.getFee()))
 				return ValidationResult.NO_BALANCE;
 		} else {
 			if (creator.getConfirmedBalance(Asset.QORT) < this.deployAtTransactionData.getFee())

@@ -10,6 +10,7 @@ import org.qortal.data.naming.NameData;
 import org.qortal.data.transaction.BuyNameTransactionData;
 import org.qortal.data.transaction.TransactionData;
 import org.qortal.naming.Name;
+import org.qortal.payment.Payment;
 import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
 import org.qortal.utils.Unicode;
@@ -102,7 +103,7 @@ public class BuyNameTransaction extends Transaction {
 			return ValidationResult.INVALID_AMOUNT;
 
 		// Check buyer has enough funds
-		if (buyer.getConfirmedBalance(Asset.QORT) < this.buyNameTransactionData.getFee() + this.buyNameTransactionData.getAmount())
+		if (!new Payment(this.repository).canCoverAmountAndFee(buyer.getConfirmedBalance(Asset.QORT), this.buyNameTransactionData.getAmount(), this.buyNameTransactionData.getFee()))
 			return ValidationResult.NO_BALANCE;
 
 		return ValidationResult.OK;

@@ -316,7 +316,7 @@ public class HSQLDBTransactionRepository implements TransactionRepository {
 	 * @throws DataException
 	 */
 	protected List<PaymentData> getPaymentsFromSignature(byte[] signature) throws DataException {
-		String sql = "SELECT recipient, amount, asset_id FROM SharedTransactionPayments WHERE signature = ?";
+		String sql = "SELECT recipient, amount, asset_id FROM SharedTransactionPayments WHERE signature = ? ORDER BY payment_index";
 
 		List<PaymentData> payments = new ArrayList<>();
 
@@ -340,17 +340,19 @@ public class HSQLDBTransactionRepository implements TransactionRepository {
 	}
 
 	protected void savePayments(byte[] signature, List<PaymentData> payments) throws DataException {
-		for (PaymentData paymentData : payments) {
-			HSQLDBSaver saver = new HSQLDBSaver("SharedTransactionPayments");
-
-			saver.bind("signature", signature).bind("recipient", paymentData.getRecipient())
-				.bind("amount", paymentData.getAmount()).bind("asset_id", paymentData.getAssetId());
-
-			try {
+		try {
+			// Replace the complete list in the caller's transaction, including when it shrinks.
+			this.repository.delete("SharedTransactionPayments", "signature = ?", signature);
+			int index = 0;
+			for (PaymentData payment : payments) {
+				HSQLDBSaver saver = new HSQLDBSaver("SharedTransactionPayments");
+				saver.bind("signature", signature).bind("payment_index", index++)
+						.bind("recipient", payment.getRecipient()).bind("amount", payment.getAmount())
+						.bind("asset_id", payment.getAssetId());
 				saver.execute(this.repository);
-			} catch (SQLException e) {
-				throw new DataException("Unable to save payment into repository", e);
 			}
+		} catch (SQLException e) {
+			throw new DataException("Unable to save payments into repository", e);
 		}
 	}
 
@@ -431,6 +433,45 @@ public class HSQLDBTransactionRepository implements TransactionRepository {
 			this.repository.delete("TransactionParticipants", "signature = ?", transactionData.getSignature());
 		} catch (SQLException e) {
 			throw new DataException("Unable to delete transaction participants from repository", e);
+		}
+	}
+
+	// Last references
+
+	@Override
+	public byte[] getPreviousReference(byte[] signature) throws DataException {
+		String sql = "SELECT previous_reference FROM PreviousReferences WHERE signature = ?";
+
+		try (ResultSet resultSet = this.repository.checkedExecute(sql, signature)) {
+			if (resultSet == null)
+				return null;
+
+			byte[] previousReference = resultSet.getBytes(1);
+			return previousReference != null ? previousReference : new byte[0];
+		} catch (SQLException e) {
+			throw new DataException("Unable to fetch previous reference from repository", e);
+		}
+	}
+
+	@Override
+	public void savePreviousReference(byte[] signature, byte[] previousReference) throws DataException {
+		HSQLDBSaver saver = new HSQLDBSaver("PreviousReferences");
+
+		saver.bind("signature", signature).bind("previous_reference", previousReference);
+
+		try {
+			saver.execute(this.repository);
+		} catch (SQLException e) {
+			throw new DataException("Unable to save previous reference into repository", e);
+		}
+	}
+
+	@Override
+	public void deletePreviousReference(byte[] signature) throws DataException {
+		try {
+			this.repository.delete("PreviousReferences", "signature = ?", signature);
+		} catch (SQLException e) {
+			throw new DataException("Unable to delete previous reference from repository", e);
 		}
 	}
 

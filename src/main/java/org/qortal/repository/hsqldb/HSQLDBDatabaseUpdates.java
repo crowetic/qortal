@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
@@ -40,6 +41,8 @@ public class HSQLDBDatabaseUpdates {
 		// the actual table even when the numeric migration has already been passed.
 		ensureTradeBotFundingColumns(connection);
 		ensureTradeBotRecoveryColumns(connection);
+		// Group builds also used migration 55. Check the actual service column on upgrade.
+		widenArbitraryServiceColumn(connection);
 
 		String text = String.format("Starting Qortal Core v%s...", Controller.getInstance().getVersionStringWithoutPrefix());
 		SplashFrame.getInstance().updateStatus(text);
@@ -112,6 +115,76 @@ public class HSQLDBDatabaseUpdates {
 		try (Statement stmt = connection.createStatement()) {
 			if (!hasTxid) stmt.execute("ALTER TABLE TradeBotStates ADD funding_txid VARCHAR(64) DEFAULT NULL");
 			stmt.execute("CREATE TABLE IF NOT EXISTS TradeBotStateDeletions (trade_private_key VARBINARY(32) PRIMARY KEY)");
+		}
+		connection.commit();
+	}
+
+	/** Legacy rows preserve the one known payment. Missing history cannot be inferred here. */
+	private static void orderSharedPayments(Connection connection) throws SQLException {
+		Set<String> columns = new HashSet<>();
+		try (ResultSet rows = connection.getMetaData().getColumns(null, "PUBLIC", "SHAREDTRANSACTIONPAYMENTS", null)) {
+			while (rows.next())
+				columns.add(rows.getString("COLUMN_NAME"));
+		}
+		if (columns.isEmpty())
+			return;
+
+		Set<String> key = new HashSet<>();
+		try (ResultSet rows = connection.getMetaData().getPrimaryKeys(null, "PUBLIC", "SHAREDTRANSACTIONPAYMENTS")) {
+			while (rows.next())
+				key.add(rows.getString("COLUMN_NAME"));
+		}
+		if (key.equals(Set.of("SIGNATURE", "PAYMENT_INDEX")))
+			return;
+		if (!key.isEmpty() && !key.equals(Set.of("SIGNATURE")))
+			throw new SQLException("Unexpected SharedTransactionPayments primary key");
+
+		// HSQLDB commits DDL separately. Resume safely after either intermediate step.
+		try (Statement stmt = connection.createStatement()) {
+			if (!columns.contains("PAYMENT_INDEX"))
+				stmt.execute("ALTER TABLE SharedTransactionPayments ADD COLUMN payment_index INTEGER DEFAULT 0 NOT NULL");
+			if (!key.isEmpty())
+				stmt.execute("ALTER TABLE SharedTransactionPayments DROP PRIMARY KEY");
+			stmt.execute("ALTER TABLE SharedTransactionPayments ADD PRIMARY KEY (signature, payment_index)");
+		}
+	}
+
+	/** Service numbers have 32 bits in a transaction, but only 16 fitted into this column. */
+	private static void widenArbitraryServiceColumn(Connection connection) throws SQLException {
+		boolean isSmall;
+		try (ResultSet columns = connection.getMetaData().getColumns(null, "PUBLIC", "ARBITRARYTRANSACTIONS", "SERVICE")) {
+			isSmall = columns.next() && columns.getInt("DATA_TYPE") == Types.SMALLINT;
+		}
+
+		if (isSmall) {
+			LOGGER.info("Changing type of ArbitraryTransactions.service - please wait...");
+			try (Statement stmt = connection.createStatement()) {
+				stmt.execute("ALTER TABLE ArbitraryTransactions ALTER COLUMN service SET DATA TYPE INTEGER");
+			}
+		}
+		connection.commit();
+	}
+
+	private static void addPreviousReferences(Connection connection) throws SQLException {
+		boolean hasAccounts;
+		try (ResultSet tables = connection.getMetaData().getTables(null, "PUBLIC", "ACCOUNTS", null)) {
+			hasAccounts = tables.next();
+		}
+
+		try (Statement stmt = connection.createStatement()) {
+			// Last reference of a transaction's creator before the transaction's block, if it differs from the transaction's reference
+			stmt.execute("CREATE TABLE IF NOT EXISTS PreviousReferences (signature VARBINARY(64), previous_reference VARBINARY(64), "
+					+ "PRIMARY KEY (signature))");
+			stmt.execute("SET TABLE PreviousReferences NEW SPACE");
+
+			// A last reference is always the signature of a confirmed transaction. Remove other ones that were left
+			// with accounts that have no confirmed transactions any more.
+			if (hasAccounts) {
+				LOGGER.info("Checking last references of accounts - this can take a while...");
+				stmt.execute("UPDATE Accounts SET reference = NULL WHERE reference IS NOT NULL "
+						+ "AND NOT EXISTS (SELECT 1 FROM Transactions WHERE Transactions.signature = Accounts.reference AND block_height IS NOT NULL) "
+						+ "AND NOT EXISTS (SELECT 1 FROM TransactionParticipants WHERE participant = Accounts.account)");
+			}
 		}
 		connection.commit();
 	}
@@ -1132,6 +1205,18 @@ public class HSQLDBDatabaseUpdates {
 				case 54:
 					// Bind settlement to one outpoint and preserve definitive deletions across startup imports.
 					ensureTradeBotRecoveryColumns(connection);
+					break;
+
+				case 55:
+					widenArbitraryServiceColumn(connection);
+					break;
+
+				case 56:
+					addPreviousReferences(connection);
+					break;
+
+				case 57:
+					orderSharedPayments(connection);
 					break;
 
 				default:

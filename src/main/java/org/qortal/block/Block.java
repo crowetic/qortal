@@ -1872,6 +1872,15 @@ public class Block {
 			if (transactionData.getApprovalStatus() == ApprovalStatus.NOT_REQUIRED)
 				transaction.process();
 
+			// Transaction's reference can be any value, so save creator's last reference (from before this block) if we need it for orphaning
+			if (transactionData.getType() != TransactionType.AT && this.blockData.getHeight() > 1) {
+				byte[] previousReference = new PublicKeyAccount(this.repository, transactionData.getCreatorPublicKey()).getLastReference();
+				if (!Arrays.equals(previousReference, transactionData.getReference()))
+					this.repository.getTransactionRepository().savePreviousReference(transactionData.getSignature(), previousReference);
+				else
+					this.repository.getTransactionRepository().deletePreviousReference(transactionData.getSignature());
+			}
+
 			// Regardless of group-approval, update relevant info for creator (e.g. lastReference)
 			transaction.processReferencesAndFees();
 		}
@@ -2058,6 +2067,14 @@ public class Block {
 
 			// Regardless of group-approval, update relevant info for creator (e.g. lastReference)
 			transaction.orphanReferencesAndFees();
+
+			// Restore creator's last reference if it wasn't the transaction's reference
+			byte[] previousReference = transactionRepository.getPreviousReference(transactionData.getSignature());
+			if (previousReference != null) {
+				Account creator = new PublicKeyAccount(this.repository, transactionData.getCreatorPublicKey());
+				creator.setLastReference(previousReference.length != 0 ? previousReference : null);
+				transactionRepository.deletePreviousReference(transactionData.getSignature());
+			}
 
 			// Unlink transaction from this block
 			BlockTransactionData blockTransactionData = new BlockTransactionData(this.getSignature(), sequence,
