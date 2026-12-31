@@ -13,7 +13,9 @@ import org.qortal.api.ApiError;
 import org.qortal.api.ApiErrors;
 import org.qortal.api.ApiExceptionFactory;
 import org.qortal.crypto.Crypto;
+import org.qortal.block.BlockChain;
 import org.qortal.settings.Settings;
+import org.qortal.transaction.Transaction;
 import org.qortal.transaction.Transaction.TransactionType;
 import org.qortal.transform.Transformer;
 import org.qortal.transform.transaction.TransactionTransformer;
@@ -298,10 +300,48 @@ public class UtilsResource {
 	}
 
 	@GET
+	@Path("/transactionv6timestamp")
+	@Operation(
+		summary = "Returns timestamp when transaction version 6 activates, as milliseconds from unix epoch",
+		responses = {
+			@ApiResponse(
+				content = @Content(
+					mediaType = MediaType.TEXT_PLAIN,
+					schema = @Schema(
+						type = "number"
+					)
+				)
+			)
+		}
+	)
+	public long getTransactionV6Timestamp() {
+		return BlockChain.getInstance().getTransactionV6Timestamp();
+	}
+
+	@GET
+	@Path("/transactionversion/{timestamp}")
+	@Operation(
+		summary = "Returns the transaction version that applies at the given timestamp in milliseconds from unix epoch",
+		responses = {
+			@ApiResponse(
+				content = @Content(
+					mediaType = MediaType.TEXT_PLAIN,
+					schema = @Schema(
+						type = "integer"
+					)
+				)
+			)
+		}
+	)
+	public int getTransactionVersion(@PathParam("timestamp") long timestamp) {
+		return Transaction.getVersionByTimestamp(timestamp);
+	}
+
+	@GET
 	@Path("/layout/{txtype}")
 	@Operation(
 		summary = "Returns raw transaction layout based on transaction type",
-		description = "Components are returned in sequential order used to build transaction. Components marked with * are part of a repeatable group. For example, multiple payments within a MULTI-PAYMENT transaction.",
+		description = "Components are returned in sequential order used to build transaction. Components marked with * are part of a repeatable group. For example, multiple payments within a MULTI-PAYMENT transaction. An optional timestamp selects the layout for the transaction version active at that timestamp; without it the layout for the current time is returned.",
 		responses = {
 			@ApiResponse(
 				content = @Content(
@@ -311,8 +351,11 @@ public class UtilsResource {
 			)
 		}
 	)
-	public List<Transformation> getLayout(@PathParam("txtype") TransactionType txType) {
-		return TransactionTransformer.getLayoutByTxType(txType);
+	public List<Transformation> getLayout(@PathParam("txtype") TransactionType txType,
+			@QueryParam("timestamp") Long timestamp) {
+		long effectiveTimestamp = timestamp != null ? timestamp : System.currentTimeMillis();
+		int version = Transaction.getVersionByTimestamp(effectiveTimestamp);
+		return TransactionTransformer.getLayoutByTxType(txType, version);
 	}
 
 }

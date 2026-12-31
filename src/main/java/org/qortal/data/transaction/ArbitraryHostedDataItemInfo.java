@@ -19,7 +19,7 @@ public class ArbitraryHostedDataItemInfo {
 	private byte[] signature;
 	private String creatorAddress;
 	private Service service;
-	private int size;
+	private long size;
 	private String name;
 
 	// Constructors
@@ -86,7 +86,7 @@ public class ArbitraryHostedDataItemInfo {
 		return service;
 	}
 
-	public int getSize() {
+	public long getSize() {
 		return size;
 	}
 

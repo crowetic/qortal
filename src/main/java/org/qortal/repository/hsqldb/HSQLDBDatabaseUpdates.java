@@ -45,6 +45,12 @@ public class HSQLDBDatabaseUpdates {
 		HSQLDBATStoreMigration.validateActiveStore(connection);
 		restoreCheckpointRuntimeMode(connection);
 
+		// Migration numbers are shared between branches, so a node may have passed
+		// the number this widening used to occupy without ever widening the columns.
+		// Check and widen the actual columns on every start instead.
+		widenArbitrarySizeColumn(connection, "ArbitraryTransactions");
+		widenArbitrarySizeColumn(connection, "ArbitraryResourcesCache");
+
 		String text = String.format("Starting Qortal Core v%s...", Controller.getInstance().getVersionStringWithoutPrefix());
 		SplashFrame.getInstance().updateStatus(text);
 
@@ -146,6 +152,35 @@ public class HSQLDBDatabaseUpdates {
 		try (Statement stmt = connection.createStatement()) {
 			if (!hasTxid) stmt.execute("ALTER TABLE TradeBotStates ADD funding_txid VARCHAR(64) DEFAULT NULL");
 			stmt.execute("CREATE TABLE IF NOT EXISTS TradeBotStateDeletions (trade_private_key VARBINARY(32) PRIMARY KEY)");
+		}
+		connection.commit();
+	}
+
+	/**
+	 * Widen a table's arbitrary data size column from INT to BIGINT if the column exists and is not already widened.
+	 * Synthetic test schemas can omit either arbitrary table or column, and a partially applied migration must be
+	 * safe to re-run.
+	 */
+	private static void widenArbitrarySizeColumn(Connection connection, String tableName) throws SQLException {
+		String columnType = null;
+		try (ResultSet columns = connection.getMetaData().getColumns(null, "PUBLIC", tableName.toUpperCase(), "SIZE")) {
+			if (columns.next())
+				columnType = columns.getString("TYPE_NAME");
+		}
+
+		if (columnType == null) {
+			LOGGER.debug("Skipping arbitrary size migration: {}.size does not exist", tableName);
+			return;
+		}
+
+		if ("BIGINT".equalsIgnoreCase(columnType)) {
+			LOGGER.debug("{}.size is already BIGINT; skipping", tableName);
+			return;
+		}
+
+		LOGGER.info("Widening {}.size to BIGINT - this can take a few minutes...", tableName);
+		try (Statement stmt = connection.createStatement()) {
+			stmt.execute("ALTER TABLE " + tableName + " ALTER COLUMN size SET DATA TYPE BIGINT");
 		}
 		connection.commit();
 	}

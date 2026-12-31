@@ -99,6 +99,37 @@ def to_base58(hex_str, port):
     r.raise_for_status()
     return r.text
 
+def get_transaction_version(timestamp, port):
+    r = API.get(f"http://localhost:{port}/utils/transactionversion/{timestamp}", timeout=REQUEST_TIMEOUT)
+    r.raise_for_status()
+    return int(r.text.strip())
+
+def build_raw_tx_hex(tx_timestamp, reference_hex, pubkey_hex, data_hex, tx_version):
+    data_length = int(len(data_hex) // 2)
+    size_field = f"{data_length:016x}" if tx_version >= 6 else f"{data_length:08x}"
+    raw_tx_parts = [
+        "0000000a",                                  # type 10 ARBITRARY
+        f"{tx_timestamp:016x}",                      # transaction timestamp
+        "00000001",                                  # dev group ID
+        reference_hex,                               # reference
+        pubkey_hex,                                  # pubkey
+        "00000000",                                  # nonce
+        "00000000",                                  # name length
+        "00000000",                                  # identifier length
+        "00000000",                                  # method (PUT)
+        "00000000",                                  # secret length
+        "00000000",                                  # compression
+        "00000000",                                  # number of payments
+        "00000001",                                  # service ID
+        "01",                                        # data type (RAW_DATA)
+        f"{data_length:08x}",                        # data length
+        data_hex,                                    # payload
+        size_field,                                  # raw data size: 4 bytes in v5, 8 bytes in v6+
+        "00000000",                                  # metadata hash length
+        f"{int(0.01 * 1e8):016x}"                     # fee
+    ]
+    return "".join(raw_tx_parts)
+
 def sign_transaction(privkey, tx_base58, port):
     payload = json.dumps({"privateKey": privkey, "transactionBytes": tx_base58})
     headers = {"Content-Type": "application/json"}
@@ -189,28 +220,9 @@ def main():
     if len(data_hex) != 120:
         sys.exit("Data hex length invalid!")
 
-    raw_tx_parts = [
-    	"0000000a",                                  # type 10 ARBITRARY
-   	 f"{int(time.time() * 1000):016x}",           # current timestamp
-    	"00000001",                                  # dev group ID
-    	reference_hex,                               # reference
-    	pubkey_hex,                                  # pubkey
-    	"00000000",                                  # nonce
-    	"00000000",                                  # name length
-    	"00000000",                                  # identifier length
-    	"00000000",                                  # method (PUT)
-    	"00000000",                                  # secret length
-        "00000000",                                  # compression
-        "00000000",                                  # number of payments
-        "00000001",                                  # service ID
-        "01",                                        # data type (RAW_DATA)
-        f"{int(len(data_hex)//2):08x}",              # data length
-        data_hex,                                    # payload
-        f"{int(len(data_hex)//2):08x}",              # repeated data length
-        "00000000",                                  # metadata hash length
-        f"{int(0.01 * 1e8):016x}"                     # fee
-    ]
-    tx_hex = "".join(raw_tx_parts)
+    tx_timestamp = int(time.time() * 1000)
+    tx_version = get_transaction_version(tx_timestamp, args.port)
+    tx_hex = build_raw_tx_hex(tx_timestamp, reference_hex, pubkey_hex, data_hex, tx_version)
 
 
     tx_base58 = to_base58(tx_hex, args.port)

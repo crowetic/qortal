@@ -78,7 +78,7 @@ public class ArbitrarySearchPaginationTests {
             ArbitraryResourceData row = new ArbitraryResourceData(Service.DOCUMENT, "Name" + i % 8, "id" + i);
             row.created = (long) (i % 50);
             row.updated = (long) i + 1000;
-            row.size = i;
+            row.size = (long) i;
             row.latestSignature = new byte[]{(byte) i, (byte) (i >> 8)};
             row.metadata = new ArbitraryResourceMetadata();
             row.metadata.setTitle("Title " + i);

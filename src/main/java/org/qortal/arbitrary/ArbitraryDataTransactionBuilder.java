@@ -197,8 +197,8 @@ public class ArbitraryDataTransactionBuilder {
 
             final BaseTransactionData baseTransactionData = new BaseTransactionData(now, Group.NO_GROUP,
                     lastReference, creatorPublicKey, fee, null);
-            final int size = (int) arbitraryDataFile.size();
-            final int version = 5;
+            final long size = arbitraryDataFile.size();
+            final int version = transactionVersion;
             final int nonce = 0;
             byte[] secret = arbitraryDataFile.getSecret();
 

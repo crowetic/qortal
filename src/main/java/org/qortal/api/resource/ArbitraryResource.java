@@ -2374,7 +2374,7 @@ public String finalizeUpload(
 				} else {
 					// For raw binary output, set the content type and length
 					response.setContentType(mimeType != null ? mimeType : "application/octet-stream");
-					response.setContentLength((int) contentLength);
+					response.setContentLengthLong(contentLength);
 				}
 	
 			// Stream file content

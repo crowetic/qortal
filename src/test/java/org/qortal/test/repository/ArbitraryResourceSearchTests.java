@@ -340,7 +340,7 @@ public class ArbitraryResourceSearchTests extends Common {
         resource.name = name;
         resource.service = service;
         resource.identifier = identifier;
-        resource.size = 123;
+        resource.size = 123L;
         resource.created = created;
         resource.latestSignature = new byte[64];
         repository.getArbitraryRepository().save(resource);

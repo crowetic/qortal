@@ -182,13 +182,20 @@ public class ArbitraryTransaction extends Transaction {
 			}
 		}
 
-		// Check raw data
-		if (arbitraryTransactionData.getDataType() == ArbitraryTransactionData.DataType.RAW_DATA) {
-			// Version 5+
-			if (arbitraryTransactionData.getVersion() >= 5) {
-				// Check reported length of the raw data
-				// We should not download the raw data, so validation of that will be performed later
-				if (arbitraryTransactionData.getSize() > ArbitraryDataFile.MAX_FILE_SIZE) {
+		// Check declared file size
+		// We should not download the raw data, so validation of that will be performed later
+		if (arbitraryTransactionData.getVersion() >= 5) {
+			long size = arbitraryTransactionData.getSize();
+
+			if (arbitraryTransactionData.getVersion() >= 6) {
+				// Version 6+ widens the size field to 64-bit, so the check applies to both RAW_DATA and DATA_HASH,
+				// and rejects negative sizes as well as sizes above the consensus cap
+				if (size < 0 || size > ArbitraryDataFile.MAX_FILE_SIZE) {
+					return ValidationResult.INVALID_DATA_LENGTH;
+				}
+			} else if (arbitraryTransactionData.getDataType() == ArbitraryTransactionData.DataType.RAW_DATA) {
+				// Legacy version 5 rule, kept unchanged for historical replay
+				if (size > ArbitraryDataFile.MAX_FILE_SIZE_V5) {
 					return ValidationResult.INVALID_DATA_LENGTH;
 				}
 			}

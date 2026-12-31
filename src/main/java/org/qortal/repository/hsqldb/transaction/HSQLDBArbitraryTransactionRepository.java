@@ -31,7 +31,7 @@ public class HSQLDBArbitraryTransactionRepository extends HSQLDBTransactionRepos
 			int version = resultSet.getInt(1);
 			int nonce = resultSet.getInt(2);
 			int serviceInt = resultSet.getInt(3);
-			int size = resultSet.getInt(4);
+			long size = resultSet.getLong(4);
 			boolean isDataRaw = resultSet.getBoolean(5); // NOT NULL, so no null to false
 			DataType dataType = isDataRaw ? DataType.RAW_DATA : DataType.DATA_HASH;
 			byte[] data = resultSet.getBytes(6);

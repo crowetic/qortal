@@ -793,7 +793,7 @@ public class HSQLDBCacheUtilsTests {
         cached.metadata = new ArbitraryResourceMetadata();
         cached.metadata.setTitle("Cached title");
         cached.status = new ArbitraryResourceStatus(ArbitraryResourceStatus.Status.READY);
-        cached.size = 123;
+        cached.size = 123L;
         cached.updated = 2L;
         cached.latestSignature = new byte[]{1, 2, 3};
 

@@ -224,6 +224,27 @@ esac''')
             self.assertEqual(module.get_public_key('fixture-private-key', 12391), 'fixture-public-key')
             self.assertEqual(post.call_args.kwargs['timeout'], 30)
             self.assertEqual(post.call_args.kwargs['data'], 'fixture-private-key')
+        with mock.patch.object(module.API, 'get') as get:
+            get.return_value.text = '6'
+            self.assertEqual(module.get_transaction_version(1234, 12391), 6)
+            self.assertEqual(get.call_args.kwargs['timeout'], 30)
+
+    def test_publisher_size_field_matches_transaction_version(self):
+        spec = importlib.util.spec_from_file_location('publisher', ROOT / 'tools/auto-update-scripts/publish-auto-update.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        reference = '11' * 64
+        pubkey = '22' * 32
+        data = '33' * 60
+        v5 = module.build_raw_tx_hex(1000, reference, pubkey, data, 5)
+        v6 = module.build_raw_tx_hex(1000, reference, pubkey, data, 6)
+        self.assertEqual(len(v5), len(v6) - 8)
+        field_offset = 209 * 2  # bytes before the raw data size field, as hex characters
+        self.assertEqual(f'{len(data) // 2:08x}' + '00000000',
+                         v5[field_offset:field_offset + 16])
+        self.assertEqual(f'{len(data) // 2:016x}' + '00000000',
+                         v6[field_offset:field_offset + 24])
+        self.assertEqual('000000000000003c', v6[field_offset:field_offset + 16])
 
     @unittest.skipUnless(shutil.which('7z') and shutil.which('jq'), '7z and jq are needed')
     def test_release_notes_exclude_runtime_secrets_and_use_release_tag(self):

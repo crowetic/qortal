@@ -56,11 +56,11 @@ public class ArbitrarySearchConcurrencyTests {
     public void candidateSnapshotsKeepMembershipAndRefreshNonIndexedFields() throws Exception {
         ArbitraryResourceCache cache = cache();
         ArbitraryResourceData original = new ArbitraryResourceData(Service.DOCUMENT, "Name", null);
-        original.size = 1;
+        original.size = 1L;
         cache.put(original);
         List<ArbitraryResourceData> snapshot = query(cache, null);
         ArbitraryResourceData updated = new ArbitraryResourceData(Service.DOCUMENT, "Name", null);
-        updated.size = 2;
+        updated.size = 2L;
         cache.replaceAll(Map.of(Service.DOCUMENT.value, new LinkedHashMap<>(Map.of(ArbitraryResourceCache.resourceKey("Name", null), updated))));
         assertSame(original, snapshot.get(0));
         assertSame(updated, query(cache, null).get(0));
