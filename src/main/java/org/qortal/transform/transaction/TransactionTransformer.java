@@ -105,6 +105,7 @@ public abstract class TransactionTransformer extends Transformer {
 	public static class TransformerSubclassInfo {
 		public Class<?> clazz;
 		public TransactionLayout transactionLayout;
+		public Method getLayoutMethod;
 		public Method fromByteBufferMethod;
 		public Method getDataLengthMethod;
 		public Method toBytesMethod;
@@ -132,6 +133,12 @@ public abstract class TransactionTransformer extends Transformer {
 				subclassInfo.transactionLayout = ((TransactionLayout) layoutField.get(null));
 			} catch (IllegalAccessException | IllegalArgumentException | NoSuchFieldException | SecurityException e) {
 				LOGGER.debug(String.format("TransactionTransformer subclass's \"layout\" field not found for transaction type \"%s\"", txType.name()));
+			}
+
+			try {
+				subclassInfo.getLayoutMethod = subclassInfo.clazz.getDeclaredMethod("getLayout", int.class);
+			} catch (IllegalArgumentException | SecurityException | NoSuchMethodException e) {
+				LOGGER.debug(String.format("TransactionTransformer subclass's versioned \"getLayout\" method not found for transaction type \"%s\"", txType.name()));
 			}
 
 			try {
@@ -176,6 +183,20 @@ public abstract class TransactionTransformer extends Transformer {
 			return subclassInfos[txType.value].transactionLayout.getLayout();
 		} catch (ArrayIndexOutOfBoundsException | NullPointerException e) {
 			return null;
+		}
+	}
+
+	public static List<Transformation> getLayoutByTxType(TransactionType txType, int version) {
+		try {
+			TransformerSubclassInfo subclassInfo = subclassInfos[txType.value];
+			if (subclassInfo.getLayoutMethod != null) {
+				TransactionLayout versionedLayout = (TransactionLayout) subclassInfo.getLayoutMethod.invoke(null, version);
+				if (versionedLayout != null)
+					return versionedLayout.getLayout();
+			}
+			return subclassInfo.transactionLayout.getLayout();
+		} catch (ArrayIndexOutOfBoundsException | NullPointerException | IllegalAccessException | java.lang.reflect.InvocationTargetException e) {
+			return getLayoutByTxType(txType);
 		}
 	}
 

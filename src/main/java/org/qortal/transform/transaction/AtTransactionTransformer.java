@@ -42,10 +42,15 @@ public class AtTransactionTransformer extends TransactionTransformer {
 		boolean isMessageType = false;
 
 		if (version >= 6) {
-			// Version 6 supports both PAYMENT-type and MESSAGE-type, specified using an integer.
-			// This could be extended to support additional types at a later date, simply by adding
-			// additional integer values.
+			// Version 6 supports both PAYMENT-type (0) and MESSAGE-type (1), specified using an integer.
+			// Unknown type values are rejected so that a payload can never be re-serialized to different
+			// bytes/signature than it was received as. Additional types can be added later by
+			// recognising further integer values here and in AtTransactionTransformer.toBytes().
 			int type = byteBuffer.getInt();
+
+			if (type != 0 && type != 1)
+				throw new TransformationException("unknown AT transaction type " + type);
+
 			isMessageType = (type == 1);
 		}
 
@@ -146,9 +151,8 @@ public class AtTransactionTransformer extends TransactionTransformer {
 			int type = isMessageType ? 1 : 0;
 
 			if (version >= 6) {
-				// Version 6 supports both PAYMENT-type and MESSAGE-type, specified using an integer.
-				// This could be extended to support additional types at a later date, simply by adding
-				// additional integer values.
+				// Version 6 supports both PAYMENT-type (0) and MESSAGE-type (1), specified using an integer.
+				// fromByteBuffer() rejects any other value, so extra types must be added to both methods together.
 				bytes.write(Ints.toByteArray(type));
 			}
 

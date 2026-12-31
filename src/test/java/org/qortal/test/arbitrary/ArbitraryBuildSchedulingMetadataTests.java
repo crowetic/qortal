@@ -57,7 +57,7 @@ public class ArbitraryBuildSchedulingMetadataTests extends Common {
             repository.getTransactionRepository().save(transaction);
             ArbitraryResourceData resource = new ArbitraryResourceData(Service.WEBSITE, name, null);
             resource.latestSignature = signature;
-            resource.size = size;
+            resource.size = (long) size;
             resource.created = NTP.getTime();
             repository.getArbitraryRepository().save(resource);
             repository.saveChanges();

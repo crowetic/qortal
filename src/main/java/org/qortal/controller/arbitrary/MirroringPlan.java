@@ -44,7 +44,7 @@ final class MirroringPlan {
     }
 
     MirroringPlan(List<ArbitraryTransactionData> history, MirroringPolicy.Rule rule,
-                  Map<String, Integer> pending, LocalCheck local, Predicate<ArbitraryTransactionData> allowed,
+                  Map<String, Long> pending, LocalCheck local, Predicate<ArbitraryTransactionData> allowed,
                   long now) throws DataException {
         this.rule = rule;
         long localBytes = 0;

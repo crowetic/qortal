@@ -1,0 +1,23 @@
+[package]
+name = "qortal-shielded-bench"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Phase 1 benchmark harness for the Orchard candidate of the Qortal Shielded Value Pool"
+publish = false
+
+[dependencies]
+orchard = { version = "0.17.0", default-features = false, features = ["circuit", "multicore", "std", "zeroize"] }
+rand = { version = "0.10", features = ["chacha", "std", "std_rng", "sys_rng", "thread_rng"] }
+shardtree = "0.8"
+incrementalmerkletree = "0.9.1"
+zcash_note_encryption = "0.5.1"
+nonempty = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 4
+debug = false

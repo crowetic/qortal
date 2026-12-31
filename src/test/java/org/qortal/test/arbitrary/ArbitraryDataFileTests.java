@@ -1,11 +1,16 @@
 package org.qortal.test.arbitrary;
 
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.junit.Before;
 import org.junit.Test;
 import org.qortal.arbitrary.ArbitraryDataFile;
+import org.qortal.block.BlockChain;
 import org.qortal.repository.DataException;
 import org.qortal.test.common.Common;
+import org.qortal.utils.NTP;
 
+import java.lang.reflect.Method;
+import java.util.Map;
 import java.util.Random;
 
 import static org.junit.Assert.*;
@@ -74,6 +79,61 @@ public class ArbitraryDataFileTests extends Common {
 		assertTrue(arbitraryDataFile.exists());
 		assertEquals(fileSize, arbitraryDataFile.size());
 		assertEquals(originalFileDigest, arbitraryDataFile.digest58());
+	}
+
+	@Test
+	public void testLocalMaxFileSizeSwitchesAtV6Fork() throws Exception {
+		long previousV6Timestamp = setTransactionV6Timestamp(9_999_999_999_999L);
+		Long previousNtpOffset = getNtpOffset();
+		boolean previousNtpOffsetSet = isNtpOffsetSet();
+		try {
+			// Before the v6 fork the legacy 2 GiB cap applies.
+			NTP.setFixedOffset(0L);
+			assertEquals(ArbitraryDataFile.MAX_FILE_SIZE_V5, getLocalMaxFileSize());
+
+			// From the v6 fork onwards the widened cap applies.
+			setTransactionV6Timestamp(0L);
+			assertEquals(ArbitraryDataFile.MAX_LOCAL_FILE_SIZE, getLocalMaxFileSize());
+
+			// Unsynchronised NTP must not make the local cap stricter than consensus.
+			clearNtpOffsetSet();
+			assertEquals(ArbitraryDataFile.MAX_LOCAL_FILE_SIZE, getLocalMaxFileSize());
+		} finally {
+			setTransactionV6Timestamp(previousV6Timestamp);
+			restoreNtpOffset(previousNtpOffset, previousNtpOffsetSet);
+		}
+	}
+
+	private static long getLocalMaxFileSize() throws Exception {
+		Method method = ArbitraryDataFile.class.getDeclaredMethod("getLocalMaxFileSize");
+		method.setAccessible(true);
+		return (Long) method.invoke(null);
+	}
+
+	@SuppressWarnings("unchecked")
+	private static long setTransactionV6Timestamp(long timestamp) throws IllegalAccessException {
+		Map<String, Long> featureTriggers = (Map<String, Long>) FieldUtils.readField(BlockChain.getInstance(), "featureTriggers", true);
+		String featureTrigger = BlockChain.FeatureTrigger.transactionV6Timestamp.name();
+		long previousTimestamp = featureTriggers.get(featureTrigger);
+		featureTriggers.put(featureTrigger, timestamp);
+		return previousTimestamp;
+	}
+
+	private static Long getNtpOffset() throws IllegalAccessException {
+		return (Long) FieldUtils.readStaticField(NTP.class, "offset", true);
+	}
+
+	private static boolean isNtpOffsetSet() throws IllegalAccessException {
+		return (Boolean) FieldUtils.readStaticField(NTP.class, "isOffsetSet", true);
+	}
+
+	private static void clearNtpOffsetSet() throws IllegalAccessException {
+		FieldUtils.writeStaticField(NTP.class, "isOffsetSet", false, true);
+	}
+
+	private static void restoreNtpOffset(Long offset, boolean isOffsetSet) throws IllegalAccessException {
+		FieldUtils.writeStaticField(NTP.class, "offset", offset, true);
+		FieldUtils.writeStaticField(NTP.class, "isOffsetSet", isOffsetSet, true);
 	}
 
 }

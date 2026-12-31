@@ -73,7 +73,7 @@ public class ArbitraryTransactionData extends TransactionData {
 
 	private int service;
 	private int nonce;
-	private int size;
+	private long size;
 
 	private String name;
 	private String identifier;
@@ -101,7 +101,7 @@ public class ArbitraryTransactionData extends TransactionData {
 	}
 
 	public ArbitraryTransactionData(BaseTransactionData baseTransactionData,
-									int version, int service, int nonce, int size,
+									int version, int service, int nonce, long size,
 									String name, String identifier, Method method, byte[] secret, Compression compression,
 									byte[] data, DataType dataType, byte[] metadataHash, List<PaymentData> payments) {
 		super(TransactionType.ARBITRARY, baseTransactionData);
@@ -148,7 +148,7 @@ public class ArbitraryTransactionData extends TransactionData {
 		this.nonce = nonce;
 	}
 
-	public int getSize() {
+	public long getSize() {
 		return this.size;
 	}
 

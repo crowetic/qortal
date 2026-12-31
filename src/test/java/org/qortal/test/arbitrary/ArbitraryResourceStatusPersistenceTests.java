@@ -26,7 +26,7 @@ public class ArbitraryResourceStatusPersistenceTests extends Common {
         try (Repository repository = RepositoryManager.getRepository()) {
             ArbitraryResourceData resource = new ArbitraryResourceData(Service.WEBSITE,
                     "status-persistence-test", null);
-            resource.size = 123;
+            resource.size = 123L;
             resource.created = System.currentTimeMillis();
             resource.latestSignature = new byte[64];
             repository.getArbitraryRepository().save(resource);

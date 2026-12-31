@@ -36,6 +36,7 @@ import static java.util.stream.Collectors.toMap;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.qortal.arbitrary.metadata.ArbitraryDataTransactionMetadata;
+import org.qortal.block.BlockChain;
 import org.qortal.crypto.Crypto;
 import org.qortal.controller.arbitrary.LocalQdnContentJournal;
 import org.qortal.data.transaction.ArbitraryTransactionData;
@@ -43,6 +44,7 @@ import org.qortal.repository.DataException;
 import org.qortal.settings.Settings;
 import org.qortal.utils.Base58;
 import org.qortal.utils.FilesystemUtils;
+import org.qortal.utils.NTP;
 
 
 public class ArbitraryDataFile {
@@ -76,7 +78,19 @@ public class ArbitraryDataFile {
 
     private static final Logger LOGGER = LogManager.getLogger(ArbitraryDataFile.class);
 
-    public static final long MAX_FILE_SIZE = 2L * 1024 * 1024 * 1024; // 2 GiB
+    // Legacy file size cap applied to transaction version 5 and below (and to pre-fork local validation): 2 GiB
+    public static final long MAX_FILE_SIZE_V5 = 2L * 1024 * 1024 * 1024; // 2 GiB
+
+    // Consensus cap for the size field of transaction version 6 and above: 8 GiB.
+    // The 64-bit wire field can represent more (up to 2^53 - 1 to stay exact in JavaScript numbers), but a
+    // metadata message has to list every 512 KiB chunk and must fit the peer message buffer. Start with a
+    // tested, serviceable cap and raise it later once larger metadata transport is available.
+    public static final long MAX_FILE_SIZE = 8L * 1024 * 1024 * 1024; // 8 GiB
+
+    // Local file sanity cap, applied by isValid(). Must never be lower than MAX_FILE_SIZE, otherwise a file
+    // accepted by Core could be rejected locally. Separate constant so it can be tuned without affecting consensus.
+    public static final long MAX_LOCAL_FILE_SIZE = MAX_FILE_SIZE;
+
     public static final int MAX_CHUNK_SIZE = 1 * 1024 * 1024; // 1MiB
     public static final int CHUNK_SIZE = 512 * 1024; // 0.5MiB
     public static int SHORT_DIGEST_LENGTH = 8;
@@ -337,10 +351,11 @@ public class ArbitraryDataFile {
                 return ValidationResult.FILE_NOT_FOUND;
             }
 
-            // Validate the file size
+            // Validate the file size against the local cap for the current fork state
             long fileSize = Files.size(this.filePath);
-            if (fileSize > MAX_FILE_SIZE) {
-                LOGGER.error(String.format("ArbitraryDataFile is too large: %d bytes (max size: %d bytes)", fileSize, MAX_FILE_SIZE));
+            long maxFileSize = getLocalMaxFileSize();
+            if (fileSize > maxFileSize) {
+                LOGGER.error(String.format("ArbitraryDataFile is too large: %d bytes (max size: %d bytes)", fileSize, maxFileSize));
                 return ArbitraryDataFile.ValidationResult.FILE_TOO_LARGE;
             }
 
@@ -349,6 +364,21 @@ public class ArbitraryDataFile {
         }
 
         return ValidationResult.OK;
+    }
+
+    /**
+     * Local file size cap for the current fork state.
+     * <p>
+     * Switches from the legacy 2 GiB cap to the widened cap at the same boundary as transaction version 6,
+     * so the local check is never stricter than the consensus rule. If NTP hasn't synchronised yet, the
+     * widened cap is used so a file that consensus accepts is never rejected locally.
+     */
+    private static long getLocalMaxFileSize() {
+        Long now = NTP.getTime();
+        if (now == null || now >= BlockChain.getInstance().getTransactionV6Timestamp()) {
+            return MAX_LOCAL_FILE_SIZE;
+        }
+        return MAX_FILE_SIZE_V5;
     }
 
     public void validateFileSize(long expectedSize) throws DataException {

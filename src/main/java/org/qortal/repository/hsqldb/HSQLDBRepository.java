@@ -1,5 +1,7 @@
 package org.qortal.repository.hsqldb;
 
+import org.qortal.repository.ShieldedRepository;
+
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.qortal.crypto.Crypto;
@@ -82,6 +84,7 @@ public class HSQLDBRepository implements Repository {
 	private final MessageRepository messageRepository = new HSQLDBMessageRepository(this);
 	private final NameRepository nameRepository = new HSQLDBNameRepository(this);
 	private final NetworkRepository networkRepository = new HSQLDBNetworkRepository(this);
+	private final ShieldedRepository shieldedRepository = new HSQLDBShieldedRepository(this);
 	private final TransactionRepository transactionRepository = new HSQLDBTransactionRepository(this);
 	private final VotingRepository votingRepository = new HSQLDBVotingRepository(this);
 
@@ -184,6 +187,11 @@ public class HSQLDBRepository implements Repository {
 	@Override
 	public TransactionRepository getTransactionRepository() {
 		return this.transactionRepository;
+	}
+
+	@Override
+	public ShieldedRepository getShieldedRepository() {
+		return this.shieldedRepository;
 	}
 
 	@Override

@@ -303,6 +303,9 @@ public class Settings {
 	/** Wallets path - used for storing encrypted wallet caches for coins that require them */
 	private String walletsPath = "wallets";
 
+	/** Optional explicit path to the shielded value pool native library (delivered outside the Core JAR). */
+	private String shieldedLibraryPath = null;
+
 	/**
 	 * Exact QDN transaction containing the Pirate Chain LiteWallet JNI bundle.
 	 * A transaction signature is deliberately used here, rather than a mutable
@@ -1406,6 +1409,10 @@ public class Settings {
 
 	public String getWalletsPath() {
 		return this.walletsPath;
+	}
+
+	public String getShieldedLibraryPath() {
+		return this.shieldedLibraryPath;
 	}
 
 	public String getPirateChainWalletQdnSignature() {
