@@ -51,6 +51,10 @@ public class HSQLDBDatabaseUpdates {
 		widenArbitrarySizeColumn(connection, "ArbitraryTransactions");
 		widenArbitrarySizeColumn(connection, "ArbitraryResourcesCache");
 
+		// Shielded Value Pool tables. Called here as well as from case 57 because
+		// test branches may share the numeric schema version.
+		ensureShieldedTables(connection);
+
 		String text = String.format("Starting Qortal Core v%s...", Controller.getInstance().getVersionStringWithoutPrefix());
 		SplashFrame.getInstance().updateStatus(text);
 
@@ -181,6 +185,59 @@ public class HSQLDBDatabaseUpdates {
 		LOGGER.info("Widening {}.size to BIGINT - this can take a few minutes...", tableName);
 		try (Statement stmt = connection.createStatement()) {
 			stmt.execute("ALTER TABLE " + tableName + " ALTER COLUMN size SET DATA TYPE BIGINT");
+		}
+		connection.commit();
+	}
+
+	/**
+	 * Ensure the Qortal Shielded Value Pool (QSVP) tables exist.
+	 * <p>
+	 * Idempotent: safe to call on fresh databases, upgraded databases and test branches that
+	 * share a numeric schema version.
+	 */
+	private static void ensureShieldedTables(Connection connection) throws SQLException {
+		try (Statement stmt = connection.createStatement()) {
+			// Single-row pool state at id = 1
+			stmt.execute("CREATE TABLE IF NOT EXISTS ShieldedPoolState (id TINYINT, "
+					+ "protocol_version INT NOT NULL, pool_value QortalAmount NOT NULL, "
+					+ "tree_size BIGINT NOT NULL, tree_frontier VARBINARY(32768), current_root VARBINARY(32) NOT NULL, "
+					+ "PRIMARY KEY (id))");
+
+			// Append-only note commitment tree leaves; commitment_position is the Orchard leaf index
+			// (POSITION is reserved in HSQLDB SQL)
+			stmt.execute("CREATE TABLE IF NOT EXISTS ShieldedCommitments (commitment_position BIGINT, "
+					+ "cmx VARBINARY(32) NOT NULL, transaction_signature Signature NOT NULL, block_height INT, "
+					+ "PRIMARY KEY (commitment_position))");
+			stmt.execute("CREATE INDEX IF NOT EXISTS ShieldedCommitmentsSignatureIndex ON ShieldedCommitments (transaction_signature)");
+
+			// Spent nullifier set
+			stmt.execute("CREATE TABLE IF NOT EXISTS ShieldedNullifiers (nullifier VARBINARY(32), "
+					+ "transaction_signature Signature NOT NULL, block_height INT, PRIMARY KEY (nullifier))");
+			stmt.execute("CREATE INDEX IF NOT EXISTS ShieldedNullifiersSignatureIndex ON ShieldedNullifiers (transaction_signature)");
+
+			// Retained anchor (root) history
+			stmt.execute("CREATE TABLE IF NOT EXISTS ShieldedAnchors (anchor VARBINARY(32), "
+					+ "tree_size BIGINT NOT NULL, transaction_signature Signature, created_when EpochMillis NOT NULL, "
+					+ "PRIMARY KEY (anchor))");
+			stmt.execute("CREATE INDEX IF NOT EXISTS ShieldedAnchorsSignatureIndex ON ShieldedAnchors (transaction_signature)");
+			stmt.execute("CREATE INDEX IF NOT EXISTS ShieldedAnchorsCreatedIndex ON ShieldedAnchors (created_when)");
+
+			// Per-transaction before-image so orphan() restores exact shielded state
+			stmt.execute("CREATE TABLE IF NOT EXISTS ShieldedJournal (signature Signature, "
+					+ "prev_pool_value QortalAmount NOT NULL, prev_tree_size BIGINT NOT NULL, "
+					+ "prev_tree_frontier VARBINARY(32768), prev_current_root VARBINARY(32) NOT NULL, "
+					+ "pool_delta QortalAmount NOT NULL, commitment_count INT NOT NULL, nullifier_count INT NOT NULL, "
+					+ "block_height INT, PRIMARY KEY (signature))");
+
+			// Type-specific transaction tables (rows cascade with the base Transactions row)
+			stmt.execute("CREATE TABLE IF NOT EXISTS ShieldTransactions (signature Signature, sender QortalPublicKey NOT NULL, "
+					+ "payload VARBINARY(65536) NOT NULL, value_balance QortalAmount NOT NULL, " + TRANSACTION_KEYS + ")");
+			stmt.execute("CREATE TABLE IF NOT EXISTS ShieldedPaymentTransactions (signature Signature, sender QortalPublicKey NOT NULL, "
+					+ "payload VARBINARY(65536) NOT NULL, value_balance QortalAmount NOT NULL, " + TRANSACTION_KEYS + ")");
+			stmt.execute("CREATE TABLE IF NOT EXISTS UnshieldTransactions (signature Signature, sender QortalPublicKey NOT NULL, "
+					+ "recipient QortalAddress NOT NULL, payload VARBINARY(65536) NOT NULL, value_balance QortalAmount NOT NULL, "
+					+ TRANSACTION_KEYS + ")");
+			stmt.execute("CREATE INDEX IF NOT EXISTS UnshieldTransactionsRecipientIndex ON UnshieldTransactions (recipient)");
 		}
 		connection.commit();
 	}
@@ -1233,6 +1290,11 @@ public class HSQLDBDatabaseUpdates {
 							+ "revision BIGINT NOT NULL, retry_count INTEGER NOT NULL, next_attempt EpochMillis NOT NULL, "
 							+ "updated_when EpochMillis NOT NULL, PRIMARY KEY (service, lower_case_name, identifier))");
 					stmt.execute("CREATE INDEX IF NOT EXISTS ArbitraryResourceDirtyAttemptIndex ON ArbitraryResourceDirty (next_attempt, updated_when)");
+					break;
+
+				case 57:
+					// Qortal Shielded Value Pool persistence (pool state, commitment tree, nullifiers, anchors, journal, tx tables)
+					ensureShieldedTables(connection);
 					break;
 
 				default:

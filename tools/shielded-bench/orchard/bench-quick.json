@@ -1,0 +1,285 @@
+{
+  "batch_validation": [
+    {
+      "bundles": 1,
+      "mean_secs": 0.003537289,
+      "per_bundle_ms": 3.537289,
+      "runs": [
+        0.003537289
+      ]
+    },
+    {
+      "bundles": 2,
+      "mean_secs": 0.003923048,
+      "per_bundle_ms": 1.961524,
+      "runs": [
+        0.003923048
+      ]
+    },
+    {
+      "bundles": 4,
+      "mean_secs": 0.004463958,
+      "per_bundle_ms": 1.1159895,
+      "runs": [
+        0.004463958
+      ]
+    },
+    {
+      "bundles": 8,
+      "mean_secs": 0.006203224,
+      "per_bundle_ms": 0.7754030000000001,
+      "runs": [
+        0.006203224
+      ]
+    },
+    {
+      "bundles": 16,
+      "mean_secs": 0.008378185,
+      "per_bundle_ms": 0.5236365625,
+      "runs": [
+        0.008378185
+      ]
+    }
+  ],
+  "conclusion": {
+    "notes": "Raw crate measurements only; see the Phase 1 benchmark report for interpretation against Qortal block budgets."
+  },
+  "determinism": {
+    "different_seed_proof_hash_differs": true,
+    "fresh_proof_valid": true,
+    "hash_seed42": "64e025fc436c532e",
+    "hash_seed43": "b9501c320dff24b1",
+    "same_seed_proof_hash_equal": true
+  },
+  "harness": "qortal-shielded-bench/orchard",
+  "host": {
+    "arch": "x86_64",
+    "binary_profile": "release",
+    "cpu_count": 20,
+    "cpu_model": "Intel(R) Core(TM) i9-10850K CPU @ 3.60GHz",
+    "mem_total_kb": 65745816,
+    "os": "linux",
+    "rayon_threads": "20"
+  },
+  "keygen": [
+    {
+      "circuit_version": "fixed_post_nu6_2",
+      "peak_rss_kb": 40076,
+      "proving_key_build_secs": 0.83464874,
+      "rss_after_pk_kb": 40076,
+      "rss_after_vk_kb": 12280,
+      "rss_before_kb": 3628,
+      "verifying_key_build_secs": 0.453706902,
+      "verifying_key_circuit_debug": "FixedPostNu6_2"
+    }
+  ],
+  "orchard_crate_version": "0.17.0",
+  "proving": {
+    "shielded_payment_1spend_1out_2actions": {
+      "max_secs": 0.608696119,
+      "mean_secs": 0.6042054985,
+      "min_secs": 0.599714878,
+      "reps": 2,
+      "times_secs": [
+        0.608696119,
+        0.599714878
+      ]
+    },
+    "shielded_payment_2spend_2out_4actions": {
+      "max_secs": 0.624510251,
+      "mean_secs": 0.618647962,
+      "min_secs": 0.612785673,
+      "reps": 2,
+      "times_secs": [
+        0.624510251,
+        0.612785673
+      ]
+    },
+    "shielding_1note_2actions": {
+      "max_secs": 0.622307675,
+      "mean_secs": 0.6151816704999999,
+      "min_secs": 0.608055666,
+      "reps": 2,
+      "times_secs": [
+        0.622307675,
+        0.608055666
+      ]
+    },
+    "unshielding_1spend_2actions": {
+      "max_secs": 0.620080781,
+      "mean_secs": 0.6176323644999999,
+      "min_secs": 0.615183948,
+      "reps": 2,
+      "times_secs": [
+        0.615183948,
+        0.620080781
+      ]
+    }
+  },
+  "quick": true,
+  "sizes": {
+    "actual_bundle_proof_bytes": {
+      "shielded_payment_2actions": 7264,
+      "shielding_2actions": 7264,
+      "unshielding_2actions": 7264
+    },
+    "constants": {
+      "anchor_bytes": 32,
+      "binding_sig_bytes": 64,
+      "cmx_bytes": 32,
+      "compact_note_size": 52,
+      "cv_net_bytes": 32,
+      "enc_ciphertext_size": 580,
+      "epk_bytes": 32,
+      "flags_bytes": 1,
+      "note_plaintext_size": 564,
+      "nullifier_bytes": 32,
+      "out_ciphertext_bytes": 80,
+      "rk_bytes": 32,
+      "spend_auth_sig_bytes": 64,
+      "value_balance_bytes": 8
+    },
+    "table": [
+      {
+        "actions": 1,
+        "actions_authorizing_sig_bytes": 64,
+        "actions_effect_bytes": 820,
+        "binding_sig_bytes": 64,
+        "bundle_header_bytes": 41,
+        "proof_bytes": 4992,
+        "total_orchard_bundle_bytes_incl_proof": 5981,
+        "total_orchard_bundle_bytes_received_without_auth": 861
+      },
+      {
+        "actions": 2,
+        "actions_authorizing_sig_bytes": 128,
+        "actions_effect_bytes": 1640,
+        "binding_sig_bytes": 64,
+        "bundle_header_bytes": 41,
+        "proof_bytes": 7264,
+        "total_orchard_bundle_bytes_incl_proof": 9137,
+        "total_orchard_bundle_bytes_received_without_auth": 1681
+      },
+      {
+        "actions": 3,
+        "actions_authorizing_sig_bytes": 192,
+        "actions_effect_bytes": 2460,
+        "binding_sig_bytes": 64,
+        "bundle_header_bytes": 41,
+        "proof_bytes": 9536,
+        "total_orchard_bundle_bytes_incl_proof": 12293,
+        "total_orchard_bundle_bytes_received_without_auth": 2501
+      },
+      {
+        "actions": 4,
+        "actions_authorizing_sig_bytes": 256,
+        "actions_effect_bytes": 3280,
+        "binding_sig_bytes": 64,
+        "bundle_header_bytes": 41,
+        "proof_bytes": 11808,
+        "total_orchard_bundle_bytes_incl_proof": 15449,
+        "total_orchard_bundle_bytes_received_without_auth": 3321
+      }
+    ]
+  },
+  "sustained_load": {
+    "peak_rss_kb": 127940,
+    "proof_sizes": [
+      7264,
+      7264,
+      7264
+    ],
+    "prove_iterations": 3,
+    "prove_mean_secs": 0.6258058136666667,
+    "prove_total_secs": 1.877417441,
+    "rss_after_proving_kb": 127940,
+    "rss_after_verifying_kb": 127940,
+    "rss_before_kb": 127940,
+    "rss_delta_after_proving_kb": 0,
+    "rss_delta_after_verifying_kb": 0,
+    "rss_delta_total_kb": 0,
+    "verify_iterations": 100,
+    "verify_mean_ms": 3.0788326900000005,
+    "verify_total_secs": 0.307883269
+  },
+  "test_bundle": {
+    "actions": 2,
+    "flags_byte": 2,
+    "total_build_prove_sign_secs": 0.625085381,
+    "value_balance": -5000
+  },
+  "verification": {
+    "full_bundle_verify_proof_plus_redpallas_2actions": {
+      "mean_ms": 3.4232255,
+      "reps": 20,
+      "total_secs": 0.06846451
+    },
+    "invalid_binding_signature_wrong_sighash": {
+      "mean_ms": 0.10893125,
+      "reps": 20,
+      "total_secs": 0.002178625
+    },
+    "invalid_proof_flip_first_byte": {
+      "mean_ms": 2.98398045,
+      "reps": 20,
+      "total_secs": 0.059679609
+    },
+    "invalid_proof_flip_last_byte": {
+      "mean_ms": 3.1048309,
+      "reps": 20,
+      "total_secs": 0.062096618
+    },
+    "reps": 20,
+    "single_proof_verify_shielded_payment_2actions": {
+      "mean_ms": 2.9953256500000003,
+      "reps": 20,
+      "total_secs": 0.059906513
+    },
+    "single_proof_verify_shielding_2actions": {
+      "mean_ms": 3.1262923999999996,
+      "reps": 20,
+      "total_secs": 0.062525848
+    },
+    "single_proof_verify_unshielding_2actions": {
+      "mean_ms": 3.1605073999999997,
+      "reps": 20,
+      "total_secs": 0.063210148
+    }
+  },
+  "wallet_sync": {
+    "merkle_tree": {
+      "cmx_sampling_attempts": 7807,
+      "inserts_per_sec": 507486.4399623242,
+      "leaves": 2000,
+      "micros_per_insert": 1.9704959999999998,
+      "root_hex_prefix": "21021077ecff6094",
+      "total_secs": 0.003940992
+    },
+    "merkle_witness": {
+      "mean_ms": 112.23140147,
+      "total_secs": 11.223140147,
+      "witness_reps": 100
+    },
+    "note_scanning": {
+      "compact_note_size": 52,
+      "enc_ciphertext_size": 580,
+      "matching_ivk": {
+        "actions_per_sec": 1479.7432614112513,
+        "actions_scanned": 10240,
+        "micros_per_action": 675.7929068359374,
+        "notes_found": 1024,
+        "total_secs": 6.920119366
+      },
+      "non_matching_ivk": {
+        "actions_per_sec": 14273.595250637369,
+        "actions_scanned": 10240,
+        "false_matches": 0,
+        "micros_per_action": 70.05943369140626,
+        "total_secs": 0.717408601
+      },
+      "sample_decrypted_note_version": "V2",
+      "sample_decrypted_value": 1264,
+      "scan_actions_per_bundle": 1024
+    }
+  }
+}

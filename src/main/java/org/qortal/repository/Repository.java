@@ -34,6 +34,8 @@ public interface Repository extends AutoCloseable {
 
 	public VotingRepository getVotingRepository();
 
+	public ShieldedRepository getShieldedRepository();
+
 	public void saveChanges() throws DataException;
 
 	/** Run only after a successful commit; discarded with its enclosing savepoint/transaction. */

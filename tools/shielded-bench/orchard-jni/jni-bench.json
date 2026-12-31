@@ -1,0 +1,128 @@
+{
+  "host": {
+    "os": "Linux",
+    "os_arch": "amd64",
+    "java_version": "22.0.1",
+    "java_vendor": "BellSoft",
+    "jvm_name": "OpenJDK 64-Bit Server VM",
+    "available_processors": 20,
+    "max_heap_bytes": 16835936256,
+    "native_library": "libqortal_shielded_jni.so",
+    "native_library_bytes": 5684360,
+    "native_library_version": "qortal-shielded-jni 0.1.0 (orchard 0.17.0, circuit FixedPostNu6_2, V5 commitment)",
+    "rss_before_load_kB": 42244
+  },
+  "test_bundle": {
+    "payload_bytes": 9144,
+    "make_bundle_secs": 1.540791,
+    "rss_after_bundle_kB": 61660
+  },
+  "parse": {
+    "expected_actions": 2,
+    "last_actions": 2,
+    "reps": 2000,
+    "total_secs": 0.065426,
+    "mean_ms": 0.0327
+  },
+  "parse_and_verify": {
+    "valid": true,
+    "true_count": 50,
+    "reps": 50,
+    "total_secs": 0.190550,
+    "mean_ms": 3.8110
+  },
+  "proof_verify_only": {
+    "warm_reps": 100,
+    "warm_mean_ms": 3.7812,
+    "sustained_reps": 1000,
+    "sustained_total_ms": 3650.1193,
+    "sustained_mean_ms": 3.6501,
+    "rss_after_sustained_kB": 81244
+  },
+  "sustained_full_path": {
+    "reps": 500,
+    "true_count": 500,
+    "total_secs": 1.866970,
+    "mean_ms": 3.7339,
+    "rss_before_kB": 81624,
+    "rss_after_kB": 82016,
+    "rss_delta_kB": 392
+  },
+  "invalid_payloads": [
+    {
+      "case": "wrong_payload_version",
+      "accepted": false,
+      "accepted_count": 0,
+      "parse_only_actions": -1,
+      "reps": 20,
+      "mean_ms": 0.0003
+    },
+    {
+      "case": "wrong_bundle_version",
+      "accepted": false,
+      "accepted_count": 0,
+      "parse_only_actions": -1,
+      "reps": 20,
+      "mean_ms": 0.0003
+    },
+    {
+      "case": "zero_action_count",
+      "accepted": false,
+      "accepted_count": 0,
+      "parse_only_actions": -1,
+      "reps": 20,
+      "mean_ms": 0.0003
+    },
+    {
+      "case": "truncated_payload",
+      "accepted": false,
+      "accepted_count": 0,
+      "parse_only_actions": -1,
+      "reps": 20,
+      "mean_ms": 0.0002
+    },
+    {
+      "case": "tampered_proof_last_byte",
+      "accepted": false,
+      "accepted_count": 0,
+      "parse_only_actions": 2,
+      "reps": 20,
+      "mean_ms": 3.2271
+    },
+    {
+      "case": "tampered_binding_signature",
+      "accepted": false,
+      "accepted_count": 0,
+      "parse_only_actions": 2,
+      "reps": 20,
+      "mean_ms": 3.8476
+    },
+    {
+      "case": "tampered_spend_auth_signature",
+      "accepted": false,
+      "accepted_count": 0,
+      "parse_only_actions": 2,
+      "reps": 20,
+      "mean_ms": 3.2161
+    }
+  ],
+  "jni_overhead": {
+    "native_version_reps": 200000,
+    "native_version_total_secs": 0.045205,
+    "native_version_mean_us": 0.2260,
+    "native_version_last": "qortal-shielded-jni 0.1.0 (orchard 0.17.0, circuit FixedPostNu6_2, V5 commitment)",
+    "error_path_reps": 200000,
+    "error_path_total_secs": 0.011731,
+    "error_path_mean_us": 0.0587,
+    "error_path_last_code": -2
+  },
+  "memory": {
+    "rss_before_load_kB": 42244,
+    "rss_after_bundle_kB": 61660,
+    "rss_after_proofs_kB": 81244,
+    "rss_after_full_kB": 82016,
+    "rss_before_invalid_kB": 82120,
+    "rss_end_kB": 121900,
+    "delta_after_full_to_end_kB": 39884
+  }
+}

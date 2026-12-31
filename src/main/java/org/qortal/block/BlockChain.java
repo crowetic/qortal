@@ -97,7 +97,8 @@ public class BlockChain {
 		mintedBlocksAdjustmentRemovalHeight,
 		atValidateHeight,
 		onlineAccountsSignatureV2Height,
-		assetOrderBoundsHeight
+		assetOrderBoundsHeight,
+		shieldedValuePoolHeight
 	}
 
     // V5.5 Default List of Historic Triggers
@@ -355,11 +356,12 @@ public class BlockChain {
 			jsonSource = new StreamSource(in);
 		}
 
-        // Load in the default feature triggers
-		defaultFeatureTriggerHeight.put(FeatureTrigger.multipleNamesPerAccountHeight, 2206300L);
-		defaultFeatureTriggerHeight.put(FeatureTrigger.mintedBlocksAdjustmentRemovalHeight, 2206300L);
-		defaultFeatureTriggerHeight.put(FeatureTrigger.onlineAccountsSignatureV2Height, 9999999999999L);
-		defaultFeatureTriggerHeight.put(FeatureTrigger.assetOrderBoundsHeight, 9999999999999L);
+  // Load in the default feature triggers
+  defaultFeatureTriggerHeight.put(FeatureTrigger.multipleNamesPerAccountHeight, 2206300L);
+  defaultFeatureTriggerHeight.put(FeatureTrigger.mintedBlocksAdjustmentRemovalHeight, 2206300L);
+  defaultFeatureTriggerHeight.put(FeatureTrigger.onlineAccountsSignatureV2Height, 9999999999999L);
+  defaultFeatureTriggerHeight.put(FeatureTrigger.assetOrderBoundsHeight, 9999999999999L);
+  defaultFeatureTriggerHeight.put(FeatureTrigger.shieldedValuePoolHeight, 9999999999999L);
 
 		try  {
 			// Attempt to unmarshal JSON stream to BlockChain config
@@ -721,6 +723,10 @@ public class BlockChain {
 
 	public long getAssetOrderBoundsHeight() {
 		return this.featureTriggers.get(FeatureTrigger.assetOrderBoundsHeight.name()).longValue();
+	}
+
+	public long getShieldedValuePoolHeight() {
+		return this.featureTriggers.get(FeatureTrigger.shieldedValuePoolHeight.name()).longValue();
 	}
 
 	// More complex getters for aspects that change by height or timestamp
