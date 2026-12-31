@@ -389,6 +389,11 @@ public class OnlineAccountsManager {
         return inplaceArray;
     }
 
+    private static boolean isRecentTimestamp(long onlineAccountTimestamp, long now) {
+        long maxDifference = getOnlineTimestampModulus() * 2;
+        return onlineAccountTimestamp >= now - maxDifference && onlineAccountTimestamp <= now + maxDifference;
+    }
+
     private static boolean isValidCurrentAccount(Repository repository, List<String> mintingGroupMemberAddresses, OnlineAccountData onlineAccountData, int blockHeight) throws DataException {
         final Long now = NTP.getTime();
         if (now == null)
@@ -398,7 +403,7 @@ public class OnlineAccountsManager {
         long onlineAccountTimestamp = onlineAccountData.getTimestamp();
 
         // Check timestamp is 'recent' here
-        if (Math.abs(onlineAccountTimestamp - now) > getOnlineTimestampModulus() * 2) {
+        if (!isRecentTimestamp(onlineAccountTimestamp, now)) {
             LOGGER.trace(() -> String.format("Rejecting online account %s with out of range timestamp %d", Base58.encode(rewardSharePublicKey), onlineAccountTimestamp));
             return false;
         }
@@ -1050,8 +1055,16 @@ public class OnlineAccountsManager {
             return;
         }
 
+        final Long now = NTP.getTime();
+        if (now == null)
+            return;
+
         // Add any online accounts to the queue that aren't already present
         for (OnlineAccountData onlineAccountData : peersOnlineAccounts) {
+            // Only recent timestamps get an entry in the cache, the others would be rejected later anyway
+            long timestamp = onlineAccountData.getTimestamp();
+            if (!isRecentTimestamp(timestamp, now) || timestamp % getOnlineTimestampModulus() != 0)
+                continue;
 
             Set<OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.computeIfAbsent(onlineAccountData.getTimestamp(), k -> ConcurrentHashMap.newKeySet());
             if (onlineAccounts.contains(onlineAccountData)
@@ -1060,8 +1073,9 @@ public class OnlineAccountsManager {
                 continue;
 
             // Replace stale queued variants because OnlineAccountData equality deliberately ignores signatures.
-            this.onlineAccountsImportQueue.removeIf(existingAccount ->
-                    existingAccount.equals(onlineAccountData) && !isSignatureValidForHeight(existingAccount, nextBlockHeight));
+            if (this.onlineAccountsImportQueue.contains(onlineAccountData))
+                this.onlineAccountsImportQueue.removeIf(existingAccount ->
+                        existingAccount.equals(onlineAccountData) && !isSignatureValidForHeight(existingAccount, nextBlockHeight));
 
             boolean isNewEntry = onlineAccountsImportQueue.add(onlineAccountData);
 

@@ -93,7 +93,11 @@ public class ArbitraryDataTransactionMetadata extends ArbitraryDataMetadata {
                 for (int i=0; i<chunks.length(); i++) {
                     String chunk = chunks.getString(i);
                     if (chunk != null) {
-                        chunksList.add(Base58.decode(chunk));
+                        byte[] chunkHash = Base58.decode(chunk);
+                        if (chunkHash == null) {
+                            throw new DataException("Empty chunk hash in metadata");
+                        }
+                        chunksList.add(chunkHash);
                     }
                 }
             }
@@ -285,8 +289,7 @@ public class ArbitraryDataTransactionMetadata extends ArbitraryDataMetadata {
         // Ensure tags list is mutable
         List<String> mutableTags = new ArrayList<>(tags);
 
-        int tagCount = mutableTags.size();
-        if (tagCount == 0) {
+        if (mutableTags.isEmpty()) {
             return null;
         }
 
@@ -302,7 +305,7 @@ public class ArbitraryDataTransactionMetadata extends ArbitraryDataMetadata {
         }
 
         // Limit the total number of tags
-        if (tagCount > MAX_TAGS_COUNT) {
+        if (mutableTags.size() > MAX_TAGS_COUNT) {
             mutableTags = mutableTags.subList(0, MAX_TAGS_COUNT);
         }
 

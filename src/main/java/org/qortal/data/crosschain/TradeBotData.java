@@ -106,6 +106,22 @@ public class TradeBotData {
 		this.receivingAccountInfo = receivingAccountInfo;
 	}
 
+	/** Returns a copy for showing to users, without anything that could be used to take over the trade. */
+	public TradeBotData withoutSecrets() {
+		TradeBotData copy = new TradeBotData(null, this.acctName, this.tradeState, this.tradeStateValue,
+				this.creatorAddress, this.atAddress,
+				this.timestamp, this.qortAmount,
+				this.tradeNativePublicKey, this.tradeNativePublicKeyHash, this.tradeNativeAddress,
+				null, this.hashOfSecret,
+				this.foreignBlockchain, this.tradeForeignPublicKey, this.tradeForeignPublicKeyHash,
+				this.foreignAmount, null,
+				this.lastTransactionSignature, this.lockTimeA, this.receivingAccountInfo);
+		copy.fundingFee = this.fundingFee;
+		copy.fundingOutputIndex = this.fundingOutputIndex;
+		copy.fundingTxid = this.fundingTxid;
+		return copy;
+	}
+
 	public byte[] getTradePrivateKey() {
 		return this.tradePrivateKey;
 	}

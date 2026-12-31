@@ -41,6 +41,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -238,6 +239,37 @@ public class OnlineAccountsTests extends Common {
                 clearOnlineAccountCaches();
                 setOnlineAccountsSignatureV2Height(originalOnlineAccountsSignatureV2Height);
             }
+        }
+    }
+
+    @Test
+    public void testOnlyRecentTimestampsFromPeersAreKept() throws IllegalAccessException {
+        long modulus = OnlineAccountsManager.getOnlineTimestampModulus();
+        long current = OnlineAccountsManager.getCurrentOnlineAccountTimestamp();
+
+        // Minters send the current timestamp, and the next one ahead of time
+        List<Long> recent = List.of(current - modulus, current, current + modulus);
+        List<Long> others = List.of(current + 3 * modulus, current - 3 * modulus, current + 1, current - 1, 0L, -modulus,
+                Long.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE / modulus * modulus, Long.MIN_VALUE / modulus * modulus);
+
+        List<OnlineAccountData> onlineAccounts = new ArrayList<>();
+        for (List<Long> timestamps : List.of(others, recent, others)) {
+            for (long timestamp : timestamps) {
+                onlineAccounts.add(new OnlineAccountData(timestamp, new byte[Transformer.SIGNATURE_LENGTH], new byte[Transformer.PUBLIC_KEY_LENGTH], 1));
+            }
+        }
+
+        try {
+            clearOnlineAccountCaches();
+
+            OnlineAccountsV3Message onlineAccountsMessage = new OnlineAccountsV3Message(onlineAccounts);
+            FieldUtils.writeField(onlineAccountsMessage, "onlineAccounts", onlineAccounts, true);
+            OnlineAccountsManager.getInstance().onNetworkOnlineAccountsV3Message(null, onlineAccountsMessage);
+
+            assertEquals(Set.copyOf(recent), getCurrentOnlineAccounts().keySet());
+            assertEquals(Set.copyOf(recent), getOnlineAccountsImportQueue().stream().map(OnlineAccountData::getTimestamp).collect(Collectors.toSet()));
+        } finally {
+            clearOnlineAccountCaches();
         }
     }
 

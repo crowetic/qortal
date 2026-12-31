@@ -363,6 +363,9 @@ public class AdminResource {
 			}
 	)
 	public String setting(@PathParam("setting") String setting) {
+		if (Settings.isSecret(setting))
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.UNAUTHORIZED);
+
 		try {
 			Object settingValue = FieldUtils.readField(Settings.getInstance(), setting, true);
 			if (settingValue == null) {

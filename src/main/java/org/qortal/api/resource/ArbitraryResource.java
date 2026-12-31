@@ -92,6 +92,7 @@ import javax.crypto.spec.SecretKeySpec;
 import java.net.FileNameMap;
 import java.net.URLConnection;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -1376,8 +1377,8 @@ public Response uploadChunkNoIdentifier(@HeaderParam(Security.API_KEY_HEADER) St
     Security.checkApiCallAllowed(request);
 
     try {
-		String safeService = Paths.get(serviceString).getFileName().toString();
-        String safeName = Paths.get(name).getFileName().toString();
+		String safeService = this.getSafeFilename(serviceString);
+        String safeName = this.getSafeFilename(name);
 
 		java.nio.file.Path tempDir = Paths.get("uploads-temp", safeService, safeName);
 		Files.createDirectories(tempDir);
@@ -1424,8 +1425,9 @@ public String finalizeUploadNoIdentifier(
     java.nio.file.Path tempFile = null;
     java.nio.file.Path tempDir = null;
 	java.nio.file.Path chunkDir = null;
-    String safeService = Paths.get(serviceString).getFileName().toString();
-	String safeName = Paths.get(name).getFileName().toString();
+    String safeService = this.getSafeFilename(serviceString);
+	String safeName = this.getSafeFilename(name);
+	String safeFilename = (filename == null || filename.isBlank()) ? "qortal-" + NTP.getTime() : this.getSafeFilename(filename);
 
 
 
@@ -1436,10 +1438,8 @@ public String finalizeUploadNoIdentifier(
             throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.INVALID_CRITERIA, "No chunks found for upload");
         }
 
-        String safeFilename = (filename == null || filename.isBlank()) ? "qortal-" + NTP.getTime() : filename;
         tempDir = Files.createTempDirectory("qortal-");
-        String sanitizedFilename = Paths.get(safeFilename).getFileName().toString();
-		tempFile = tempDir.resolve(sanitizedFilename);
+		tempFile = tempDir.resolve(safeFilename);
 
         try (OutputStream out = Files.newOutputStream(tempFile, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
             byte[] buffer = new byte[65536];
@@ -1578,9 +1578,9 @@ public Response uploadChunk(@HeaderParam(Security.API_KEY_HEADER) String apiKey,
     Security.checkApiCallAllowed(request);
 
     try {
-        String safeService = Paths.get(serviceString).getFileName().toString();
-        String safeName = Paths.get(name).getFileName().toString();
-        String safeIdentifier = Paths.get(identifier).getFileName().toString();
+        String safeService = this.getSafeFilename(serviceString);
+        String safeName = this.getSafeFilename(name);
+        String safeIdentifier = this.getSafeFilename(identifier);
 
         java.nio.file.Path tempDir = Paths.get("uploads-temp", safeService, safeName, safeIdentifier);
 
@@ -1632,10 +1632,12 @@ public String finalizeUpload(
 	
 	
 
+    String safeService = this.getSafeFilename(serviceString);
+    String safeName = this.getSafeFilename(name);
+    String safeIdentifier = this.getSafeFilename(identifier);
+    String safeFilename = (filename == null || filename.isBlank()) ? "qortal-" + NTP.getTime() : this.getSafeFilename(filename);
+
     try {
-		String safeService = Paths.get(serviceString).getFileName().toString();
-	String safeName = Paths.get(name).getFileName().toString();
-	String safeIdentifier = Paths.get(identifier).getFileName().toString();
 	java.nio.file.Path baseUploadsDir = Paths.get("uploads-temp"); // relative to Qortal working dir
 	chunkDir = baseUploadsDir.resolve(safeService).resolve(safeName).resolve(safeIdentifier);
 		
@@ -1643,15 +1645,8 @@ public String finalizeUpload(
             throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.INVALID_CRITERIA, "No chunks found for upload");
         }
 
-        // Step 1: Determine a safe filename for disk temp file (regardless of extension correctness)
-        String safeFilename = filename;
-        if (filename == null || filename.isBlank()) {
-			safeFilename = "qortal-" + NTP.getTime();
-		} 
-
         tempDir = Files.createTempDirectory("qortal-");
-        String sanitizedFilename = Paths.get(safeFilename).getFileName().toString();
-		tempFile = tempDir.resolve(sanitizedFilename);
+		tempFile = tempDir.resolve(safeFilename);
 
 
         // Step 2: Merge chunks
@@ -2183,10 +2178,30 @@ public String finalizeUpload(
 		return "Unable to generate preview URL";
 	}
 
+	/** Returns the last part of the supplied path, which is safe to use as the name of a file or folder of our own. */
+	private String getSafeFilename(String path) {
+		java.nio.file.Path filename = null;
+		try {
+			filename = Paths.get(path).getFileName();
+		} catch (InvalidPathException e) {
+			// Refused below
+		}
+
+		if (filename == null || Arrays.asList("", ".", "..").contains(filename.toString())) {
+			throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.INVALID_CRITERIA, "Invalid name for a file");
+		}
+		return filename.toString();
+	}
+
 	private String upload(Service service, String name, String identifier,
 						  String path, String string, String base64, boolean zipped, Long fee, String filename,
 						  String title, String description, List<String> tags, Category category,
 						  Boolean preview) {
+		if (path == null && filename != null && !filename.isBlank()) {
+			// Data is written to a temporary folder under this name, so only use its last part
+			filename = this.getSafeFilename(filename.replace('\\', '/'));
+		}
+
 		// Fetch public key from registered name
 		try (final Repository repository = RepositoryManager.getRepository()) {
 			NameData nameData = repository.getNameRepository().fromName(name);
@@ -2388,8 +2403,10 @@ public String finalizeUpload(
 				}
 			}
 	
-			java.nio.file.Path path = Paths.get(outputPath.toString(), filepath);
-			if (!Files.exists(path)) {
+			// Make sure that the requested file is inside the resource's directory
+			java.nio.file.Path rootPath = outputPath.toAbsolutePath().normalize();
+			java.nio.file.Path path = Paths.get(rootPath.toString(), filepath).normalize();
+			if (!path.startsWith(rootPath) || !Files.exists(path)) {
 				throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.INVALID_CRITERIA, "No file exists at filepath: " + filepath);
 			}
 	

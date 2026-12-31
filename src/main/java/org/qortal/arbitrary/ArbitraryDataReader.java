@@ -95,6 +95,11 @@ public class ArbitraryDataReader {
             identifier = null;
         }
 
+        // The hash becomes part of a file path, so make sure that it is one
+        if (resourceIdType == ResourceIdType.FILE_HASH && !isFileHash(resourceId)) {
+            throw new DataException("Invalid file hash");
+        }
+
         this.resourceId = resourceId;
         this.resourceIdType = resourceIdType;
         this.service = service;
@@ -106,6 +111,15 @@ public class ArbitraryDataReader {
         // By default we can request missing files
         // Callers can use setCanRequestMissingFiles(false) to prevent it
         this.canRequestMissingFiles = true;
+    }
+
+    private static boolean isFileHash(String hash58) {
+        try {
+            byte[] hash = Base58.decode(hash58);
+            return hash != null && hash.length == Transformer.SHA256_LENGTH;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     private Path buildWorkingPath() throws DataException {
@@ -409,6 +423,9 @@ public class ArbitraryDataReader {
     private void fetchFromFileHash() throws DataException {
         // Load data file directly from the hash (without a signature)
         ArbitraryDataFile arbitraryDataFile = ArbitraryDataFile.fromHash58(resourceId, null);
+        if (!Files.isRegularFile(arbitraryDataFile.getFilePath())) {
+            throw new DataException(String.format("File not found for hash %s", resourceId));
+        }
         // Set filePath to the location of the ArbitraryDataFile
         this.filePath = arbitraryDataFile.getFilePath();
     }

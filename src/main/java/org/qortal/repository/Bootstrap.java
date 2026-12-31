@@ -25,6 +25,7 @@ import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.file.*;
 import java.security.SecureRandom;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeoutException;
@@ -218,6 +219,8 @@ public class Bootstrap {
 
         Path inputPath = null;
         Path outputPath = null;
+        List<byte[]> tradeBotDeletions = Collections.emptyList();
+        boolean localDataRemoved = false;
 
         try {
 
@@ -225,10 +228,14 @@ public class Bootstrap {
             repository.exportNodeLocalData();
 
             LOGGER.info("Deleting trade bot states...");
+            tradeBotDeletions = repository.getCrossChainRepository().getTradeBotDeletions();
             List<TradeBotData> allTradeBotData = repository.getCrossChainRepository().getAllTradeBotData();
             for (TradeBotData tradeBotData : allTradeBotData) {
                 repository.getCrossChainRepository().delete(tradeBotData.getTradePrivateKey());
             }
+
+            // Private keys of deleted trades are kept too, so these also have to be left out of the bootstrap
+            repository.getCrossChainRepository().deleteTradeBotDeletions();
 
             LOGGER.info("Deleting minting accounts...");
             List<MintingAccountData> mintingAccounts = repository.getAccountRepository().getMintingAccounts();
@@ -237,6 +244,7 @@ public class Bootstrap {
             }
 
             repository.saveChanges();
+            localDataRemoved = true;
 
             LOGGER.info("Deleting peers list...");
             repository.getNetworkRepository().deleteAllPeers();
@@ -294,18 +302,24 @@ public class Bootstrap {
         }
         finally {
             try {
-                LOGGER.info("Re-importing local data...");
-                Path exportPath = HSQLDBImportExport.getExportDirectory(false);
-                repository.importDataFromFile(Paths.get(exportPath.toString(), "TradeBotStates.json").toString());
-                repository.importDataFromFile(Paths.get(exportPath.toString(), "MintingAccounts.json").toString());
-                repository.saveChanges();
-
+                repository.discardChanges();
+                if (localDataRemoved) {
+                    LOGGER.info("Re-importing local data...");
+                    for (byte[] tradePrivateKey : tradeBotDeletions) {
+                        repository.getCrossChainRepository().delete(tradePrivateKey);
+                    }
+                    // Restore deletion markers even if a later JSON import fails.
+                    repository.saveChanges();
+                    Path exportPath = HSQLDBImportExport.getExportDirectory(false);
+                    repository.importDataFromFile(exportPath.resolve("TradeBotStates.json").toString());
+                    repository.importDataFromFile(exportPath.resolve("MintingAccounts.json").toString());
+                    repository.saveChanges();
+                }
             } catch (IOException e) {
                 LOGGER.info("Unable to re-import local data, but created bootstrap is still valid. {}", e);
+            } finally {
+                blockchainLock.unlock();
             }
-
-            LOGGER.info("Unlocking blockchain...");
-            blockchainLock.unlock();
 
             // Cleanup
             LOGGER.info("Cleaning up...");

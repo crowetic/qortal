@@ -225,4 +225,31 @@ public class HSQLDBCrossChainRepository implements CrossChainRepository {
 		}
 	}
 
+	@Override
+	public List<byte[]> getTradeBotDeletions() throws DataException {
+		List<byte[]> tradePrivateKeys = new ArrayList<>();
+
+		try (ResultSet resultSet = this.repository.checkedExecute("SELECT trade_private_key FROM TradeBotStateDeletions")) {
+			if (resultSet == null)
+				return tradePrivateKeys;
+
+			do {
+				tradePrivateKeys.add(resultSet.getBytes(1));
+			} while (resultSet.next());
+
+			return tradePrivateKeys;
+		} catch (SQLException e) {
+			throw new DataException("Unable to fetch definitive trade-bot deletions", e);
+		}
+	}
+
+	@Override
+	public void deleteTradeBotDeletions() throws DataException {
+		try {
+			this.repository.delete("TradeBotStateDeletions");
+		} catch (SQLException e) {
+			throw new DataException("Unable to delete definitive trade-bot deletions", e);
+		}
+	}
+
 }

@@ -21,4 +21,10 @@ public interface CrossChainRepository {
 	/** Definitive local deletion, kept separately so a stale startup backup cannot resurrect it. */
 	public boolean wasTradeBotDeleted(byte[] tradePrivateKey) throws DataException;
 
+	/** Returns the private keys of all definitive local deletions. */
+	public List<byte[]> getTradeBotDeletions() throws DataException;
+
+	/** Forgets all definitive local deletions. */
+	public void deleteTradeBotDeletions() throws DataException;
+
 }

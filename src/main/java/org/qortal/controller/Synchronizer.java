@@ -149,7 +149,14 @@ public class Synchronizer extends Thread {
 
 				if (requestSync) {
 					requestSync = false;
-					boolean success = Synchronizer.getInstance().potentiallySynchronize();
+					boolean success;
+					try {
+						success = Synchronizer.getInstance().potentiallySynchronize();
+					} catch (RuntimeException e) {
+						// Keep this thread going, and wait for the next sync request
+						LOGGER.error("Unexpected error during synchronization", e);
+						success = true;
+					}
 					if (!success) {
 						// Something went wrong, so try again next time
 						requestSync = true;
@@ -357,21 +364,25 @@ public class Synchronizer extends Thread {
 		boolean hasStatusChanged = false;
 		BlockData priorChainTip = Controller.getInstance().getChainTip();
 
-		synchronized (this.syncLock) {
-			this.syncPercent = (priorChainTip.getHeight() * 100) / peer.getChainTipData().getHeight();
-
-			// Only update SysTray if we're potentially changing height
-			if (this.syncPercent < 100) {
-				this.isSynchronizing = true;
-				hasStatusChanged = true;
-			}
-		}
-		peer.setSyncInProgress(true);
-
-		if (hasStatusChanged)
-			Controller.getInstance().updateSysTray();
+		BlockSummaryData peerChainTip = peer.getChainTipData();
+		if (peerChainTip == null || peerChainTip.getHeight() < 1)
+			return SynchronizationResult.NO_REPLY;
 
 		try {
+			synchronized (this.syncLock) {
+				this.syncPercent = (priorChainTip.getHeight() * 100) / peerChainTip.getHeight();
+
+				// Only update SysTray if we're potentially changing height
+				if (this.syncPercent < 100) {
+					this.isSynchronizing = true;
+					hasStatusChanged = true;
+				}
+			}
+			peer.setSyncInProgress(true);
+
+			if (hasStatusChanged)
+				Controller.getInstance().updateSysTray();
+
 			SynchronizationResult syncResult = Synchronizer.getInstance().synchronize(peer, force);
 			switch (syncResult) {
 				case GENESIS_ONLY:
@@ -452,6 +463,10 @@ public class Synchronizer extends Thread {
 			}
 
 			return syncResult;
+		} catch (RuntimeException e) {
+			// Probably caused by data from this peer, so don't use it again for a while
+			Network.getInstance().peerMisbehaved(peer);
+			throw e;
 		} finally {
 			this.isSynchronizing = false;
 			peer.setSyncInProgress(false);
@@ -551,7 +566,13 @@ public class Synchronizer extends Thread {
 					peer.setCommonBlockData(null);
 
 					// Search for the common block
-					Synchronizer.getInstance().findCommonBlockWithPeer(peer, repository);
+					try {
+						Synchronizer.getInstance().findCommonBlockWithPeer(peer, repository);
+					} catch (RuntimeException e) {
+						// Don't use this peer again for a while, but continue with the others
+						LOGGER.warn(String.format("Unexpected error while searching for common block with peer %s", peer), e);
+						Network.getInstance().peerMisbehaved(peer);
+					}
 					if (peer.getCommonBlockData() != null)
 						commonBlocksFound++;
 

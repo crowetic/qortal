@@ -50,7 +50,8 @@ public class ArbitraryDataMetadata {
             this.loadJson();
             this.readJson();
 
-        } catch (JSONException e) {
+        } catch (RuntimeException e) {
+            // Not only JSONException, but also NumberFormatException if it contains invalid base58
             throw new DataException(String.format("Unable to read JSON at path %s: %s", this.filePath, e.getMessage()));
         }
     }

@@ -646,7 +646,8 @@ public class ArbitraryMetadataManager {
 
                     if (totalRequestTime < RELAY_REQUEST_MAX_DURATION) {
                         // Relay request hasn't timed out yet, so can potentially be rebroadcast
-                        if (requestHops < RELAY_REQUEST_MAX_HOPS) {
+                        // The hop count comes from the other peer. It starts at 0, so it's never below 1 here.
+                        if (requestHops > 0 && requestHops < RELAY_REQUEST_MAX_HOPS) {
                             // Relay request hasn't reached the maximum number of hops yet, so can be rebroadcast
 
                             byte[] signature = signatureBySignature58.get(signature58);

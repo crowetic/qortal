@@ -27,6 +27,8 @@ import org.qortal.utils.NTP;
 import org.qortal.utils.NamedThreadFactory;
 
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.StandardSocketOptions;
@@ -59,6 +61,8 @@ public class NetworkData {
 
     //  Maximum time allowed for handshake to complete, in milliseconds.
     private static final long HANDSHAKE_TIMEOUT = 60 * 1000L; // ms
+    private static final long HANDSHAKE_TIMEOUT_WHEN_FULL = 20 * 1000L; // ms
+    private static final long INBOUND_LIMIT_WARNING_INTERVAL = 60 * 60 * 1000L; // ms
 
     private static final byte[] MAINNET_MESSAGE_MAGIC = new byte[]{0x51, 0x4f, 0x52, 0x54}; // QORT
     // Magic for devnet. Only use for testing and development.
@@ -190,6 +194,7 @@ public class NetworkData {
     }
 
     private String bindAddress = null;
+    private long lastInboundLimitWarning = 0L;
 
     /** Dedicated I/O: select/read/write only. Never runs message handling. */
     private Thread ioThread;
@@ -673,6 +678,81 @@ public class NetworkData {
         }
     }
 
+    /**
+     * Makes sure that we can accept one more inbound connection, from this address. If there are too many,
+     * then one that is stuck in its handshake is closed, or a peer that prunePeers() would disconnect later.
+     * Outbound connections don't count, as we choose those ourselves.
+     *
+     * @return false if there is no room, so that the new connection needs to be closed
+     */
+    public boolean makeRoomForInboundPeer(InetAddress address) {
+        List<Peer> inboundPeers = this.getImmutableConnectedPeers().stream()
+                .filter(peer -> !peer.isOutbound())
+                .collect(Collectors.toList());
+
+        // Behind a proxy or in a container, all peers can have the same private address
+        if (!isPrivateAddress(address)) {
+            byte[] network = networkOf(address);
+            List<Peer> peersFromSameNetwork = inboundPeers.stream()
+                    .filter(peer -> peer.getResolvedAddress() != null && peer.getResolvedAddress().getAddress() != null
+                            && Arrays.equals(networkOf(peer.getResolvedAddress().getAddress()), network))
+                    .collect(Collectors.toList());
+
+            if (peersFromSameNetwork.size() >= Settings.getInstance().getMaxInboundDataPeersPerAddress()) {
+                if (disconnectStuckPeer(peersFromSameNetwork))
+                    return true;
+
+                long now = System.currentTimeMillis();
+                if (now - this.lastInboundLimitWarning > INBOUND_LIMIT_WARNING_INTERVAL) {
+                    this.lastInboundLimitWarning = now;
+                    LOGGER.info("Too many data connections from {}. If other peers connect through a proxy with this address, "
+                            + "increase maxInboundDataPeersPerAddress in the settings", address.getHostAddress());
+                }
+                return false;
+            }
+        }
+
+        if (inboundPeers.size() < Settings.getInstance().getMaxInboundDataPeers() || disconnectStuckPeer(inboundPeers))
+            return true;
+
+        // Only above the number of peers that we keep anyway, so that new connections can't replace all of those
+        if (this.getImmutableHandshakedPeers().size() <= Settings.getInstance().getMaxDataPeers())
+            return false;
+
+        Optional<Peer> oldPeer = inboundPeers.stream()
+                .filter(peer -> peer.getHandshakeStatus() == Handshake.COMPLETED)
+                .min(Comparator.comparingLong(Peer::getLastQDNUse));
+        oldPeer.ifPresent(peer -> peer.disconnect("Over Max and Old"));
+        return oldPeer.isPresent();
+    }
+
+    /** Disconnects the peer that has been in its handshake for the longest time, unless they all just connected. */
+    private boolean disconnectStuckPeer(List<Peer> peers) {
+        final Long ntpTime = NTP.getTime();
+        final long now = ntpTime != null ? ntpTime : System.currentTimeMillis();
+
+        Optional<Peer> stuckPeer = peers.stream()
+                .filter(peer -> peer.getHandshakeStatus() != Handshake.COMPLETED && peer.getConnectionTimestamp() != null
+                        && peer.getConnectionTimestamp() < now - HANDSHAKE_TIMEOUT_WHEN_FULL)
+                .min(Comparator.comparingLong(Peer::getConnectionTimestamp));
+        stuckPeer.ifPresent(peer -> peer.disconnect("handshake takes too long while other peers are waiting"));
+        return stuckPeer.isPresent();
+    }
+
+    /** Includes fc00::/7 and 100.64.0.0/10, which tunnels use. */
+    private static boolean isPrivateAddress(InetAddress address) {
+        byte[] bytes = address.getAddress();
+        return Peer.isAddressLocal(address)
+                || (address instanceof Inet6Address && (bytes[0] & 0xfe) == 0xfc)
+                || (address instanceof Inet4Address && bytes[0] == 100 && (bytes[1] & 0xc0) == 64);
+    }
+
+    /** Returns an IPv4 address, or the first 56 bits of an IPv6 address, as the rest is often up to a single customer. */
+    private static byte[] networkOf(InetAddress address) {
+        byte[] bytes = address.getAddress();
+        return address instanceof Inet6Address ? Arrays.copyOf(bytes, 7) : bytes;
+    }
+
     public List<PeerAddress> getSelfPeers() {
         synchronized (this.selfPeers) {
             return new ArrayList<>(this.selfPeers);
@@ -943,6 +1023,12 @@ public class NetworkData {
                             setInterestOps(serverSelectionKey.channel(), SelectionKey.OP_ACCEPT);
                         }
                     } catch (CancelledKeyException e) {
+                    } catch (RuntimeException e) {
+                        // Only this peer is affected, so keep the thread going for all others
+                        Peer peer = (Peer) key.attachment();
+                        LOGGER.warn("NetworkData I/O thread encountered unexpected error with peer {}", peer, e);
+                        if (peer != null)
+                            peer.disconnect("Unexpected error");
                     }
                 }
             }

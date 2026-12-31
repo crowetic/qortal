@@ -139,6 +139,12 @@ public class ArbitraryDataRenderer {
                 filePath = Paths.get(unzippedPath, filename);
             }
             
+            // Make sure that the requested file is inside the resource's directory
+            Path rootPath = Paths.get(unzippedPath).toAbsolutePath().normalize();
+            if (!filePath.toAbsolutePath().normalize().startsWith(rootPath)) {
+                return ArbitraryDataRenderer.getResponse(response, 404, "Error 404: File Not Found");
+            }
+
             // If the file doesn't exist, we may need to route the request elsewhere, or cleanup
             if (!Files.exists(filePath)) {
                 if (inPath.equals("/")) {
@@ -240,10 +246,10 @@ public class ArbitraryDataRenderer {
             responseString = Resources.toString(url, StandardCharsets.UTF_8);
 
             // Replace vars
-            responseString = responseString.replace("%%SERVICE%%", service.toString());
-            responseString = responseString.replace("%%NAME%%", name);
-            responseString = responseString.replace("%%IDENTIFIER%%", identifier);
-            responseString = responseString.replace("%%THEME%%", theme);
+            responseString = responseString.replace("%%SERVICE%%", HTMLParser.escapeForScript(service.toString()));
+            responseString = responseString.replace("%%NAME%%", HTMLParser.escapeForScript(name));
+            responseString = responseString.replace("%%IDENTIFIER%%", HTMLParser.escapeForScript(identifier));
+            responseString = responseString.replace("%%THEME%%", HTMLParser.escapeForScript(theme));
 
         } catch (IOException e) {
             LOGGER.info("Unable to show loading screen: {}", e.getMessage());

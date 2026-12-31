@@ -152,6 +152,16 @@ public class ArbitraryTransaction extends Transaction {
 	}
 
 	@Override
+	public ValidationResult isValidUnconfirmed() throws DataException {
+		// The database can't store larger service numbers. Not checked for transactions in blocks.
+		int service = this.arbitraryTransactionData.getServiceInt();
+		if (service < 0 || service > Short.MAX_VALUE)
+			return ValidationResult.NOT_SUPPORTED;
+
+		return super.isValidUnconfirmed();
+	}
+
+	@Override
 	public ValidationResult isValid() throws DataException {
 		// Check that some data - or a data hash - has been supplied
 		if (arbitraryTransactionData.getData() == null) {
@@ -225,7 +235,7 @@ public class ArbitraryTransaction extends Transaction {
 		try {
 			transactionBytes = ArbitraryTransactionTransformer.toBytesForSigning(this.transactionData);
 		} catch (TransformationException e) {
-			throw new RuntimeException("Unable to transform transaction to byte array for verification", e);
+			return false;
 		}
 
 		if (!Crypto.verify(this.transactionData.getCreatorPublicKey(), signature, transactionBytes)) {
@@ -471,7 +481,12 @@ public class ArbitraryTransaction extends Transaction {
 			if (metadataFile.exists()) {
 				ArbitraryDataTransactionMetadata transactionMetadata = new ArbitraryDataTransactionMetadata(metadataFile.getFilePath());
 				try {
-					transactionMetadata.read();
+					try {
+						transactionMetadata.read();
+					} catch (DataException e) {
+						// The publisher decides what is in this file, so other resources mustn't be affected if it's unreadable
+						throw new IOException(e);
+					}
 
 					ArbitraryResourceMetadata metadata = new ArbitraryResourceMetadata();
 					metadata.setArbitraryResourceData(arbitraryResourceData);

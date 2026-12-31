@@ -83,6 +83,17 @@ public class ChannelAcceptTask implements Task {
             }
         }
 
+        // Peers can look for data elsewhere, so close the connection instead of leaving them waiting
+        if (networkType == Peer.NETWORKDATA && !datanetwork.makeRoomForInboundPeer(socketChannel.socket().getInetAddress())) {
+            try {
+                LOGGER.debug("Connection discarded from data peer {} because there are too many", address);
+                socketChannel.close();
+            } catch (IOException e) {
+                // IGNORE
+            }
+            return;
+        }
+
         final Long now = NTP.getTime();
         Peer newPeer;
 

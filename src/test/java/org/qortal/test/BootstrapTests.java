@@ -1,5 +1,6 @@
 package org.qortal.test;
 
+import com.google.common.hash.HashCode;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.junit.After;
@@ -9,17 +10,20 @@ import org.qortal.account.PrivateKeyAccount;
 import org.qortal.controller.BlockMinter;
 import org.qortal.controller.Controller;
 import org.qortal.data.block.BlockData;
+import org.qortal.data.crosschain.TradeBotData;
 import org.qortal.repository.*;
 import org.qortal.settings.Settings;
 import org.qortal.test.common.AtUtils;
 import org.qortal.test.common.Common;
 import org.qortal.transform.TransformationException;
 import org.qortal.utils.NTP;
+import org.qortal.utils.SevenZ;
 
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
@@ -27,6 +31,9 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Random;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.junit.Assert.*;
 
@@ -157,6 +164,67 @@ public class BootstrapTests extends Common {
         }
     }
 
+
+    @Test
+    public void testBootstrapDoesNotContainTradePrivateKeys() throws DataException, InterruptedException, TransformationException, IOException {
+        byte[] activeKey = new byte[32];
+        byte[] deletedKey = new byte[32];
+        new Random().nextBytes(activeKey);
+        new Random().nextBytes(deletedKey);
+
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            this.buildDummyBlockchain(repository);
+
+            repository.getCrossChainRepository().save(this.buildTradeBotData(activeKey));
+            repository.getCrossChainRepository().save(this.buildTradeBotData(deletedKey));
+            repository.saveChanges();
+            repository.getCrossChainRepository().delete(deletedKey);
+            repository.saveChanges();
+
+            Path bootstrapPath = Paths.get(new Bootstrap(repository).create());
+
+            Path extractedPath = Files.createTempDirectory("BootstrapTests");
+            try {
+                SevenZ.decompress(bootstrapPath.toString(), extractedPath.toFile());
+                assertFalse(this.containsKey(extractedPath, activeKey));
+                assertFalse(this.containsKey(extractedPath, deletedKey));
+            } finally {
+                FileUtils.deleteDirectory(extractedPath.toFile());
+            }
+
+            // This node still has its trade, and still knows about the deleted one
+            assertNotNull(repository.getCrossChainRepository().getTradeBotData(activeKey));
+            assertFalse(repository.getCrossChainRepository().wasTradeBotDeleted(activeKey));
+            assertNull(repository.getCrossChainRepository().getTradeBotData(deletedKey));
+            assertTrue(repository.getCrossChainRepository().wasTradeBotDeleted(deletedKey));
+        }
+    }
+
+    private TradeBotData buildTradeBotData(byte[] tradePrivateKey) {
+        return new TradeBotData(tradePrivateKey, "TestACCT", "BOB_WAITING_FOR_MESSAGE", 15,
+                "creatorAddress", "atAddress", 1L, 100000000L, new byte[32], new byte[20], "nativeAddress",
+                new byte[32], new byte[20], "LITECOIN", new byte[33], new byte[20], 1000L, "foreignKey", null, 5, new byte[20]);
+    }
+
+    /** Looks for a key in all files, both as raw bytes and in the hex format used by database scripts. */
+    private boolean containsKey(Path directory, byte[] key) throws IOException {
+        String rawKey = new String(key, StandardCharsets.ISO_8859_1);
+        String hexKey = HashCode.fromBytes(key).toString();
+
+        List<Path> files;
+        try (Stream<Path> paths = Files.walk(directory)) {
+            files = paths.filter(Files::isRegularFile).collect(Collectors.toList());
+        }
+        assertFalse(files.isEmpty());
+
+        for (Path file : files) {
+            String contents = Files.readString(file, StandardCharsets.ISO_8859_1);
+            if (contents.contains(rawKey) || contents.toLowerCase().contains(hexKey)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     private void buildDummyBlockchain(Repository repository) throws DataException, InterruptedException, TransformationException, IOException {
         // Alice self share online

@@ -15,6 +15,8 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 
 public class SevenZ {
 
@@ -30,34 +32,63 @@ public class SevenZ {
         }
     }
 
+    /**
+     * Unpacks an archive.
+     *
+     * @throws IOException if unpacking fails, or if the archive has a file that doesn't belong inside the destination
+     */
     public static void decompress(String in, File destination) throws IOException {
-        SevenZFile sevenZFile = new SevenZFile(new File(in));
+        try (SevenZFile sevenZFile = new SevenZFile(new File(in))) {
+            decompress(sevenZFile, destination);
+        }
+    }
+
+    private static void decompress(SevenZFile sevenZFile, File destination) throws IOException {
         SevenZArchiveEntry entry;
         while ((entry = sevenZFile.getNextEntry()) != null){
             if (entry.isDirectory()){
                 continue;
             }
-            File curfile = new File(destination, entry.getName());
+            File curfile = newFile(destination, entry.getName());
             File parent = curfile.getParentFile();
             if (!parent.exists()) {
                 parent.mkdirs();
             }
             long fileSize = entry.getSize();
 
-            FileOutputStream out = new FileOutputStream(curfile);
-            byte[] b = new byte[1024 * 1024];
-            int count;
-            long extracted = 0;
+            try (FileOutputStream out = new FileOutputStream(curfile)) {
+                byte[] b = new byte[1024 * 1024];
+                int count;
+                long extracted = 0;
 
-            while ((count = sevenZFile.read(b)) > 0) {
-                out.write(b, 0, count);
-                extracted += count;
+                while ((count = sevenZFile.read(b)) > 0) {
+                    out.write(b, 0, count);
+                    extracted += count;
 
-                int progress = (int)((double)extracted / (double)fileSize * 100);
-                SplashFrame.getInstance().updateStatus(String.format("Extracting %s... (%d%%)", curfile.getName(), progress));
+                    int progress = (int)((double)extracted / (double)fileSize * 100);
+                    SplashFrame.getInstance().updateStatus(String.format("Extracting %s... (%d%%)", curfile.getName(), progress));
+                }
             }
-            out.close();
         }
+    }
+
+    /** Returns the file for an entry, after making sure that it is inside the destination. */
+    private static File newFile(File destination, String entryName) throws IOException {
+        if (entryName == null) {
+            throw new IOException("Archive entry has no name");
+        }
+
+        try {
+            Path destinationPath = destination.toPath().toAbsolutePath().normalize();
+            Path filePath = new File(destination, entryName).toPath().toAbsolutePath().normalize();
+            if (filePath.startsWith(destinationPath) && !filePath.equals(destinationPath)) {
+                return filePath.toFile();
+            }
+        } catch (InvalidPathException e) {
+            // Not a valid name on this system, so handle it like the others
+        }
+
+        throw new IOException("Archive entry is outside of the target directory: " + entryName);
     }
 
     private static void addToArchiveCompression(SevenZOutputFile out, File file, String dir) throws IOException {
