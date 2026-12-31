@@ -1,15 +1,21 @@
 package org.qortal.test.arbitrary;
 
+import org.apache.commons.lang3.reflect.FieldUtils;
+import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.qortal.arbitrary.ArbitraryDataFile;
 import org.qortal.arbitrary.ArbitraryDataFile.ResourceIdType;
 import org.qortal.arbitrary.ArbitraryDataReader;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.crypto.AES;
 import org.qortal.repository.DataException;
+import org.qortal.settings.Settings;
 import org.qortal.test.common.Common;
 import org.qortal.utils.Base58;
+import org.qortal.utils.FilesystemUtils;
 
 import javax.crypto.SecretKey;
 import java.nio.charset.StandardCharsets;
@@ -24,8 +30,17 @@ public class ArbitraryDataReaderTests extends Common {
 
     private static final String ALGORITHM = "AES/CBC/PKCS5Padding";
 
+    @Rule
+    public TemporaryFolder folder = new TemporaryFolder();
+
     @Before
     public void beforeTest() throws DataException {
+        Common.useDefaultSettings();
+    }
+
+    @After
+    public void afterTest() throws DataException {
+        // Restores the data paths too
         Common.useDefaultSettings();
     }
 
@@ -54,6 +69,39 @@ public class ArbitraryDataReaderTests extends Common {
 
         assertFalse(reader.isCachedDataAvailable());
         assertFalse(Files.exists(reader.getUncompressedPath()));
+    }
+
+    @Test
+    public void testOnlyHashesAreAccepted() throws Exception {
+        FieldUtils.writeField(Settings.getInstance(), "dataPath", folder.newFolder("data").getPath(), true);
+        FieldUtils.writeField(Settings.getInstance(), "tempDataPath", folder.newFolder("temp").getPath(), true);
+        Path file = Files.writeString(folder.newFolder("other").toPath().resolve("file.txt"), "file");
+
+        // Loading works for a hash
+        ArbitraryDataReader reader = createReader("data/first.txt");
+        reader.loadSynchronously(true);
+        assertTrue(reader.isCachedDataAvailable());
+
+        for (String hash58 : new String[] {".././other", "..", "", "abc", Base58.encode(new byte[31]), Base58.encode(new byte[33])}) {
+            try {
+                new ArbitraryDataReader(hash58, ResourceIdType.FILE_HASH, Service.ARBITRARY_DATA, null).loadSynchronously(true);
+                fail(String.format("'%s' should be refused", hash58));
+            } catch (DataException e) {
+                // Expected
+            }
+            assertTrue("The other folder is gone", Files.exists(file));
+        }
+    }
+
+    @Test
+    public void testPathInsideDataOrTempPath() {
+        Path dataPath = Path.of(Settings.getInstance().getDataPath());
+
+        assertTrue(FilesystemUtils.pathInsideDataOrTempPath(dataPath.resolve("ab/cd/file")));
+        assertTrue(FilesystemUtils.pathInsideDataOrTempPath(dataPath.toAbsolutePath().resolve("ab/../file")));
+        assertTrue(FilesystemUtils.pathInsideDataOrTempPath(Path.of(".").resolve(dataPath).resolve("file")));
+        assertFalse(FilesystemUtils.pathInsideDataOrTempPath(dataPath.resolve("../file")));
+        assertFalse(FilesystemUtils.pathInsideDataOrTempPath(dataPath.resolve("ab/../../file")));
     }
 
     /** Creates a reader for an encrypted zip with the given entries, each containing its own name. */

@@ -1219,6 +1219,14 @@ public class HSQLDBDatabaseUpdates {
 					orderSharedPayments(connection);
 					break;
 
+				case 58:
+					// Preserve the real processing order for rollback without reordering forward validation.
+					try (ResultSet tables = connection.getMetaData().getTables(null, "PUBLIC", "TRANSACTIONS", null)) {
+						if (tables.next())
+							stmt.execute("ALTER TABLE Transactions ADD COLUMN IF NOT EXISTS decision_sequence INTEGER");
+					}
+					break;
+
 				default:
 					// nothing to do
 					return false;

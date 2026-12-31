@@ -200,9 +200,9 @@ public class FilesystemUtils {
         if (path == null) {
             return false;
         }
-        Path dataPath = Paths.get(Settings.getInstance().getDataPath()).toAbsolutePath();
-        Path tempDataPath = Paths.get(Settings.getInstance().getTempDataPath()).toAbsolutePath();
-        Path absolutePath = path.toAbsolutePath();
+        Path dataPath = Paths.get(Settings.getInstance().getDataPath()).toAbsolutePath().normalize();
+        Path tempDataPath = Paths.get(Settings.getInstance().getTempDataPath()).toAbsolutePath().normalize();
+        Path absolutePath = path.toAbsolutePath().normalize();
         if (absolutePath.startsWith(dataPath) || absolutePath.startsWith(tempDataPath)) {
             return true;
         }

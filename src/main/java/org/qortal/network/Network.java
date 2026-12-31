@@ -1046,6 +1046,12 @@ public class Network {
                         }
                     } catch (CancelledKeyException e) {
                         // key was cancelled between isValid() and isReadable/isWritable
+                    } catch (RuntimeException e) {
+                        // Only this peer is affected, so keep the thread going for all others
+                        Peer peer = (Peer) key.attachment();
+                        LOGGER.warn("Network I/O thread encountered unexpected error with peer {}", peer, e);
+                        if (peer != null)
+                            peer.disconnect("Unexpected error");
                     }
                 }
             }

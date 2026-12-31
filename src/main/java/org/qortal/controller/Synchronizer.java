@@ -149,7 +149,14 @@ public class Synchronizer extends Thread {
 
 				if (requestSync) {
 					requestSync = false;
-					boolean success = Synchronizer.getInstance().potentiallySynchronize();
+					boolean success;
+					try {
+						success = Synchronizer.getInstance().potentiallySynchronize();
+					} catch (RuntimeException e) {
+						// Keep this thread going, and wait for the next sync request
+						LOGGER.error("Unexpected error during synchronization", e);
+						success = true;
+					}
 					if (!success) {
 						// Something went wrong, so try again next time
 						requestSync = true;
@@ -357,21 +364,25 @@ public class Synchronizer extends Thread {
 		boolean hasStatusChanged = false;
 		BlockData priorChainTip = Controller.getInstance().getChainTip();
 
-		synchronized (this.syncLock) {
-			this.syncPercent = (priorChainTip.getHeight() * 100) / peer.getChainTipData().getHeight();
-
-			// Only update SysTray if we're potentially changing height
-			if (this.syncPercent < 100) {
-				this.isSynchronizing = true;
-				hasStatusChanged = true;
-			}
-		}
-		peer.setSyncInProgress(true);
-
-		if (hasStatusChanged)
-			Controller.getInstance().updateSysTray();
+		BlockSummaryData peerChainTip = peer.getChainTipData();
+		if (peerChainTip == null || peerChainTip.getHeight() < 1)
+			return SynchronizationResult.NO_REPLY;
 
 		try {
+			synchronized (this.syncLock) {
+				this.syncPercent = (priorChainTip.getHeight() * 100) / peerChainTip.getHeight();
+
+				// Only update SysTray if we're potentially changing height
+				if (this.syncPercent < 100) {
+					this.isSynchronizing = true;
+					hasStatusChanged = true;
+				}
+			}
+			peer.setSyncInProgress(true);
+
+			if (hasStatusChanged)
+				Controller.getInstance().updateSysTray();
+
 			SynchronizationResult syncResult = Synchronizer.getInstance().synchronize(peer, force);
 			switch (syncResult) {
 				case GENESIS_ONLY:
@@ -452,6 +463,10 @@ public class Synchronizer extends Thread {
 			}
 
 			return syncResult;
+		} catch (RuntimeException e) {
+			// Probably caused by data from this peer, so don't use it again for a while
+			Network.getInstance().peerMisbehaved(peer);
+			throw e;
 		} finally {
 			this.isSynchronizing = false;
 			peer.setSyncInProgress(false);
@@ -551,7 +566,13 @@ public class Synchronizer extends Thread {
 					peer.setCommonBlockData(null);
 
 					// Search for the common block
-					Synchronizer.getInstance().findCommonBlockWithPeer(peer, repository);
+					try {
+						Synchronizer.getInstance().findCommonBlockWithPeer(peer, repository);
+					} catch (RuntimeException e) {
+						// Don't use this peer again for a while, but continue with the others
+						LOGGER.warn(String.format("Unexpected error while searching for common block with peer %s", peer), e);
+						Network.getInstance().peerMisbehaved(peer);
+					}
 					if (peer.getCommonBlockData() != null)
 						commonBlocksFound++;
 
@@ -935,6 +956,29 @@ public class Synchronizer extends Thread {
 		// Add or update existing entry
 		invalidBlockSignatures.put(ByteArray.wrap(signature), now);
 	}
+
+	/**
+	 * Returns whether a block with this result is invalid because of data that is covered by its signature.
+	 * <p>
+	 * Timestamp, version, AT info and the online accounts' signatures and nonces aren't, so the same block from another
+	 * peer could be valid. The timestamp is checked before the minter and the transactions.
+	 */
+	private static boolean isCoveredBySignature(ValidationResult blockResult) {
+		switch (blockResult) {
+			case MINTER_NOT_ACCEPTED:
+			case GENESIS_TRANSACTIONS_INVALID:
+			case TRANSACTION_TIMESTAMP_INVALID:
+			case TRANSACTION_INVALID:
+			case TRANSACTION_ALREADY_PROCESSED:
+			case TRANSACTION_NEEDS_APPROVAL:
+			case TRANSACTION_NOT_CONFIRMABLE:
+				return true;
+
+			default:
+				return false;
+		}
+	}
+
 	private void deleteOlderInvalidSignatures(Long now) {
 		if (now == null) {
 			return;
@@ -1079,7 +1123,7 @@ public class Synchronizer extends Thread {
 					SynchronizationResult syncResult = null;
 					if (commonBlockHeight < ourInitialHeight) {
 						// Peer's chain is better, sync to that one
-						syncResult = syncToPeerChain(repository, commonBlockData, ourInitialHeight, peer, peerHeight, peerBlockSummaries);
+						syncResult = syncToPeerChain(repository, commonBlockData, ourInitialHeight, peer, peerHeight, peerBlockSummaries, force);
 					} else {
 						// Simply fetch and apply blocks as they arrive
 						syncResult = applyNewBlocks(repository, commonBlockData, ourInitialHeight, peer, peerHeight, peerBlockSummaries);
@@ -1279,35 +1323,45 @@ public class Synchronizer extends Thread {
 				peerBlockSummaries.addAll(moreBlockSummaries);
 			}
 
-			// Fetch our corresponding block summaries
-			List<BlockSummaryData> ourBlockSummaries = repository.getBlockRepository().getBlockSummaries(commonBlockHeight + 1, ourLatestBlockData.getHeight());
+			return compareChainWeights(repository, commonBlockData, ourLatestBlockData.getHeight(), peer, peerBlockSummaries);
+		}
 
-			// Populate minter account levels for both lists of block summaries
-			populateBlockSummariesMinterLevels(repository, ourBlockSummaries);
-			populateBlockSummariesMinterLevels(repository, peerBlockSummaries);
+		return SynchronizationResult.OK;
+	}
 
-			final int mutualHeight = commonBlockHeight + Math.min(ourBlockSummaries.size(), peerBlockSummaries.size());
+	private SynchronizationResult compareChainWeights(Repository repository, BlockData commonBlockData, int ourHeight,
+			Peer peer, List<BlockSummaryData> peerBlockSummaries) throws DataException {
+		final int commonBlockHeight = commonBlockData.getHeight();
+		final byte[] commonBlockSig = commonBlockData.getSignature();
 
-			// Calculate cumulative chain weights of both blockchain subsets, from common block to highest mutual block.
-			BigInteger ourChainWeight = Block.calcChainWeight(commonBlockHeight, commonBlockSig, ourBlockSummaries, mutualHeight);
-			BigInteger peerChainWeight = Block.calcChainWeight(commonBlockHeight, commonBlockSig, peerBlockSummaries, mutualHeight);
+		// Fetch our corresponding block summaries
+		List<BlockSummaryData> ourBlockSummaries = repository.getBlockRepository().getBlockSummaries(commonBlockHeight + 1, ourHeight);
 
-			NumberFormat accurateFormatter = new DecimalFormat("0.################E0");
-			LOGGER.debug(String.format("commonBlockHeight: %d, commonBlockSig: %.8s, ourBlockSummaries.size(): %d, peerBlockSummaries.size(): %d", commonBlockHeight, Base58.encode(commonBlockSig), ourBlockSummaries.size(), peerBlockSummaries.size()));
-			LOGGER.debug(String.format("Our chain weight: %s, peer's chain weight: %s (higher is better)", accurateFormatter.format(ourChainWeight), accurateFormatter.format(peerChainWeight)));
+		// Populate minter account levels for both lists of block summaries
+		populateBlockSummariesMinterLevels(repository, ourBlockSummaries);
+		populateBlockSummariesMinterLevels(repository, peerBlockSummaries);
 
-			// If our blockchain has greater weight then don't synchronize with peer
-			if (ourChainWeight.compareTo(peerChainWeight) >= 0) {
-				LOGGER.debug(String.format("Not synchronizing with peer %s as we have better blockchain", peer));
-				return SynchronizationResult.INFERIOR_CHAIN;
-			}
+		final int mutualHeight = commonBlockHeight + Math.min(ourBlockSummaries.size(), peerBlockSummaries.size());
+
+		// Calculate cumulative chain weights of both blockchain subsets, from common block to highest mutual block.
+		BigInteger ourChainWeight = Block.calcChainWeight(commonBlockHeight, commonBlockSig, ourBlockSummaries, mutualHeight);
+		BigInteger peerChainWeight = Block.calcChainWeight(commonBlockHeight, commonBlockSig, peerBlockSummaries, mutualHeight);
+
+		NumberFormat accurateFormatter = new DecimalFormat("0.################E0");
+		LOGGER.debug(String.format("commonBlockHeight: %d, commonBlockSig: %.8s, ourBlockSummaries.size(): %d, peerBlockSummaries.size(): %d", commonBlockHeight, Base58.encode(commonBlockSig), ourBlockSummaries.size(), peerBlockSummaries.size()));
+		LOGGER.debug(String.format("Our chain weight: %s, peer's chain weight: %s (higher is better)", accurateFormatter.format(ourChainWeight), accurateFormatter.format(peerChainWeight)));
+
+		// If our blockchain has greater weight then don't synchronize with peer
+		if (ourChainWeight.compareTo(peerChainWeight) >= 0) {
+			LOGGER.debug(String.format("Not synchronizing with peer %s as we have better blockchain", peer));
+			return SynchronizationResult.INFERIOR_CHAIN;
 		}
 
 		return SynchronizationResult.OK;
 	}
 
 	private SynchronizationResult syncToPeerChain(Repository repository, BlockData commonBlockData, int ourInitialHeight,
-												  Peer peer, final int peerHeight, List<BlockSummaryData> peerBlockSummaries) throws DataException, InterruptedException {
+												  Peer peer, final int peerHeight, List<BlockSummaryData> peerBlockSummaries, boolean force) throws DataException, InterruptedException {
 		final int commonBlockHeight = commonBlockData.getHeight();
 		final byte[] commonBlockSig = commonBlockData.getSignature();
 		String commonBlockSig58 = Base58.encode(commonBlockSig);
@@ -1474,9 +1528,19 @@ public class Synchronizer extends Thread {
 				return SynchronizationResult.INVALID_DATA;
 			}
 
-			// Transactions are transmitted without approval status so determine that now
-			for (Transaction transaction : newBlock.getTransactions())
-				transaction.setInitialApprovalStatus();
+			// The height isn't covered by the block's signature
+			if (!Arrays.equals(newBlock.getSignature(), nextPeerSignature) || newBlock.getBlockData().getHeight() != nextHeight) {
+				LOGGER.info(String.format("Peer %s sent a different block than requested for height %d, sig %.8s", peer,
+						nextHeight, Base58.encode(nextPeerSignature)));
+				return SynchronizationResult.INVALID_DATA;
+			}
+
+			// Peer's chain might have changed since it sent us the signatures
+			if (!Arrays.equals(newBlock.getBlockData().getReference(), latestPeerSignature)) {
+				LOGGER.info(String.format("Peer %s sent block that doesn't follow the previous one for height %d, sig %.8s", peer,
+						nextHeight, Base58.encode(nextPeerSignature)));
+				return SynchronizationResult.NO_REPLY;
+			}
 
 			peerBlocks.add(newBlock);
 
@@ -1486,10 +1550,31 @@ public class Synchronizer extends Thread {
 			++height;
 		}
 
+		// Chains were compared using the peer's block summaries, but the blocks could be different, so compare again.
+		// Same conditions as before: not for a forced sync, and not if our latest block is very old.
+		final Long minLatestBlockTimestamp = Controller.getMinimumLatestBlockTimestamp();
+		if (!force && minLatestBlockTimestamp != null
+				&& repository.getBlockRepository().fromHeight(ourInitialHeight).getTimestamp() >= minLatestBlockTimestamp) {
+			List<BlockSummaryData> fetchedBlockSummaries = peerBlocks.stream().map(block -> new BlockSummaryData(block.getBlockData())).collect(Collectors.toList());
+			SynchronizationResult chainCompareResult = compareChainWeights(repository, commonBlockData, ourInitialHeight, peer, fetchedBlockSummaries);
+			if (chainCompareResult != SynchronizationResult.OK)
+				return chainCompareResult;
+		}
+
 		// Unwind to common block (unless common block is our latest block)
 		int ourHeight = ourInitialHeight;
 		LOGGER.debug(String.format("Orphaning blocks back to common block height %d, sig %.8s. Our height: %d", commonBlockHeight, commonBlockSig58, ourHeight));
 		int reorgSize = ourHeight - commonBlockHeight;
+
+		// Nothing is committed until all of the peer's blocks have been applied. If we return early, or if an exception is
+		// thrown, then the caller discards our changes, so we keep our own blocks.
+		List<BlockData> latestBlocksAfterOrphaning = new ArrayList<>();
+
+		// Only a forced sync can undo more blocks than this. That's too many for one transaction, so save each of them.
+		final boolean saveEachOrphanedBlock = reorgSize > MAXIMUM_COMMON_DELTA + MAXIMUM_BLOCK_STEP;
+
+		// Prevents trimming, pruning and archiving in the meantime. Reset by actuallySynchronize().
+		this.isSynchronizing = true;
 
 		BlockData orphanBlockData = repository.getBlockRepository().fromHeight(ourInitialHeight);
 		while (ourHeight > commonBlockHeight) {
@@ -1501,13 +1586,16 @@ public class Synchronizer extends Thread {
 
 			LOGGER.trace(String.format("Orphaned block height %d, sig %.8s", ourHeight, Base58.encode(orphanBlockData.getSignature())));
 
-			repository.saveChanges();
-
 			--ourHeight;
 			orphanBlockData = repository.getBlockRepository().fromHeight(ourHeight);
 
-			repository.discardChanges(); // clear transaction status to prevent deadlocks
-			Controller.getInstance().onOrphanedBlock(orphanBlockData);
+			// Needs to be a copy, as orphaning changes the block data
+			latestBlocksAfterOrphaning.add(new BlockData(orphanBlockData));
+
+			if (saveEachOrphanedBlock) {
+				repository.saveChanges();
+				Controller.getInstance().onOrphanedBlock(latestBlocksAfterOrphaning.remove(0));
+			}
 		}
 
 		LOGGER.debug(String.format("Orphaned blocks back to height %d, sig %.8s - applying new blocks from peer %s", commonBlockHeight, commonBlockSig58, peer));
@@ -1518,17 +1606,19 @@ public class Synchronizer extends Thread {
 
 			newBlock.preProcess();
 
+			// Transactions are transmitted without approval status so determine that now, as it depends on the blocks before
+			for (Transaction transaction : newBlock.getTransactions())
+				transaction.setInitialApprovalStatus();
+
 			ValidationResult blockResult = newBlock.isValid();
 			if (blockResult != ValidationResult.OK) {
 				LOGGER.info(String.format("Peer %s sent invalid block for height %d, sig %.8s: %s", peer,
 						newBlock.getBlockData().getHeight(), Base58.encode(newBlock.getSignature()), blockResult.name()));
-				this.addInvalidBlockSignature(newBlock.getSignature());
+				if (isCoveredBySignature(blockResult))
+					this.addInvalidBlockSignature(newBlock.getSignature());
 				this.timeInvalidBlockLastReceived = NTP.getTime();
 				return SynchronizationResult.INVALID_DATA;
 			}
-
-			// Block is valid
-			this.timeValidBlockLastReceived = NTP.getTime();
 
 			// Save transactions attached to this block
 			for (Transaction transaction : newBlock.getTransactions()) {
@@ -1540,16 +1630,23 @@ public class Synchronizer extends Thread {
 
 			LOGGER.trace(String.format("Processed block height %d, sig %.8s", newBlock.getBlockData().getHeight(), Base58.encode(newBlock.getBlockData().getSignature())));
 
-			repository.saveChanges();
-
 			synchronized (this.syncLock) {
 				if (peer.getChainTipData() != null) {
 					this.blocksRemaining = peer.getChainTipData().getHeight() - newBlock.getBlockData().getHeight();
 				}
 			}
-
-			Controller.getInstance().onNewBlock(newBlock.getBlockData());
 		}
+
+		repository.saveChanges();
+
+		// Blocks are valid. Not set before, as valid blocks are discarded too if a later one is invalid.
+		this.timeValidBlockLastReceived = NTP.getTime();
+
+		for (BlockData latestBlockData : latestBlocksAfterOrphaning)
+			Controller.getInstance().onOrphanedBlock(latestBlockData);
+
+		for (Block newBlock : peerBlocks)
+			Controller.getInstance().onNewBlock(newBlock.getBlockData());
 
 		this.lastReorgSize = reorgSize;
 		return SynchronizationResult.OK;

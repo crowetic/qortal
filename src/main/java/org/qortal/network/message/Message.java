@@ -146,7 +146,20 @@ public abstract class Message {
 				readOnlyBuffer.position(readOnlyBuffer.position() + dataSize);
 			}
 
-			return messageType.fromByteBuffer(id, dataSlice);
+			// All of the data is here, so running out of it means that the message is malformed
+			Message message;
+			try {
+				message = messageType.fromByteBuffer(id, dataSlice);
+			} catch (BufferUnderflowException e) {
+				throw new MessageException("Truncated " + messageType.name() + " message");
+			} catch (RuntimeException e) {
+				// Peers share the thread that reads messages, so it needs to survive one that can't be parsed
+				throw new MessageException("Unable to parse " + messageType.name() + " message", e);
+			}
+			if (message == null)
+				throw new MessageException("Malformed " + messageType.name() + " message");
+
+			return message;
 		} catch (BufferUnderflowException e) {
 			// Not enough bytes to fully decode message...
 			return null;

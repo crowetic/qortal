@@ -177,6 +177,8 @@ public class BlockTransformer extends Transformer {
 		totalFees += atFees;
 
 		int transactionCount = byteBuffer.getInt();
+		if (transactionCount < 0)
+			throw new TransformationException("Invalid transaction count for Block");
 
 		// Parse transactions now, compared to deferred parsing in Gen1, so we can throw ParseException if need be.
 		List<TransactionData> transactions = new ArrayList<>();
@@ -197,6 +199,10 @@ public class BlockTransformer extends Transformer {
 			byteBuffer.get(transactionBytes);
 
 			TransactionData transactionData = TransactionTransformer.fromBytes(transactionBytes);
+			// AT transactions are created locally, so they are never part of a serialized block
+			if (transactionData == null || transactionData.getType() == TransactionType.AT)
+				throw new TransformationException("Invalid transaction type in Block");
+
 			transactions.add(transactionData);
 
 			totalFees += transactionData.getFee();

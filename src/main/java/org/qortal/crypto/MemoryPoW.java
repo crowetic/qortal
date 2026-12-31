@@ -103,6 +103,10 @@ public class MemoryPoW {
 	}
 
 	public static boolean verify2(byte[] data, long[] workBuffer, int workBufferLength, long difficulty, int nonce) {
+		// Never valid, because older versions don't finish checking this nonce
+		if (nonce == Integer.MAX_VALUE)
+			return false;
+
 		// Hash data with SHA256
 		byte[] hash = Crypto.digest(data);
 
@@ -124,8 +128,13 @@ public class MemoryPoW {
 		long seed = 8682522807148012L;
 		long seedMultiplier = 1181783497276652981L;
 
-		for (int i = 0; i <= nonce; ++i)
-			seed *= seedMultiplier;
+		// Multiply seed (nonce + 1) times, as in compute2(), by squaring the multiplier
+		for (int exponent = nonce + 1; exponent > 0; exponent >>= 1) {
+			if ((exponent & 1) != 0)
+				seed *= seedMultiplier;
+
+			seedMultiplier *= seedMultiplier;
+		}
 
 		state[0] = longHash[0] ^ seed;
 		state[1] = longHash[1] ^ seed;

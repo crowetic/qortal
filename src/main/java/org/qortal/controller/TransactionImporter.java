@@ -94,12 +94,16 @@ public class TransactionImporter extends Thread {
             while (!Controller.isStopping()) {
                 Thread.sleep(500L);
 
-                // Process incoming transactions queue
-                validateTransactionsInQueue();
-                importTransactionsInQueue();
+                try {
+                    // Process incoming transactions queue
+                    validateTransactionsInQueue();
+                    importTransactionsInQueue();
 
-                // Clean up invalid incoming transactions list
-                cleanupInvalidTransactionsList(NTP.getTime());
+                    // Clean up invalid incoming transactions list
+                    cleanupInvalidTransactionsList(NTP.getTime());
+                } catch (RuntimeException e) {
+                    LOGGER.error("Unexpected error while importing transactions", e);
+                }
             }
         } catch (InterruptedException e) {
             // Fall through to exit thread
@@ -232,7 +236,7 @@ public class TransactionImporter extends Thread {
                         continue;
                     }
 
-                    if (!transaction.isSignatureValid()) {
+                    if (!this.isSignatureValid(transaction)) {
                         LOGGER.debug("Ignoring {} transaction {} with invalid signature", transactionData.getType().name(), signature58);
                         removeIncomingTransaction(transactionData.getSignature());
 
@@ -272,6 +276,17 @@ public class TransactionImporter extends Thread {
 
         } catch (DataException e) {
             LOGGER.error("Repository issue while processing incoming transactions", e);
+        }
+    }
+
+    /** Treats transactions that can't be checked as invalid, so that they can't hold up the rest of the queue. */
+    private boolean isSignatureValid(Transaction transaction) throws DataException {
+        try {
+            return transaction.isSignatureValid();
+        } catch (RuntimeException e) {
+            LOGGER.debug("Unable to check signature of transaction {}",
+                    Base58.encode(transaction.getTransactionData().getSignature()), e);
+            return false;
         }
     }
 
@@ -338,7 +353,22 @@ public class TransactionImporter extends Thread {
                     TransactionData transactionData = sigValidTransactions.get(i);
                     Transaction transaction = Transaction.fromData(repository, transactionData);
 
-                    Transaction.ValidationResult validationResult = transaction.importAsUnconfirmed();
+                    Transaction.ValidationResult validationResult;
+                    try {
+                        validationResult = transaction.importAsUnconfirmed();
+                    } catch (RuntimeException e) {
+                        // Would happen again in the next cycle, so remove it from the queue and don't request it again for a while
+                        final String signature58 = Base58.encode(transactionData.getSignature());
+                        LOGGER.warn("Unable to import {} transaction {}", transactionData.getType().name(), signature58, e);
+
+                        Long now = NTP.getTime();
+                        if (now != null) {
+                            invalidUnconfirmedTransactions.put(signature58, now + INVALID_TRANSACTION_RECHECK_INTERVAL);
+                        }
+
+                        removeIncomingTransaction(transactionData.getSignature());
+                        continue;
+                    }
                     processedCount++;
 
                     switch (validationResult) {

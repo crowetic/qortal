@@ -881,7 +881,8 @@ public class Peer {
                     BlockingQueue<Message> queue = this.replyQueues.get(message.getId());
                     if (queue != null) {
                         // Adding message to queue will unblock thread waiting for response
-                        this.replyQueues.get(message.getId()).add(message);
+                        // There is only room for one response, so any others with the same ID are ignored
+                        queue.offer(message);
                         // Consumed elsewhere
                         continue;
                     }

@@ -496,8 +496,10 @@ public class BlockMinter extends Thread {
 
 			// Ignore transactions that have timestamp later than block's timestamp (not yet valid)
 			// Ignore transactions that have expired before this block - they will be cleaned up later
-			if (transactionData.getTimestamp() > newBlockTimestamp || Transaction.getDeadline(transactionData) <= newBlockTimestamp)
+			if (transactionData.getTimestamp() > newBlockTimestamp || Transaction.getDeadline(transactionData) <= newBlockTimestamp) {
 				unconfirmedTransactionsIterator.remove();
+				continue;
+			}
 
 			// Ignore transactions that are unconfirmable at this block height
 			Transaction transaction = Transaction.fromData(repository, transactionData);

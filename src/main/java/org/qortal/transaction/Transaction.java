@@ -516,7 +516,7 @@ public abstract class Transaction {
 		try {
 			return Crypto.verify(this.transactionData.getCreatorPublicKey(), signature, TransactionTransformer.toBytesForSigning(transactionData));
 		} catch (TransformationException e) {
-			throw new RuntimeException("Unable to transform transaction to byte array for verification", e);
+			return false;
 		}
 	}
 

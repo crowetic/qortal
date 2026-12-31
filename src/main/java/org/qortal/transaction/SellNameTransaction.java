@@ -45,9 +45,10 @@ public class SellNameTransaction extends Transaction {
 	public ValidationResult isValid() throws DataException {
 		String name = this.sellNameTransactionData.getName();
 
-		// if the account has more than one name, then they cannot sell their primary name
+		// if the account has more than one name, then they cannot sell their primary name,
+		// or any name while there is no primary name
 		if( this.repository.getNameRepository().getNamesByOwner(this.getOwner().getAddress()).size() > 1 &&
-				this.getOwner().getPrimaryName().get().equals(name) ) {
+				this.getOwner().getPrimaryName().map(name::equals).orElse(true) ) {
 			return ValidationResult.NOT_SUPPORTED;
 		}
 

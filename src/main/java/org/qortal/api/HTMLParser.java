@@ -59,15 +59,15 @@ public class HTMLParser {
             }
 
             // Escape and add vars
-            String qdnContext = this.qdnContext != null ? this.qdnContext.replace("\\", "").replace("\"","\\\"") : "";
-            String service = this.service.toString().replace("\\", "").replace("\"","\\\"");
-            String name = this.resourceId != null ? this.resourceId.replace("\\", "").replace("\"","\\\"") : "";
-            String identifier = this.identifier != null ? this.identifier.replace("\\", "").replace("\"","\\\"") : "";
-            String path = this.path != null ? this.path.replace("\\", "").replace("\"","\\\"") : "";
-            String theme = this.theme != null ? this.theme.replace("\\", "").replace("\"","\\\"") : "";
-            String lang = this.lang != null ? this.lang.replace("\\", "").replace("\"", "\\\"") : "";
-            String qdnBase = this.qdnBase != null ? this.qdnBase.replace("\\", "").replace("\"","\\\"") : "";
-            String qdnBaseWithPath = this.qdnBaseWithPath != null ? this.qdnBaseWithPath.replace("\\", "").replace("\"","\\\"") : "";
+            String qdnContext = escapeForScript(withoutBackslashes(this.qdnContext));
+            String service = escapeForScript(withoutBackslashes(this.service.toString()));
+            String name = escapeForScript(withoutBackslashes(this.resourceId));
+            String identifier = escapeForScript(withoutBackslashes(this.identifier));
+            String path = escapeForScript(withoutBackslashes(this.path));
+            String theme = escapeForScript(withoutBackslashes(this.theme));
+            String lang = escapeForScript(withoutBackslashes(this.lang));
+            String qdnBase = escapeForScript(withoutBackslashes(this.qdnBase));
+            String qdnBaseWithPath = escapeForScript(withoutBackslashes(this.qdnBaseWithPath));
             String qdnContextVar = String.format(
                 "<script>var _qdnContext=\"%s\"; var _qdnTheme=\"%s\"; var _qdnLang=\"%s\"; var _qdnService=\"%s\"; var _qdnName=\"%s\"; var _qdnIdentifier=\"%s\"; var _qdnPath=\"%s\"; var _qdnBase=\"%s\"; var _qdnBaseWithPath=\"%s\";</script>",
                 qdnContext, theme, lang, service, name, identifier, path, qdnBase, qdnBaseWithPath
@@ -77,8 +77,7 @@ public class HTMLParser {
             // Add base href tag
             // Exclude the path if this request was routed back to the index automatically
             String baseHref = this.usingCustomRouting ? this.qdnBase : this.qdnBaseWithPath;
-            String baseElement = String.format("<base href=\"%s/\">", baseHref);
-            head.get(0).prepend(baseElement);
+            head.get(0).prependElement("base").attr("href", baseHref + "/");
 
             // Add meta charset tag
             String metaCharsetElement = "<meta charset=\"UTF-8\">";
@@ -120,6 +119,33 @@ public class HTMLParser {
         
         String html = document.html();
         this.data = html.getBytes();
+    }
+
+    /**
+     * Escapes a value so that it can be put between double quotes in a script inside an HTML page.
+     * The script gets the original text. '<' is escaped as well, because the HTML parser looks for
+     * the end of the script before the script itself is read.
+     */
+    public static String escapeForScript(String value) {
+        if (value == null) {
+            return "";
+        }
+
+        StringBuilder escaped = new StringBuilder(value.length());
+        for (char c : value.toCharArray()) {
+            if (c == '"' || c == '\\') {
+                escaped.append('\\').append(c);
+            } else if (c == '<' || c < ' ' || c == '\u2028' || c == '\u2029') {
+                escaped.append(String.format("\\u%04X", (int) c));
+            } else {
+                escaped.append(c);
+            }
+        }
+        return escaped.toString();
+    }
+
+    private static String withoutBackslashes(String value) {
+        return value != null ? value.replace("\\", "") : null;
     }
 
     public static boolean isHtmlFile(String path) {

@@ -97,10 +97,8 @@ public class HelloV2Message extends Message {
 			if (byteBuffer.hasRemaining()) {
 				capabilities = Serialization.deserializeMap(byteBuffer);
 			}
-		} catch (TransformationException e) {
+		} catch (TransformationException | IOException e) {
 			throw new MessageException(e.getMessage(), e);
-		} catch (IOException e) {
-			throw new RuntimeException(e);
 		}
 
 		return new HelloV2Message(id, timestamp, versionString, senderPeerAddress, new PeerCapabilities(capabilities), peerType);

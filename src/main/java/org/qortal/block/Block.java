@@ -39,6 +39,7 @@ import org.qortal.transform.block.BlockTransformer;
 import org.qortal.transform.transaction.TransactionTransformer;
 import org.qortal.utils.Amounts;
 import org.qortal.utils.Base58;
+import org.qortal.utils.ByteArray;
 import org.qortal.utils.Groups;
 import org.qortal.utils.NTP;
 
@@ -65,6 +66,7 @@ public class Block {
 		PARENT_DOES_NOT_EXIST(11),
 		BLOCKCHAIN_NOT_EMPTY(12),
 		PARENT_HAS_EXISTING_CHILD(13),
+		HEIGHT_INCORRECT(14),
 		TIMESTAMP_OLDER_THAN_PARENT(20),
 		TIMESTAMP_IN_FUTURE(21),
 		TIMESTAMP_MS_INCORRECT(22),
@@ -1252,28 +1254,6 @@ public class Block {
 
 		List<Integer> nonces = BlockTransformer.decodeOnlineAccountNonces(extractedNonces);
 
-		// Build block's view of online accounts (without signatures, as we don't need them here)
-		Set<OnlineAccountData> onlineAccounts = new HashSet<>();
-		for (int i = 0; i < onlineRewardShares.size(); ++i) {
-			Integer nonce = nonces.get(i);
-			byte[] publicKey = onlineRewardShares.get(i).getRewardSharePublicKey();
-
-			OnlineAccountData onlineAccountData = new OnlineAccountData(onlineTimestamp, null, publicKey, nonce);
-			onlineAccounts.add(onlineAccountData);
-		}
-
-		// Remove those already validated & cached by online accounts manager - no need to re-validate them
-		OnlineAccountsManager.getInstance().removeKnown(onlineAccounts, onlineTimestamp);
-
-		// Validate the rest : v5.1.0 Added enhanced speed processing for SingleTestNet Node
-		if(!Settings.getInstance().isSingleNodeTestnet())
-			for (OnlineAccountData onlineAccount : onlineAccounts)
-				if (!OnlineAccountsManager.getInstance().verifyMemoryPoW(onlineAccount, null))
-					return ValidationResult.ONLINE_ACCOUNT_NONCE_INCORRECT;
-
-		// Cache the valid online accounts as they will likely be needed for the next block
-		OnlineAccountsManager.getInstance().addBlocksOnlineAccounts(onlineAccounts, onlineTimestamp);
-
 		// Extract online accounts' timestamp signatures from block data. Only one signature if aggregated.
 		List<byte[]> onlineAccountsSignatures = BlockTransformer.decodeTimestampSignatures(encodedOnlineAccountSignatures);
 
@@ -1305,6 +1285,28 @@ public class Block {
 				return ValidationResult.ONLINE_ACCOUNT_SIGNATURE_INCORRECT;
 		}
 
+		// Build block's view of online accounts (without signatures, as we don't need them here)
+		Set<OnlineAccountData> onlineAccounts = new HashSet<>();
+		for (int i = 0; i < onlineRewardShares.size(); ++i) {
+			Integer nonce = nonces.get(i);
+			byte[] publicKey = onlineRewardShares.get(i).getRewardSharePublicKey();
+
+			OnlineAccountData onlineAccountData = new OnlineAccountData(onlineTimestamp, null, publicKey, nonce);
+			onlineAccounts.add(onlineAccountData);
+		}
+
+		// Remove those already validated & cached by online accounts manager - no need to re-validate them
+		OnlineAccountsManager.getInstance().removeKnown(onlineAccounts, onlineTimestamp);
+
+		// Validate the rest : v5.1.0 Added enhanced speed processing for SingleTestNet Node
+		if(!Settings.getInstance().isSingleNodeTestnet())
+			for (OnlineAccountData onlineAccount : onlineAccounts)
+				if (!OnlineAccountsManager.getInstance().verifyMemoryPoW(onlineAccount, null))
+					return ValidationResult.ONLINE_ACCOUNT_NONCE_INCORRECT;
+
+		// Cache the valid online accounts as they will likely be needed for the next block
+		OnlineAccountsManager.getInstance().addBlocksOnlineAccounts(onlineAccounts, onlineTimestamp);
+
 		// All online accounts valid, so save our list of online accounts for potential later use
 		this.cachedOnlineRewardShares = onlineRewardShares;
 
@@ -1334,6 +1336,10 @@ public class Block {
 		BlockData parentBlockData = this.repository.getBlockRepository().fromSignature(this.blockData.getReference());
 		if (parentBlockData == null)
 			return ValidationResult.PARENT_DOES_NOT_EXIST;
+
+		// Check height, as it isn't covered by the block's signature
+		if (this.blockData.getHeight() == null || this.blockData.getHeight() != parentBlockData.getHeight() + 1)
+			return ValidationResult.HEIGHT_INCORRECT;
 
 		Block parentBlock = new Block(this.repository, parentBlockData);
 
@@ -1411,12 +1417,18 @@ public class Block {
 				}
 			}
 
+			Set<ByteArray> signatures = new HashSet<>();
+
 			for (Transaction transaction : this.getTransactions()) {
 				TransactionData transactionData = transaction.getTransactionData();
 
 				// Skip AT transactions as they are covered by prior call to Block.areAtsValid()
 				if (transactionData.getType() == TransactionType.AT)
 					continue;
+
+				// Check transaction isn't already included in this block
+				if (!signatures.add(ByteArray.wrap(transactionData.getSignature())))
+					return ValidationResult.TRANSACTION_ALREADY_PROCESSED;
 
 				// GenesisTransactions are not allowed (GenesisBlock overrides isValid() to allow them)
 				if (transactionData.getType() == TransactionType.GENESIS || transactionData.getType() == TransactionType.ACCOUNT_FLAGS)
@@ -1478,7 +1490,10 @@ public class Block {
 			}
 		} catch (DataException e) {
 			LOGGER.info("DataException during transaction validation", e);
-			return ValidationResult.TRANSACTION_INVALID;
+			return ValidationResult.TRANSACTION_PROCESSING_FAILED;
+		} catch (RuntimeException e) {
+			LOGGER.warn("Exception during transaction validation", e);
+			return ValidationResult.TRANSACTION_PROCESSING_FAILED;
 		} finally {
 			// Always clear block validation context so ThreadLocal is never left set
 			BlockValidationContext.clear();
@@ -1508,6 +1523,12 @@ public class Block {
 		// Locally generated AT states should be valid so no need to re-execute them
 		if (this.ourAtStates != null && this.ourAtStates == this.atStates) // Note object reference compare
 			return ValidationResult.OK;
+
+		// AT transactions are only added by executeATs() below, so a block from elsewhere can't have any yet
+		if (this.ourAtStates == null)
+			for (Transaction transaction : this.getTransactions())
+				if (transaction.getTransactionData().getType() == TransactionType.AT)
+					return ValidationResult.AT_STATES_MISMATCH;
 
 		// Generate local AT states for comparison
 		this.executeATs();
@@ -1889,6 +1910,8 @@ public class Block {
 	protected void processGroupApprovalTransactions() throws DataException {
 		TransactionRepository transactionRepository = this.repository.getTransactionRepository();
 
+		// Record the actual decision order. Pending rows have no guaranteed database order.
+		int decisionSequence = 0;
 		// Search for pending transactions that have now expired
 		List<TransactionData> approvalExpiringTransactions = transactionRepository.getApprovalExpiringTransactions(this.blockData.getHeight());
 
@@ -1897,7 +1920,7 @@ public class Block {
 			transactionRepository.save(transactionData);
 
 			// Update group-approval decision height for transaction in repository
-			transactionRepository.updateApprovalHeight(transactionData.getSignature(), this.blockData.getHeight());
+			transactionRepository.updateApprovalHeight(transactionData.getSignature(), this.blockData.getHeight(), decisionSequence++);
 		}
 
 		// Search for pending transactions within min/max block delay range
@@ -1913,7 +1936,7 @@ public class Block {
 				continue; // approve/reject threshold not yet met
 
 			// Update group-approval decision height for transaction in repository
-			transactionRepository.updateApprovalHeight(transactionData.getSignature(), this.blockData.getHeight());
+			transactionRepository.updateApprovalHeight(transactionData.getSignature(), this.blockData.getHeight(), decisionSequence++);
 
 			if (!isApproved) {
 				// REJECT
@@ -2001,11 +2024,12 @@ public class Block {
 		// Return AT fees and delete AT states from repository
 		orphanAtFeesAndStates();
 
+		// Undo any group-approval decisions that happen at this block.
+		// They were made after processing this block's own transactions, so they need to be undone first.
+		orphanGroupApprovalTransactions();
+
 		// Orphan, and unlink, transactions from this block
 		orphanTransactionsFromBlock();
-
-		// Undo any group-approval decisions that happen at this block
-		orphanGroupApprovalTransactions();
 
 		if (this.blockData.getHeight() > 1) {
 			// Invalidate expandedAccounts as they may have changed due to orphaning TRANSFER_PRIVS transactions, etc.
@@ -2116,7 +2140,7 @@ public class Block {
 			transactionRepository.save(transactionData);
 
 			// Remove group-approval decision height
-			transactionRepository.updateApprovalHeight(transactionData.getSignature(), null);
+			transactionRepository.updateApprovalHeight(transactionData.getSignature(), null, null);
 		}
 	}
 
@@ -2581,64 +2605,63 @@ public class Block {
 			LOGGER.info("logging foundersShare prior to reward modifications {}",foundersShare);
 		}
 		else if (this.blockData.getHeight() >= BlockChain.getInstance().getAdminsReplaceFoundersHeight()) {
-			try (final Repository repository = RepositoryManager.getRepository()) {
-				GroupRepository groupRepository = repository.getGroupRepository();
+			// Needs to be this block's own repository session, so that changes made by previous blocks are seen before they are committed
+			GroupRepository groupRepository = this.repository.getGroupRepository();
 
-				List<Integer> mintingGroupIds = Groups.getGroupIdsToMint(BlockChain.getInstance(), this.blockData.getHeight());
+			List<Integer> mintingGroupIds = Groups.getGroupIdsToMint(BlockChain.getInstance(), this.blockData.getHeight());
 
-				// all minter admins
-				List<String> minterAdmins = Groups.getAllAdmins(groupRepository, mintingGroupIds);
+			// all minter admins
+			List<String> minterAdmins = Groups.getAllAdmins(groupRepository, mintingGroupIds);
 
-				// all minter admins that are online
-				List<ExpandedAccount> onlineMinterAdminAccounts
-					= expandedAccounts.stream()
-						.filter(expandedAccount ->  minterAdmins.contains(expandedAccount.getMintingAccount().getAddress()))
-						.collect(Collectors.toList());
+			// all minter admins that are online
+			List<ExpandedAccount> onlineMinterAdminAccounts
+				= expandedAccounts.stream()
+					.filter(expandedAccount ->  minterAdmins.contains(expandedAccount.getMintingAccount().getAddress()))
+					.collect(Collectors.toList());
 
-				long minterAdminShare;
+			long minterAdminShare;
 
-				if( onlineMinterAdminAccounts.isEmpty() ) {
-					minterAdminShare = 0;
-				}
-				else {
-					BlockRewardDistributor minterAdminDistributor
-							= (distributionAmount, balanceChanges)
-							->
-							distributeBlockRewardShare(distributionAmount, onlineMinterAdminAccounts, balanceChanges);
-
-					long adminShare = 1_00000000 - totalShares;
-					LOGGER.info("initial total Shares: {}", totalShares);
-					LOGGER.info("logging adminShare after hardfork, this is the primary reward that will be split {}", adminShare);
-
-					minterAdminShare = adminShare / 2;
-					BlockRewardCandidate minterAdminRewardCandidate
-							= new BlockRewardCandidate("Minter Admins", minterAdminShare, minterAdminDistributor);
-					rewardCandidates.add(minterAdminRewardCandidate);
-
-					totalShares += minterAdminShare;
-				}
-
-				LOGGER.info("MINTER ADMIN SHARE: {}",minterAdminShare);
-
-				// all dev admins
-				List<String> devAdminAddresses
-						= groupRepository.getGroupAdmins(1).stream()
-						.map(GroupAdminData::getAdmin)
-						.collect(Collectors.toList());
-
-				LOGGER.debug("Removing NULL Account Address, Dev Admin Count = {}", devAdminAddresses.size());
-				devAdminAddresses.removeIf( address -> Group.NULL_OWNER_ADDRESS.equals(address) );
-				LOGGER.debug("Removed NULL Account Address, Dev Admin Count = {}", devAdminAddresses.size());
-
-				BlockRewardDistributor devAdminDistributor
-					= (distributionAmount, balanceChanges) -> distributeToAccounts(distributionAmount, devAdminAddresses, balanceChanges);
-
-				long devAdminShare = 1_00000000 - totalShares;
-				LOGGER.info("DEV ADMIN SHARE: {}",devAdminShare);
-				BlockRewardCandidate devAdminRewardCandidate
-					= new BlockRewardCandidate("Dev Admins", devAdminShare,devAdminDistributor);
-				rewardCandidates.add(devAdminRewardCandidate);
+			if( onlineMinterAdminAccounts.isEmpty() ) {
+				minterAdminShare = 0;
 			}
+			else {
+				BlockRewardDistributor minterAdminDistributor
+						= (distributionAmount, balanceChanges)
+						->
+						distributeBlockRewardShare(distributionAmount, onlineMinterAdminAccounts, balanceChanges);
+
+				long adminShare = 1_00000000 - totalShares;
+				LOGGER.info("initial total Shares: {}", totalShares);
+				LOGGER.info("logging adminShare after hardfork, this is the primary reward that will be split {}", adminShare);
+
+				minterAdminShare = adminShare / 2;
+				BlockRewardCandidate minterAdminRewardCandidate
+						= new BlockRewardCandidate("Minter Admins", minterAdminShare, minterAdminDistributor);
+				rewardCandidates.add(minterAdminRewardCandidate);
+
+				totalShares += minterAdminShare;
+			}
+
+			LOGGER.info("MINTER ADMIN SHARE: {}",minterAdminShare);
+
+			// all dev admins
+			List<String> devAdminAddresses
+					= groupRepository.getGroupAdmins(1).stream()
+					.map(GroupAdminData::getAdmin)
+					.collect(Collectors.toList());
+
+			LOGGER.debug("Removing NULL Account Address, Dev Admin Count = {}", devAdminAddresses.size());
+			devAdminAddresses.removeIf( address -> Group.NULL_OWNER_ADDRESS.equals(address) );
+			LOGGER.debug("Removed NULL Account Address, Dev Admin Count = {}", devAdminAddresses.size());
+
+			BlockRewardDistributor devAdminDistributor
+				= (distributionAmount, balanceChanges) -> distributeToAccounts(distributionAmount, devAdminAddresses, balanceChanges);
+
+			long devAdminShare = 1_00000000 - totalShares;
+			LOGGER.info("DEV ADMIN SHARE: {}",devAdminShare);
+			BlockRewardCandidate devAdminRewardCandidate
+				= new BlockRewardCandidate("Dev Admins", devAdminShare,devAdminDistributor);
+			rewardCandidates.add(devAdminRewardCandidate);
 		}
 
 		return rewardCandidates;

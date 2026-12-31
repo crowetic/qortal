@@ -16,6 +16,7 @@ import org.qortal.repository.DataException;
 import org.qortal.repository.TransactionRepository;
 import org.qortal.repository.hsqldb.HSQLDBRepository;
 import org.qortal.repository.hsqldb.HSQLDBSaver;
+import org.qortal.transaction.Transaction;
 import org.qortal.transaction.Transaction.ApprovalStatus;
 import org.qortal.transaction.Transaction.TransactionType;
 import org.qortal.utils.Base58;
@@ -1364,7 +1365,8 @@ public class HSQLDBTransactionRepository implements TransactionRepository {
 
 	@Override
 	public List<TransactionData> getApprovalTransactionDecidedAtHeight(int approvalHeight) throws DataException {
-		String sql = "SELECT signature from Transactions WHERE approval_height = ?";
+		String sql = "SELECT signature, decision_sequence FROM Transactions WHERE approval_height = ? ORDER BY decision_sequence DESC NULLS LAST";
+		boolean recordedOrder = false;
 
 		List<TransactionData> transactions = new ArrayList<>();
 
@@ -1381,9 +1383,13 @@ public class HSQLDBTransactionRepository implements TransactionRepository {
 					// Something inconsistent with the repository
 					throw new DataException("Unable to fetch approval-decided transaction from repository?");
 
+				recordedOrder |= resultSet.getObject(2) != null;
 				transactions.add(transactionData);
 			} while (resultSet.next());
 
+			// Pre-upgrade decisions have no recorded sequence. Fall back to reverse chain order.
+			if (!recordedOrder)
+				transactions.sort(Comparator.comparing(TransactionData::getBlockHeight).thenComparing(Transaction.getDataComparator()).reversed());
 			return transactions;
 		} catch (SQLException | DataException e) {
 			throw new DataException("Unable to fetch approval-decided transactions from repository", e);
@@ -1999,10 +2005,10 @@ public class HSQLDBTransactionRepository implements TransactionRepository {
 	}
 
 	@Override
-	public void updateApprovalHeight(byte[] signature, Integer approvalHeight) throws DataException {
+	public void updateApprovalHeight(byte[] signature, Integer approvalHeight, Integer decisionSequence) throws DataException {
 		HSQLDBSaver saver = new HSQLDBSaver("Transactions");
 
-		saver.bind("signature", signature).bind("approval_height", approvalHeight);
+		saver.bind("signature", signature).bind("approval_height", approvalHeight).bind("decision_sequence", decisionSequence);
 
 		try {
 			saver.execute(repository);

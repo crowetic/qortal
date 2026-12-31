@@ -225,7 +225,7 @@ public class ArbitraryTransaction extends Transaction {
 		try {
 			transactionBytes = ArbitraryTransactionTransformer.toBytesForSigning(this.transactionData);
 		} catch (TransformationException e) {
-			throw new RuntimeException("Unable to transform transaction to byte array for verification", e);
+			return false;
 		}
 
 		if (!Crypto.verify(this.transactionData.getCreatorPublicKey(), signature, transactionBytes)) {
@@ -294,15 +294,15 @@ public class ArbitraryTransaction extends Transaction {
 		// Wrap and delegate payment processing to Payment class.
 		new Payment(this.repository).process(arbitraryTransactionData.getSenderPublicKey(), arbitraryTransactionData.getPayments());
 
-		// Update caches
-		this.updateCaches(false);
+		// Validation savepoints and abandoned fork switches must not publish cache changes.
+		this.repository.afterCommit(() -> this.updateCaches(false));
 	}
 
 	private void updateCaches(boolean autoInvalidate) {
 		// Very important to use a separate repository instance from the one being used for validation/processing
 		try (final Repository repository = RepositoryManager.getRepository()) {
 			// If the data is local, we need to perform a few actions
-			if (isDataLocal()) {
+			if (repository.getArbitraryRepository().isDataLocal(arbitraryTransactionData.getSignature())) {
 
 				// We have the data for this transaction, so invalidate the file cache
 				if (arbitraryTransactionData.getName() != null) {
@@ -471,7 +471,12 @@ public class ArbitraryTransaction extends Transaction {
 			if (metadataFile.exists()) {
 				ArbitraryDataTransactionMetadata transactionMetadata = new ArbitraryDataTransactionMetadata(metadataFile.getFilePath());
 				try {
-					transactionMetadata.read();
+					try {
+						transactionMetadata.read();
+					} catch (DataException e) {
+						// The publisher decides what is in this file, so other resources mustn't be affected if it's unreadable
+						throw new IOException(e);
+					}
 
 					ArbitraryResourceMetadata metadata = new ArbitraryResourceMetadata();
 					metadata.setArbitraryResourceData(arbitraryResourceData);

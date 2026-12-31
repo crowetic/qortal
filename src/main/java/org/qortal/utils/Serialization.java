@@ -15,6 +15,10 @@ import java.util.Map;
 
 public class Serialization {
 
+	/** Limits for a map from a peer. Newer versions have to stay within them, or this version will refuse their map. */
+	private static final int MAX_MAP_ENTRIES = 32;
+	private static final int MAX_MAP_STRING_LENGTH = 255; // bytes
+
 	/**
 	 * Convert BigDecimal, unscaled, to byte[] then prepend with zero bytes to specified length.
 	 * 
@@ -237,6 +241,9 @@ public class Serialization {
 
 		try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(byteArray))) {
 			int mapSize = dis.readInt();
+			if (mapSize < 0 || mapSize > MAX_MAP_ENTRIES)
+				throw new IOException(String.format("Invalid number of map entries: %d", mapSize));
+
 			Map<String, Object> map = new HashMap<>(mapSize);
 
 			for (int i = 0; i < mapSize; i++) {
@@ -249,7 +256,11 @@ public class Serialization {
 						map.put(key, (Boolean.parseBoolean(rawValue)) );
 						break;
 					case "Integer":
-						map.put(key, Integer.parseInt(rawValue));
+						try {
+							map.put(key, Integer.parseInt(rawValue));
+						} catch (NumberFormatException e) {
+							throw new IOException("Invalid integer in map", e);
+						}
 						break;
 					default:
 						map.put(key, rawValue); // fallback to String
@@ -285,7 +296,7 @@ public class Serialization {
 	 * <p>
 	 * This method reads an integer indicating the number of bytes,
 	 * then reads that many bytes and constructs a string from them using UTF-8 encoding.
-	 * It is the inverse of {@link #serializeSizedString(DataOutput, String)}.
+	 * It is the inverse of {@link #serializeSizedString(DataOutput, String)}, for strings of up to 255 bytes.
 	 * </p>
 	 *
 	 * @param in the {@link DataInput} stream to read the serialized string from
@@ -297,6 +308,9 @@ public class Serialization {
 	 */
 	public static String deserializeSizedString(DataInput in) throws IOException {
 		int length = in.readInt();
+		if (length < 0 || length > MAX_MAP_STRING_LENGTH)
+			throw new IOException(String.format("Invalid string length: %d", length));
+
 		byte[] utf = new byte[length];
 		in.readFully(utf);
 		return new String(utf, StandardCharsets.UTF_8);

@@ -1153,6 +1153,11 @@ public class Controller extends Thread {
 		if (now == null)
 			return;
 
+		// A transaction could be confirmed by a block that isn't committed yet, and would then be deleted from that block.
+		// This isn't critical so don't block for blockchain lock either.
+		if (!this.blockchainLock.tryLock())
+			return;
+
 		// This isn't critical so don't block for repository instance.
 		try (final Repository repository = RepositoryManager.tryRepository()) {
 			if (repository == null)
@@ -1196,6 +1201,8 @@ public class Controller extends Thread {
 				LOGGER.info("Couldn't delete some expired, unconfirmed transactions this round");
 			else
 				LOGGER.error("Repository issue while deleting expired unconfirmed transactions", e);
+		} finally {
+			this.blockchainLock.unlock();
 		}
 	}
 
@@ -2102,6 +2109,12 @@ public class Controller extends Thread {
 			}
 		}
 
+		// Even the genesis block has a height of 1
+		if (heightV2Message.getHeight() < 1) {
+			LOGGER.debug("Ignoring chain tip with invalid height from {}", peer);
+			return;
+		}
+
 		// Update peer chain tip data
 		BlockSummaryData newChainTipData = new BlockSummaryData(heightV2Message.getHeight(), heightV2Message.getSignature(), heightV2Message.getMinterPublicKey(), heightV2Message.getTimestamp());
 		peer.setChainTipData(newChainTipData);
@@ -2175,8 +2188,15 @@ public class Controller extends Thread {
 					return;
 				}
 
+				// Last entry is the chain tip, and even the genesis block has a height of 1
+				List<BlockSummaryData> chainTipSummaries = blockSummariesV2Message.getBlockSummaries();
+				if (chainTipSummaries.isEmpty() || chainTipSummaries.get(chainTipSummaries.size() - 1).getHeight() < 1) {
+					LOGGER.debug("Ignoring missing or invalid chain tip from {}", peer);
+					continue;
+				}
+
 				// Update peer chain tip data
-				peer.setChainTipSummaries(blockSummariesV2Message.getBlockSummaries());
+				peer.setChainTipSummaries(chainTipSummaries);
 
 				// Potentially synchronize
 				Synchronizer.getInstance().requestSync();

@@ -79,7 +79,7 @@ public class BlocksMessage extends Message {
 
             } catch (TransformationException e) {
                 LOGGER.warn(String.format("Received garbled BLOCKS message: %s", e.getMessage()));
-                return null;
+                throw new MessageException(e.getMessage(), e);
             }
 
         }

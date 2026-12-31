@@ -319,10 +319,10 @@
         // Build URL based on whether identifier exists and is not "default"
         let url;
         if (identifier && identifier !== 'default' && identifier.trim() !== '') {
-          url = host + '/arbitrary/resource/request/peers/' + service + '/' + name + '/' + identifier;
+          url = host + '/arbitrary/resource/request/peers/' + service + '/' + encodeURIComponent(name) + '/' + encodeURIComponent(identifier);
         } else {
           // Use endpoint without identifier for default resources
-          url = host + '/arbitrary/resource/request/peers/' + service + '/' + name;
+          url = host + '/arbitrary/resource/request/peers/' + service + '/' + encodeURIComponent(name);
         }
         
         const response = await fetch(url, {
@@ -395,7 +395,7 @@
         }
       }
 
-      var baseUrl = host + '/arbitrary/resource/status/' + service + '/' + name + '/' + identifier;
+      var baseUrl = host + '/arbitrary/resource/status/' + service + '/' + encodeURIComponent(name) + '/' + encodeURIComponent(identifier);
       var useBuild = false;
       var textStatus = "Loading...";
       var textProgress = "";
@@ -576,8 +576,8 @@
         document.getElementById("peer-info").style.display = "none";
       }
 
-        document.getElementById("status").innerHTML = textStatus;
-        document.getElementById("progress").innerHTML = textProgress;
+        document.getElementById("status").textContent = textStatus;
+        document.getElementById("progress").textContent = textProgress;
 
         checkStatusTimer = setTimeout(checkStatus, retryInterval);
       } catch (e) {

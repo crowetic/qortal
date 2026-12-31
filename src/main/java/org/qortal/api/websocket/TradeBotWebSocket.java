@@ -141,7 +141,10 @@ public class TradeBotWebSocket extends ApiWebSocket implements Listener {
         if (session.isOpen()) {
             try {
                 StringWriter stringWriter = new StringWriter();
-                marshall(stringWriter, tradeBotEntries);
+                // This doesn't need an API key, unlike GET /crosschain/tradebot, so leave out the secrets
+                marshall(stringWriter, tradeBotEntries.stream()
+                        .map(TradeBotData::withoutSecrets)
+                        .collect(Collectors.toList()));
                 String output = stringWriter.toString();
 
                 // Updated from sendStringByFuture to Jetty 10 async send pattern

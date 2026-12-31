@@ -18,6 +18,7 @@ import org.qortal.transaction.Transaction.TransactionType;
 import org.qortal.transform.Transformer;
 
 import java.awt.TrayIcon.MessageType;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -34,6 +35,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeoutException;
+import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 import java.util.stream.Collectors;
 
 /* NOTE: It is CRITICAL that we use OpenJDK and not Java SE because our uber jar repacks BouncyCastle which, in turn, unsigns BC causing it to be rejected as a security provider by Java SE. */
@@ -45,7 +50,8 @@ public class AutoUpdate extends Thread {
 	public static final String AGENTLIB_JVM_HOLDER_ARG = "-DQORTAL_agentlib=";
 
 	private static final Logger LOGGER = LogManager.getLogger(AutoUpdate.class);
-	private static final long CHECK_INTERVAL = 20 * 60 * 1000L; // ms
+	private long checkInterval = 20 * 60 * 1000L; // ms
+	private static final long JAVA_REMINDER_INTERVAL = 24 * 60 * 60 * 1000L; // ms
 
 	private static final int DEV_GROUP_ID = 1;
 	private static final int UPDATE_SERVICE = 1;
@@ -56,7 +62,16 @@ public class AutoUpdate extends Thread {
 	/** This byte value used to hide contents from deep-inspection firewalls in case they block updates. */
 	public static final byte XOR_VALUE = (byte) 0x5a;
 
+	/** Class files start with this value, and their major version is this much higher than the Java version they need. */
+	private static final int CLASS_FILE_MAGIC = 0xCAFEBABE;
+	private static final int CLASS_VERSION_OFFSET = 44;
+
 	private static AutoUpdate instance;
+
+	/** Java version needed by an update that we couldn't take, or 0 if there is none. */
+	private static int missingJavaVersion = 0;
+	private static byte[] missingJavaDownloadHash = null;
+	private static long lastJavaReport = 0;
 
 	private volatile boolean isStopping = false;
 
@@ -83,10 +98,14 @@ public class AutoUpdate extends Thread {
 
 		while (!isStopping) {
 			try {
-				Thread.sleep(CHECK_INTERVAL);
+				Thread.sleep(checkInterval);
 			} catch (InterruptedException e) {
 				return;
 			}
+
+			// The message about a missing Java version is easily missed, so repeat it from time to time
+			if (missingJavaVersion > 0 && System.currentTimeMillis() - lastJavaReport >= JAVA_REMINDER_INTERVAL)
+				reportMissingJavaVersion();
 
 			// Try to clean up any leftover downloads (but if have attempted update then don't delete new JAR)
 			if (!attemptedUpdate)
@@ -134,17 +153,24 @@ public class AutoUpdate extends Thread {
 				byte[] downloadHash = new byte[Transformer.SHA256_LENGTH];
 				byteBuffer.get(downloadHash);
 
+				if (Arrays.equals(downloadHash, missingJavaDownloadHash))
+					continue; // We already know that we can't take this one, but there might be another one later
+
 				LOGGER.info(String.format("Update's git commit hash: %s", HashCode.fromBytes(commitHash).toString()));
 
 				String[] autoUpdateRepos = Settings.getInstance().getAutoUpdateRepos();
-				for (String repo : autoUpdateRepos)
-					if (attemptUpdate(commitHash, downloadHash, repo, download, dockerDir)) {
+				for (String repo : autoUpdateRepos) {
+					UpdateResult result = attemptUpdate(commitHash, downloadHash, repo, download, dockerDir);
+					if (result == UpdateResult.INCOMPATIBLE)
+						break;
+					if (result == UpdateResult.READY) {
 						restartContainer = dockerDir != null;
 						// Consider ourselves updated so don't re-re-re-download
 						buildTimestamp = System.currentTimeMillis();
 						attemptedUpdate = true;
 						break;
 					}
+				}
 			} catch (DataException e) {
 				LOGGER.warn("Repository issue to find updates", e);
 			}
@@ -164,7 +190,9 @@ public class AutoUpdate extends Thread {
 		this.interrupt();
 	}
 
-	private static boolean attemptUpdate(byte[] commitHash, byte[] downloadHash, String repoBaseUri,
+	enum UpdateResult { FAILED, INCOMPATIBLE, READY }
+
+	static UpdateResult attemptUpdate(byte[] commitHash, byte[] downloadHash, String repoBaseUri,
 			Path newJar, Path dockerDir) {
 		String repoUri = String.format(repoBaseUri, HashCode.fromBytes(commitHash).toString());
 		LOGGER.info(String.format("Fetching update from %s", repoUri));
@@ -175,7 +203,17 @@ public class AutoUpdate extends Thread {
 		} catch (IOException e) {
 			LOGGER.warn("Unable to download or verify update from {}: {}", repoUri, e.getMessage());
 			deleteDownload(newJar);
-			return false; // failed - try another repo
+			return UpdateResult.FAILED; // failed - try another repo
+		}
+
+		// The update can't start, or even replace this version, if it needs a newer Java than the one we are using
+		int requiredJavaVersion = getRequiredJavaVersion(newJar);
+		if (requiredJavaVersion > Runtime.version().feature()) {
+			missingJavaVersion = requiredJavaVersion;
+			missingJavaDownloadHash = downloadHash;
+			deleteDownload(newJar);
+			reportMissingJavaVersion();
+			return UpdateResult.INCOMPATIBLE;
 		}
 
 		// Give repository a chance to backup in case things go badly wrong (if enabled)
@@ -195,11 +233,11 @@ public class AutoUpdate extends Thread {
 			try {
 				DockerUpdate.stage(dockerDir, newJar, jarHash);
 				LOGGER.info("Verified Core update staged for container restart");
-				return true;
+				return UpdateResult.READY;
 			} catch (IOException e) {
 				LOGGER.warn("Unable to stage Docker update", e);
 				deleteDownload(newJar);
-				return false;
+				return UpdateResult.FAILED;
 			}
 		}
 
@@ -228,7 +266,7 @@ public class AutoUpdate extends Thread {
 
 				try {
 					startApplyUpdateProcess(javaCmd);
-					return true; // applying update OK
+					return UpdateResult.READY; // applying update OK
 				} catch (Exception e) {
 					lastException = e;
 					LOGGER.error("Failed to apply update attempt {} (jvmArgs={}, java={}): {}", attempt, includeJvmArgs, javaCandidate, e.getMessage(), e);
@@ -239,7 +277,7 @@ public class AutoUpdate extends Thread {
 		logLaunchDiagnostics(javaHome, javaBinary, javaSpawnHelper, newJarAbsolute, javaCandidates, attempt, lastException);
 
 		deleteDownload(newJar);
-		return false; // failed - allow retries/repo fallback
+		return UpdateResult.FAILED; // failed - allow retries/repo fallback
 	}
 
 	private static void deleteDownload(Path newJar) {
@@ -273,6 +311,57 @@ public class AutoUpdate extends Thread {
 		} catch (NoSuchAlgorithmException e) {
 			throw new IOException("SHA-256 unavailable", e);
 		}
+	}
+
+	/**
+	 * Finds out which Java version an update needs, from the class files that are started first.
+	 *
+	 * @return Java version, e.g. 11, or 0 if unknown
+	 */
+	static int getRequiredJavaVersion(Path jar) {
+		int requiredJavaVersion = 0;
+
+		try (JarFile jarFile = new JarFile(jar.toFile())) {
+			// ApplyUpdate replaces the old version, then the main class is started
+			LinkedHashSet<String> classNames = new LinkedHashSet<>();
+			classNames.add(ApplyUpdate.class.getName());
+			classNames.add(DockerUpdate.class.getName());
+
+			Manifest manifest = jarFile.getManifest();
+			String mainClass = manifest == null ? null : manifest.getMainAttributes().getValue(Attributes.Name.MAIN_CLASS);
+			classNames.add(mainClass != null ? mainClass.trim() : Controller.class.getName());
+
+			for (String className : classNames) {
+				JarEntry entry = jarFile.getJarEntry(className.replace('.', '/') + ".class");
+				if (entry == null)
+					continue;
+
+				try (DataInputStream in = new DataInputStream(jarFile.getInputStream(entry))) {
+					if (in.readInt() != CLASS_FILE_MAGIC)
+						continue;
+
+					in.readUnsignedShort(); // minor version
+					requiredJavaVersion = Math.max(requiredJavaVersion, in.readUnsignedShort() - CLASS_VERSION_OFFSET);
+				}
+			}
+		} catch (IOException | RuntimeException e) {
+			LOGGER.warn("Unable to find out which Java version the update needs: {}", e.getMessage());
+		}
+
+		return requiredJavaVersion;
+	}
+
+	private static void reportMissingJavaVersion() {
+		lastJavaReport = System.currentTimeMillis();
+		int javaVersion = Runtime.version().feature();
+
+		LOGGER.warn("Not updating: the new version needs Java {} or later, but this node is running on Java {} ({}). "
+				+ "Please install a newer Java, then restart the node with it.",
+				missingJavaVersion, javaVersion, System.getProperty("java.home"));
+
+		SysTray.getInstance().showMessage(Translator.INSTANCE.translate("SysTray", "AUTO_UPDATE"),
+				Translator.INSTANCE.translate("SysTray", Settings.getInstance().getLocaleLang(), "AUTO_UPDATE_NEEDS_NEWER_JAVA", missingJavaVersion, javaVersion),
+				MessageType.WARNING);
 	}
 
 	static List<String> buildJavaCandidates(Path javaBinary) {

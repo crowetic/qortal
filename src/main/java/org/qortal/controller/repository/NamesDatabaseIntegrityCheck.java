@@ -2,6 +2,7 @@ package org.qortal.controller.repository;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.qortal.account.Account;
 import org.qortal.account.PublicKeyAccount;
 import org.qortal.api.resource.TransactionsResource.ConfirmationStatus;
 import org.qortal.data.naming.NameData;
@@ -10,6 +11,7 @@ import org.qortal.naming.Name;
 import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
 import org.qortal.repository.RepositoryManager;
+import org.qortal.transaction.Transaction.ApprovalStatus;
 import org.qortal.transaction.Transaction.TransactionType;
 import org.qortal.utils.Unicode;
 
@@ -41,6 +43,10 @@ public class NamesDatabaseIntegrityCheck {
                 // This name was never registered, so there's nothing to do
                 return modificationCount;
             }
+
+            // Transactions that weren't approved by their group haven't changed any names
+            Map<String, String> primaryNamesToCheck = this.removeUnapprovedName(name, transactions, repository);
+            transactions.removeIf(transactionData -> !isApplied(transactionData));
 
             // If this name has been updated at any point, we need to add transactions from the other names to the sequence
             int added = this.addAdditionalTransactionsRelatingToName(transactions, name, repository);
@@ -122,11 +128,68 @@ public class NamesDatabaseIntegrityCheck {
                 }
             }
 
+            this.resetPrimaryNames(primaryNamesToCheck, repository);
+
         } catch (DataException e) {
             LOGGER.warn("Unable to run integrity check for name {}: {}", name, e.getMessage());
         }
 
         return modificationCount;
+    }
+
+    /**
+     * Removes name if it only exists because an earlier rebuild applied transactions that weren't approved.
+     * <p>
+     * Returns accounts that have this name as primary name because of such a transaction, to be passed to resetPrimaryNames().
+     */
+    private Map<String, String> removeUnapprovedName(String name, List<TransactionData> transactions, Repository repository) throws DataException {
+        Map<String, String> primaryNamesToCheck = new HashMap<>();
+        for (TransactionData transactionData : transactions) {
+            if (!isApplied(transactionData)) {
+                Account creator = new PublicKeyAccount(repository, transactionData.getCreatorPublicKey());
+                if (creator.getPrimaryName().filter(name::equals).isPresent()) {
+                    primaryNamesToCheck.put(creator.getAddress(), name);
+                }
+            }
+        }
+
+        // There can also be transactions of names that only look the same
+        List<TransactionData> creatingTransactions = transactions.stream()
+                .filter(transactionData -> isCreatingName(transactionData, name))
+                .collect(Collectors.toList());
+
+        if (!creatingTransactions.isEmpty() && creatingTransactions.stream().noneMatch(NamesDatabaseIntegrityCheck::isApplied)
+                && repository.getNameRepository().fromName(name) != null) {
+            LOGGER.info("Removing name {} because its registration or update wasn't approved", name);
+            repository.getNameRepository().delete(name);
+        }
+
+        return primaryNamesToCheck;
+    }
+
+    /** Works out the primary name again for accounts that don't own theirs. */
+    private void resetPrimaryNames(Map<String, String> primaryNamesToCheck, Repository repository) throws DataException {
+        for (Map.Entry<String, String> entry : primaryNamesToCheck.entrySet()) {
+            NameData nameData = repository.getNameRepository().fromName(entry.getValue());
+            if (nameData == null || !nameData.getOwner().equals(entry.getKey())) {
+                Account account = new Account(repository, entry.getKey());
+                account.removePrimaryName();
+                account.resetPrimaryName(ConfirmationStatus.CONFIRMED);
+            }
+        }
+    }
+
+    private static boolean isCreatingName(TransactionData transactionData, String name) {
+        if (transactionData instanceof RegisterNameTransactionData) {
+            return name.equals(((RegisterNameTransactionData) transactionData).getName());
+        }
+
+        if (transactionData instanceof UpdateNameTransactionData) {
+            UpdateNameTransactionData updateNameTransactionData = (UpdateNameTransactionData) transactionData;
+            return name.equals(updateNameTransactionData.getNewName()) && !name.equals(updateNameTransactionData.getName());
+        }
+
+        return false;
     }
 
     public int rebuildAllNames() {
@@ -147,6 +210,12 @@ public class NamesDatabaseIntegrityCheck {
             int processedCount = 0;
             int logInterval = Math.max(1, totalNames / 10); // Log every 10%
 
+            // Needs to be done for all names first, as the primary names set by the rebuild depend on it
+            Map<String, String> primaryNamesToCheck = new HashMap<>();
+            for (String name : names) {
+                primaryNamesToCheck.putAll(this.removeUnapprovedName(name, this.fetchAllTransactionsInvolvingName(name, repository), repository));
+            }
+
             for (String name : names) {
                 modificationCount += this.rebuildName(name, repository);
                 processedCount++;
@@ -163,6 +232,8 @@ public class NamesDatabaseIntegrityCheck {
                             elapsedTime, estimatedTimeRemaining));
                 }
             }
+
+            this.resetPrimaryNames(primaryNamesToCheck, repository);
 
             long saveStartTime = System.currentTimeMillis();
             repository.saveChanges();
@@ -322,7 +393,7 @@ public class NamesDatabaseIntegrityCheck {
         List<RegisterNameTransactionData> registerNameTransactions = new ArrayList<>();
 
         for (TransactionData transactionData : this.nameTransactions) {
-            if (transactionData.getType() == TransactionType.REGISTER_NAME) {
+            if (transactionData.getType() == TransactionType.REGISTER_NAME && isApplied(transactionData)) {
                 RegisterNameTransactionData registerNameTransactionData = (RegisterNameTransactionData) transactionData;
                 registerNameTransactions.add(registerNameTransactionData);
             }
@@ -470,7 +541,7 @@ public class NamesDatabaseIntegrityCheck {
 
         // Get the latest update for this name (excluding REGISTER_NAME transactions)
         TransactionData latestUpdateToName = transactionsInvolvingName.stream()
-                .filter(txn -> txn.getType() != TransactionType.REGISTER_NAME)
+                .filter(txn -> txn.getType() != TransactionType.REGISTER_NAME && isApplied(txn))
                 .max(Comparator.comparing(TransactionData::getTimestamp))
                 .orElse(null);
 
@@ -541,7 +612,7 @@ public class NamesDatabaseIntegrityCheck {
         for (String otherName : otherNames) {
             List<TransactionData> otherNameTransactions = this.fetchAllTransactionsInvolvingName(otherName, repository);
             for (TransactionData otherNameTransactionData : otherNameTransactions) {
-                if (!existingTransactions.contains(otherNameTransactionData)) {
+                if (isApplied(otherNameTransactionData) && !existingTransactions.contains(otherNameTransactionData)) {
                     // Add new transaction relating to other name
                     transactions.add(otherNameTransactionData);
                     existingTransactions.add(otherNameTransactionData);
@@ -558,6 +629,24 @@ public class NamesDatabaseIntegrityCheck {
         return added;
     }
 
+    /** Returns whether a confirmed transaction has been applied, i.e. isn't waiting for approval, rejected, expired or invalid. */
+    private static boolean isApplied(TransactionData transactionData) {
+        return transactionData.getApprovalStatus() == ApprovalStatus.NOT_REQUIRED || isApproved(transactionData);
+    }
+
+    private static boolean isApproved(TransactionData transactionData) {
+        return transactionData.getApprovalStatus() == ApprovalStatus.APPROVED;
+    }
+
+    /** Returns height of the block that applied the transaction, which is a later one if it needed approval. */
+    private static int getAppliedHeight(TransactionData transactionData) {
+        if (isApproved(transactionData) && transactionData.getApprovalHeight() != null) {
+            return transactionData.getApprovalHeight();
+        }
+
+        return transactionData.getBlockHeight();
+    }
+
     private void sortTransactions(List<TransactionData> transactions) {
         Collections.sort(transactions, new Comparator() {
             public int compare(Object o1, Object o2) {
@@ -565,12 +654,18 @@ public class NamesDatabaseIntegrityCheck {
                 TransactionData td2 = (TransactionData) o2;
 
                 // Sort by block height first
-                int heightComparison = td1.getBlockHeight().compareTo(td2.getBlockHeight());
+                int heightComparison = Integer.compare(getAppliedHeight(td1), getAppliedHeight(td2));
                 if (heightComparison != 0) {
                     return heightComparison;
                 }
 
-                // Same height so compare timestamps
+                // Same height, and approved transactions are applied after the block's own transactions
+                int approvalComparison = Boolean.compare(isApproved(td1), isApproved(td2));
+                if (approvalComparison != 0) {
+                    return approvalComparison;
+                }
+
+                // Compare timestamps
                 int timestampComparison = Long.compare(td1.getTimestamp(), td2.getTimestamp());
                 if (timestampComparison != 0) {
                     return timestampComparison;

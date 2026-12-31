@@ -319,7 +319,7 @@ public interface TransactionRepository {
 	 */
 	public List<TransactionData> getApprovalExpiringTransactions(int blockHeight) throws DataException;
 
-	/** Returns list of transactions that had group-approval decided at passed block height. */
+	/** Returns list of transactions that had group-approval decided at passed block height, in rollback order. */
 	public List<TransactionData> getApprovalTransactionDecidedAtHeight(int approvalHeight) throws DataException;
 
 	/** Returns latest approval decision by given admin for given pending transaction signature. */
@@ -416,7 +416,7 @@ public interface TransactionRepository {
 
 	public void updateBlockSequence(byte[] signature, Integer sequence) throws DataException;
 
-	public void updateApprovalHeight(byte[] signature, Integer approvalHeight) throws DataException;
+	public void updateApprovalHeight(byte[] signature, Integer approvalHeight, Integer decisionSequence) throws DataException;
 
 	/**
 	 * Add transaction to unconfirmed transactions pile.
