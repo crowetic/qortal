@@ -900,13 +900,9 @@ public class BitcoinACCTv1 implements ACCT {
 
 		// Find 'redeem' message
 		for (MessageTransactionData messageTransactionData : messageTransactionsData) {
-			// Check message payload type/encryption
-			if (messageTransactionData.isText() || messageTransactionData.isEncrypted())
-				continue;
-
-			// Check message payload size
+			// Match the redeem payload as the AT sees it, independent of message display flags.
 			byte[] messageData = messageTransactionData.getData();
-			if (messageData.length != REDEEM_MESSAGE_LENGTH)
+			if (messageData == null || messageData.length != REDEEM_MESSAGE_LENGTH)
 				// Wrong payload length
 				continue;
 

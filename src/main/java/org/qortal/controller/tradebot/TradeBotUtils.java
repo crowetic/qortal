@@ -3,6 +3,8 @@ package org.qortal.controller.tradebot;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.bitcoinj.core.Transaction;
+import org.bitcoinj.core.TransactionOutPoint;
+import org.bitcoinj.core.TransactionOutput;
 import org.qortal.account.PrivateKeyAccount;
 import org.qortal.api.resource.CrossChainUtils;
 import org.qortal.crosschain.ACCT;
@@ -36,6 +38,29 @@ import org.qortal.controller.tradebot.TradeStates.State;
 public class TradeBotUtils {
 
     private static final Logger LOGGER = LogManager.getLogger(TradeBotUtils.class);
+
+    static TransactionOutput sellerOfferFunding(Bitcoiny coin, TradeBotData trade, String address,
+            byte[] script, long minimumAmount) throws ForeignBlockchainException {
+        List<TransactionOutput> candidates = coin.getUnspentHtlcOutputs(address, minimumAmount,
+                trade.getFundingTxid(), trade.getFundingOutputIndex());
+        try {
+            return BitcoinyHtlcFees.uniqueFunding(candidates, script, minimumAmount);
+        } catch (ForeignBlockchainException e) {
+            LOGGER.debug("Skipping offer response for {}: {}", trade.getAtAddress(), e.getMessage());
+            return null;
+        }
+    }
+
+    static void saveSellerFunding(Repository repository, TradeBotData trade, TransactionOutput funding)
+            throws DataException {
+        if (trade.hasFundingOutpoint())
+            return;
+        TransactionOutPoint point = funding.getOutPointFor();
+        trade.setFundingTxid(point.getHash().toString());
+        trade.setFundingOutputIndex(Math.toIntExact(point.getIndex()));
+        repository.getCrossChainRepository().save(trade);
+    }
+
     /**
      * Creates trade-bot entries from the 'Alice' viewpoint, i.e. matching Bitcoiny coin to existing offers.
      * <p>

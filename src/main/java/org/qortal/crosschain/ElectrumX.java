@@ -545,19 +545,9 @@ public class ElectrumX extends BitcoinyBlockchainProvider {
 					addresses.add((String) addressObj);
 				}
 
-				// For the purposes of Qortal we require all outputs to contain addresses
-				// Some servers omit this info, causing problems down the line with balance calculations
-				// Update: it turns out that they were just using a different key - "address" instead of "addresses"
-				// The code below can remain in place, just in case a peer returns a missing address in the future
-				if (addresses == null || addresses.isEmpty()) {
-					final String message = String.format("No output addresses returned for transaction %s", txHash);
-					LOGGER.warn("{}: No output addresses returned for transaction {}", this.blockchain.getCurrencyCode(), txHash);
-
-					uselessServers.add(serverResponse.getElectrumServer().getServer());
-					throw new ForeignBlockchainException(message);
-				}
-
-				outputs.add(new BitcoinyTransaction.Output(scriptPubKey, value, addresses));
+				// Some scripts, including OP_RETURN, have no address. Keep the output index and script.
+				outputs.add(new BitcoinyTransaction.Output(scriptPubKey, value,
+						addresses == null ? Collections.emptyList() : addresses));
 			}
 
 			transaction = new BitcoinyTransaction(txHash, size, locktime, timestamp, inputs, outputs);

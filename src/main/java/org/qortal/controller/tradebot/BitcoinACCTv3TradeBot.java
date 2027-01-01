@@ -510,32 +510,10 @@ public class BitcoinACCTv3TradeBot implements AcctTradeBot {
 			// Require a sufficient reserve before committing QORT to a new trade.
 			final long minimumAmountA = Math.addExact(tradeBotData.getForeignAmount(), BitcoinyHtlcFees.fundingReserve(bitcoin, feeTimestamp));
 
-			BitcoinyHTLC.Status htlcStatusA = BitcoinyHTLC.determineHtlcStatus(bitcoin.getBlockchainProvider(), p2shAddressA, minimumAmountA);
-
-			switch (htlcStatusA) {
-				case UNFUNDED:
-				case FUNDING_IN_PROGRESS:
-					// There might be another MESSAGE from someone else with an actually funded P2SH-A...
-					continue;
-
-				case REDEEM_IN_PROGRESS:
-				case REDEEMED:
-					// We've already redeemed this?
-					TradeBot.updateTradeBotState(repository, tradeBotData, State.BOB_DONE,
-							() -> String.format("P2SH-A %s already spent? Assuming trade complete", p2shAddressA));
-					return;
-
-				case REFUND_IN_PROGRESS:
-				case REFUNDED:
-					// This P2SH-A is burnt, but there might be another MESSAGE from someone else with an actually funded P2SH-A...
-					continue;
-
-				case FUNDED:
-					// Fall-through out of switch...
-					break;
-			}
-
-			BitcoinyHtlcFees.uniqueFunding(bitcoin.getUnspentOutputs(p2shAddressA, false), redeemScriptA, minimumAmountA);
+			TransactionOutput funding = TradeBotUtils.sellerOfferFunding(
+					bitcoin, tradeBotData, p2shAddressA, redeemScriptA, minimumAmountA);
+			if (funding == null)
+				continue;
 
 			// Good to go - send MESSAGE to AT
 
@@ -562,7 +540,8 @@ public class BitcoinACCTv3TradeBot implements AcctTradeBot {
 				if (outgoingMessageTransaction.isSignatureValid()) {
 					if (!TradeBacking.canLock(crossChainTradeData, messageTransactionData.getTimestamp(), offerMessageData.lockTimeA, NTP.getTime()))
 						continue;
-					ValidationResult result = outgoingMessageTransaction.importAsUnconfirmed();
+					ValidationResult result = outgoingMessageTransaction.importAsUnconfirmed(repo ->
+							TradeBotUtils.saveSellerFunding(repo, tradeBotData, funding));
 
 					if (result != ValidationResult.OK) {
 						LOGGER.warn(() -> String.format("Unable to send MESSAGE to AT %s: %s", messageRecipient, result.name()));
@@ -756,7 +735,9 @@ public class BitcoinACCTv3TradeBot implements AcctTradeBot {
 
 		// Fee for redeem/refund is subtracted from P2SH-A balance.
 		long minimumAmountA = crossChainTradeData.expectedForeignAmount;
-		BitcoinyHTLC.Status htlcStatusA = BitcoinyHTLC.determineHtlcStatus(bitcoin.getBlockchainProvider(), p2shAddressA, minimumAmountA);
+		BitcoinyHTLC.Status htlcStatusA = BitcoinyHTLC.determineHtlcStatus(
+				bitcoin.getBlockchainProvider(), p2shAddressA, minimumAmountA,
+				tradeBotData.getFundingTxid(), tradeBotData.getFundingOutputIndex());
 
 		switch (htlcStatusA) {
 			case UNFUNDED:
@@ -777,7 +758,8 @@ public class BitcoinACCTv3TradeBot implements AcctTradeBot {
 			case FUNDED: {
 				Coin redeemAmount = Coin.valueOf(crossChainTradeData.expectedForeignAmount);
 				ECKey redeemKey = ECKey.fromPrivate(tradeBotData.getTradePrivateKey());
-				List<TransactionOutput> fundingOutputs = bitcoin.getUnspentOutputs(p2shAddressA, false);
+				List<TransactionOutput> fundingOutputs = bitcoin.getUnspentHtlcOutputs(p2shAddressA, minimumAmountA,
+						tradeBotData.getFundingTxid(), tradeBotData.getFundingOutputIndex());
 
 				Transaction p2shRedeemTransaction = BitcoinyHtlcFees.buildRedeemTransaction(bitcoin, redeemAmount, redeemKey,
 						fundingOutputs, redeemScriptA, secretA, receivingAccountInfo);

@@ -268,7 +268,7 @@ public class PirateChainHTLC {
 			}
 
 			if (selected != null && (!Arrays.equals(selected.hash, unspentOutput.hash) || selected.index != unspentOutput.index))
-				throw new ForeignBlockchainException("Ambiguous ARRR funding outputs; retaining recovery record");
+				throw new ForeignBlockchainException.AmbiguousFundingException("Ambiguous ARRR funding outputs; retaining recovery record");
 			selected = unspentOutput;
 		}
 

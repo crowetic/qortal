@@ -285,14 +285,22 @@ public class BitcoinyHTLC {
 	 * @throws ForeignBlockchainException if error occurs
 	 */
 	public static Status determineHtlcStatus(BitcoinyBlockchainProvider blockchain, String p2shAddress, long minimumAmount) throws ForeignBlockchainException {
-		String compoundKey = String.format("%s-%s-%d-%d", blockchain.getNetId(), p2shAddress, minimumAmount, System.currentTimeMillis() / CACHE_TIMEOUT);
+		return determineHtlcStatus(blockchain, p2shAddress, minimumAmount, null, -1);
+	}
+
+	/** Restrict funding and settlement evidence to the seller's saved output, when known. */
+	public static Status determineHtlcStatus(BitcoinyBlockchainProvider blockchain, String p2shAddress, long minimumAmount,
+			String fundingTxid, int fundingIndex) throws ForeignBlockchainException {
+		String compoundKey = String.format("%s-%s-%d-%s-%d-%d", blockchain.getNetId(), p2shAddress, minimumAmount,
+				fundingTxid, fundingIndex, System.currentTimeMillis() / CACHE_TIMEOUT);
 
 		Status cachedStatus = STATUS_CACHE.getOrDefault(compoundKey, null);
 		if (cachedStatus != null)
 			return cachedStatus;
 
 		byte[] ourScriptPubKey = addressToScriptPubKey(p2shAddress);
-		List<TransactionHash> transactionHashes = blockchain.getAddressTransactions(ourScriptPubKey, BitcoinyBlockchainProvider.INCLUDE_UNCONFIRMED);
+		List<TransactionHash> transactionHashes = new ArrayList<>(blockchain.getAddressTransactions(
+				ourScriptPubKey, BitcoinyBlockchainProvider.INCLUDE_UNCONFIRMED));
 
 		// Sort by confirmed first, followed by ascending height
 		transactionHashes.sort(TransactionHash.CONFIRMED_FIRST.thenComparing(TransactionHash::getHeight));
@@ -314,9 +322,11 @@ public class BitcoinyHTLC {
 				// Wrong number of inputs
 				continue;
 
-			String scriptSig = bitcoinyTransaction.inputs.get(0).scriptSig;
+			BitcoinyTransaction.Input input = bitcoinyTransaction.inputs.get(0);
+			if (fundingTxid != null && (!fundingTxid.equals(input.outputTxHash) || fundingIndex != input.outputVout))
+				continue;
 
-			List<byte[]> scriptSigChunks = extractScriptSigChunks(HashCode.fromString(scriptSig).asBytes());
+			List<byte[]> scriptSigChunks = extractScriptSigChunks(input.scriptSig);
 			if (scriptSigChunks.size() < 3 || scriptSigChunks.size() > 4)
 				// Not valid chunks for our form of HTLC
 				continue;
@@ -342,20 +352,26 @@ public class BitcoinyHTLC {
 
 		// Check for funding
 		for (TransactionHash transactionInfo : transactionHashes) {
+			if (fundingTxid != null && !fundingTxid.equals(transactionInfo.txHash))
+				continue;
+
 			BitcoinyTransaction bitcoinyTransaction = transactionsByHash.get(transactionInfo.txHash);
 			if (bitcoinyTransaction == null)
 				// Should be present in map!
 				throw new ForeignBlockchainException("Cached Bitcoin transaction now missing?");
 
 			// Check outputs for our specific P2SH
-			for (BitcoinyTransaction.Output output : bitcoinyTransaction.outputs) {
+			for (int index = 0; index < bitcoinyTransaction.outputs.size(); ++index) {
+				if (fundingTxid != null && fundingIndex != index)
+					continue;
+				BitcoinyTransaction.Output output = bitcoinyTransaction.outputs.get(index);
 				// Check amount
 				if (output.value < minimumAmount)
 					// Output amount too small (not taking fees into account)
 					continue;
 
 				String scriptPubKeyHex = output.scriptPubKey;
-				if (!scriptPubKeyHex.equals(ourScriptPubKeyHex))
+				if (!ourScriptPubKeyHex.equals(scriptPubKeyHex))
 					// Not funding our specific P2SH
 					continue;
 
@@ -370,11 +386,19 @@ public class BitcoinyHTLC {
 		return cachedStatus;
 	}
 
-	private static List<byte[]> extractScriptSigChunks(byte[] scriptSigBytes) {
+	private static List<byte[]> extractScriptSigChunks(String scriptSig) {
+		if (scriptSig == null || scriptSig.isEmpty())
+			return Collections.emptyList();
+		byte[] scriptSigBytes;
+		try {
+			scriptSigBytes = HashCode.fromString(scriptSig).asBytes();
+		} catch (IllegalArgumentException e) {
+			return Collections.emptyList();
+		}
+
 		List<byte[]> chunks = new ArrayList<>();
 
 		int offset = 0;
-		int previousOffset = 0;
 		while (offset < scriptSigBytes.length) {
 			byte pushOp = scriptSigBytes[offset++];
 
@@ -391,11 +415,13 @@ public class BitcoinyHTLC {
 				pushOp = scriptSigBytes[offset++];
 			}
 
-			previousOffset = offset;
-			offset += Byte.toUnsignedInt(pushOp);
+			int length = Byte.toUnsignedInt(pushOp);
+			if (length > scriptSigBytes.length - offset)
+				return Collections.emptyList();
 
-			byte[] chunk = Arrays.copyOfRange(scriptSigBytes, previousOffset, offset);
+			byte[] chunk = Arrays.copyOfRange(scriptSigBytes, offset, offset + length);
 			chunks.add(chunk);
+			offset += length;
 		}
 
 		return chunks;

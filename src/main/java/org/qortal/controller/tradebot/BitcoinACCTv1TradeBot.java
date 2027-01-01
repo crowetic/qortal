@@ -608,7 +608,7 @@ public class BitcoinACCTv1TradeBot implements AcctTradeBot {
 		final byte[] originalLastTransactionSignature = tradeBotData.getLastTransactionSignature();
 
 		// Skip past previously processed messages
-		if (originalLastTransactionSignature != null)
+		if (originalLastTransactionSignature != null && !tradeBotData.hasFundingOutpoint())
 			for (int i = 0; i < messageTransactionsData.size(); ++i)
 				if (Arrays.equals(messageTransactionsData.get(i).getSignature(), originalLastTransactionSignature)) {
 					messageTransactionsData.subList(0, i + 1).clear();
@@ -642,32 +642,10 @@ public class BitcoinACCTv1TradeBot implements AcctTradeBot {
 			// Require a sufficient reserve before committing QORT to a new trade.
 			final long minimumAmountA = Math.addExact(tradeBotData.getForeignAmount() - P2SH_B_OUTPUT_AMOUNT, BitcoinyHtlcFees.fundingReserve(bitcoin, feeTimestampA));
 
-			BitcoinyHTLC.Status htlcStatusA = BitcoinyHTLC.determineHtlcStatus(bitcoin.getBlockchainProvider(), p2shAddressA, minimumAmountA);
-
-			switch (htlcStatusA) {
-				case UNFUNDED:
-				case FUNDING_IN_PROGRESS:
-					// There might be another MESSAGE from someone else with an actually funded P2SH-A...
-					continue;
-
-				case REDEEM_IN_PROGRESS:
-				case REDEEMED:
-					// This shouldn't occur, but defensively bump to next state
-					TradeBot.updateTradeBotState(repository, tradeBotData, State.BOB_WAITING_FOR_P2SH_B,
-							() -> String.format("P2SH-A %s already spent? Defensively checking P2SH-B next", p2shAddressA));
-					return;
-
-				case REFUND_IN_PROGRESS:
-				case REFUNDED:
-					// This P2SH-A is burnt, but there might be another MESSAGE from someone else with an actually funded P2SH-A...
-					continue;
-
-				case FUNDED:
-					// Fall-through out of switch...
-					break;
-			}
-
-			BitcoinyHtlcFees.uniqueFunding(bitcoin.getUnspentOutputs(p2shAddressA, false), redeemScriptA, minimumAmountA);
+			TransactionOutput funding = TradeBotUtils.sellerOfferFunding(
+					bitcoin, tradeBotData, p2shAddressA, redeemScriptA, minimumAmountA);
+			if (funding == null)
+				continue;
 
 			// Good to go - send MESSAGE to AT
 
@@ -690,7 +668,8 @@ public class BitcoinACCTv1TradeBot implements AcctTradeBot {
 				repository.discardChanges();
 				if (!TradeBacking.canLock(crossChainTradeData, messageTransactionData.getTimestamp(), offerMessageData.lockTimeA, NTP.getTime()))
 					continue;
-				ValidationResult result = outgoingMessageTransaction.importAsUnconfirmed();
+				ValidationResult result = outgoingMessageTransaction.importAsUnconfirmed(repo ->
+						TradeBotUtils.saveSellerFunding(repo, tradeBotData, funding));
 
 				if (result != ValidationResult.OK) {
 					LOGGER.warn(() -> String.format("Unable to send MESSAGE to AT %s: %s", messageRecipient, result.name()));
@@ -1063,7 +1042,9 @@ public class BitcoinACCTv1TradeBot implements AcctTradeBot {
 
 		// Fee for redeem/refund is subtracted from P2SH-A balance.
 		long minimumAmountA = crossChainTradeData.expectedForeignAmount - P2SH_B_OUTPUT_AMOUNT;
-		BitcoinyHTLC.Status htlcStatusA = BitcoinyHTLC.determineHtlcStatus(bitcoin.getBlockchainProvider(), p2shAddressA, minimumAmountA);
+		BitcoinyHTLC.Status htlcStatusA = BitcoinyHTLC.determineHtlcStatus(
+				bitcoin.getBlockchainProvider(), p2shAddressA, minimumAmountA,
+				tradeBotData.getFundingTxid(), tradeBotData.getFundingOutputIndex());
 
 		switch (htlcStatusA) {
 			case UNFUNDED:
@@ -1084,7 +1065,8 @@ public class BitcoinACCTv1TradeBot implements AcctTradeBot {
 			case FUNDED: {
 				Coin redeemAmount = Coin.valueOf(crossChainTradeData.expectedForeignAmount - P2SH_B_OUTPUT_AMOUNT);
 				ECKey redeemKey = ECKey.fromPrivate(tradeBotData.getTradePrivateKey());
-				List<TransactionOutput> fundingOutputs = bitcoin.getUnspentOutputs(p2shAddressA, false);
+				List<TransactionOutput> fundingOutputs = bitcoin.getUnspentHtlcOutputs(p2shAddressA, minimumAmountA,
+						tradeBotData.getFundingTxid(), tradeBotData.getFundingOutputIndex());
 
 				Transaction p2shRedeemTransaction = BitcoinyHtlcFees.buildRedeemTransaction(bitcoin, redeemAmount, redeemKey,
 						fundingOutputs, redeemScriptA, secretA, receivingAccountInfo);

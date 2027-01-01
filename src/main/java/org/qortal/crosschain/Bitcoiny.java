@@ -245,11 +245,24 @@ public abstract class Bitcoiny extends AbstractBitcoinNetParams implements Forei
 	 */
 	// TODO: don't return bitcoinj-based objects like TransactionOutput, use BitcoinyTransaction.Output instead
 	public List<TransactionOutput> getUnspentOutputs(String base58Address, boolean includeUnconfirmed) throws ForeignBlockchainException {
+		return getUnspentOutputs(base58Address, includeUnconfirmed, 0, null, -1);
+	}
 
+	/** Resolve confirmed HTLC outputs only if they can fund this trade or match its saved outpoint. */
+	public List<TransactionOutput> getUnspentHtlcOutputs(String base58Address, long minimumAmount,
+			String fundingTxid, int fundingIndex) throws ForeignBlockchainException {
+		return getUnspentOutputs(base58Address, false, minimumAmount, fundingTxid, fundingIndex);
+	}
+
+	private List<TransactionOutput> getUnspentOutputs(String base58Address, boolean includeUnconfirmed,
+			long minimumAmount, String fundingTxid, int fundingIndex) throws ForeignBlockchainException {
 		List<UnspentOutput> unspentOutputs = this.blockchainProvider.getUnspentOutputs(addressToScriptPubKey(base58Address), includeUnconfirmed);
 
 		List<Optional<TransactionOutput>> unspentTransactionOutputs = new ArrayList<>();
 		for (UnspentOutput unspentOutput : unspentOutputs) {
+			if (unspentOutput.value < minimumAmount || (fundingTxid != null
+					&& (unspentOutput.index != fundingIndex || !fundingTxid.equals(HashCode.fromBytes(unspentOutput.hash).toString()))))
+				continue;
 			unspentTransactionOutputs.add( getTransactionOutput(unspentOutput));
 		}
 
@@ -257,7 +270,7 @@ public abstract class Bitcoiny extends AbstractBitcoinNetParams implements Forei
 		if (missingCount > 0) {
 			throw new ForeignBlockchainException(String.format(
 					"Failed to resolve %d/%d unspent outputs for %s",
-					missingCount, unspentOutputs.size(), base58Address));
+					missingCount, unspentTransactionOutputs.size(), base58Address));
 		}
 
 		return unspentTransactionOutputs.stream().filter(Optional::isPresent)

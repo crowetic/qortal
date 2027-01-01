@@ -1,18 +1,73 @@
 package org.qortal.controller.tradebot;
 
+import org.bitcoinj.core.Coin;
+import org.bitcoinj.core.Transaction;
+import org.bitcoinj.params.MainNetParams;
+import org.bitcoinj.script.ScriptBuilder;
 import org.junit.Test;
+import org.qortal.account.PrivateKeyAccount;
 import org.qortal.controller.tradebot.BitcoinACCTv1TradeBot.State;
 import org.qortal.crosschain.AcctMode;
 import org.qortal.data.crosschain.CrossChainTradeData;
 import org.qortal.data.crosschain.TradeBotData;
+import org.qortal.group.Group;
 import org.qortal.repository.CrossChainRepository;
+import org.qortal.repository.DataException;
 import org.qortal.repository.Repository;
+import org.qortal.repository.RepositoryManager;
 import org.qortal.test.common.Common;
+import org.qortal.transaction.MessageTransaction;
+import org.qortal.transaction.Transaction.ValidationResult;
+import org.qortal.utils.NTP;
 
-import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
 public class SellerRecoveryTests extends Common {
+	@Test
+	public void sellerFundingAndLockMessageCommitTogether() throws Exception {
+		Common.useDefaultSettings();
+		Transaction funding = new Transaction(MainNetParams.get());
+		funding.addOutput(Coin.SATOSHI, ScriptBuilder.createP2SHOutputScript(new byte[20]));
+
+		try (Repository repository = RepositoryManager.getRepository()) {
+			PrivateKeyAccount account = Common.getTestAccount(repository, "alice");
+			String destination = Common.getTestAccount(repository, "bob").getAddress();
+			long time = NTP.getTime();
+			TradeBotData seller = new TradeBotData(new byte[32], "BitcoinACCTv3", "BOB_WAITING_FOR_MESSAGE", 15,
+					account.getAddress(), destination, time, 100L, account.getPublicKey(), new byte[20],
+					account.getAddress(), null, null, "BITCOIN", new byte[33], new byte[20],
+					100L, null, null, null, new byte[20]);
+			MessageTransaction message = MessageTransaction.build(repository, account, Group.NO_GROUP,
+					destination, new byte[] {1}, false, false);
+			message.getTransactionData().setFee(message.calcRecommendedFee());
+			message.sign(account);
+			byte[] signature = message.getTransactionData().getSignature();
+
+			try {
+				message.importAsUnconfirmed(repo -> {
+					TradeBotUtils.saveSellerFunding(repo, seller, funding.getOutput(0));
+					throw new DataException("simulated repository failure");
+				});
+				fail("Expected the import to roll back");
+			} catch (DataException e) {
+				assertEquals("simulated repository failure", e.getMessage());
+			}
+			assertFalse(repository.getTransactionRepository().exists(signature));
+			assertNull(repository.getCrossChainRepository().getTradeBotData(seller.getTradePrivateKey()));
+
+			seller.setFundingTxid(null);
+			assertEquals(ValidationResult.OK, message.importAsUnconfirmed(
+					repo -> TradeBotUtils.saveSellerFunding(repo, seller, funding.getOutput(0))));
+			try (Repository reopened = RepositoryManager.getRepository()) {
+				assertTrue(reopened.getTransactionRepository().exists(signature));
+				TradeBotData saved = reopened.getCrossChainRepository().getTradeBotData(seller.getTradePrivateKey());
+				assertEquals(funding.getTxId().toString(), saved.getFundingTxid());
+				assertEquals(0, saved.getFundingOutputIndex());
+			}
+		}
+	}
+
 	@Test
 	public void bitcoinV1ResumesOnlyMatchingSellerAtTheCorrectStep() throws Exception {
 		Common.useDefaultSettings();

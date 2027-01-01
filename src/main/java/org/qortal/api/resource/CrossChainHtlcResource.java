@@ -279,10 +279,18 @@ public class CrossChainHtlcResource {
 					|| trade.getReceivingAccountInfo().length != 20) return false;
 			byte[] script = BitcoinyHTLC.buildScript(data.partnerForeignPKH, data.lockTimeA, data.creatorForeignPKH, data.hashOfSecretA);
 			String address = coin.deriveP2shAddress(script);
-			if (BitcoinyHTLC.determineHtlcStatus(coin.getBlockchainProvider(), address, BitcoinyHtlcRecovery.paymentAmount(trade, data)) != BitcoinyHTLC.Status.FUNDED)
+			long amount = BitcoinyHtlcRecovery.paymentAmount(trade, data);
+			BitcoinyHTLC.Status status = trade.hasFundingOutpoint()
+					? BitcoinyHTLC.determineHtlcStatus(coin.getBlockchainProvider(), address, amount,
+							trade.getFundingTxid(), trade.getFundingOutputIndex())
+					: BitcoinyHTLC.determineHtlcStatus(coin.getBlockchainProvider(), address, amount);
+			if (status != BitcoinyHTLC.Status.FUNDED)
 				return false;
-			Transaction spend = BitcoinyHtlcFees.buildRedeemTransaction(coin, Coin.valueOf(BitcoinyHtlcRecovery.paymentAmount(trade, data)),
-					ECKey.fromPrivate(trade.getTradePrivateKey()), coin.getUnspentOutputs(address, false), script, secret, trade.getReceivingAccountInfo());
+			List<TransactionOutput> outputs = trade.hasFundingOutpoint()
+					? coin.getUnspentHtlcOutputs(address, amount, trade.getFundingTxid(), trade.getFundingOutputIndex())
+					: coin.getUnspentOutputs(address, false);
+			Transaction spend = BitcoinyHtlcFees.buildRedeemTransaction(coin, Coin.valueOf(amount),
+					ECKey.fromPrivate(trade.getTradePrivateKey()), outputs, script, secret, trade.getReceivingAccountInfo());
 			coin.broadcastTransaction(spend);
 			return true;
 		}

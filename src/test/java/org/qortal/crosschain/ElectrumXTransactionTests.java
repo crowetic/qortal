@@ -80,6 +80,21 @@ public class ElectrumXTransactionTests extends org.qortal.test.common.Common {
     }
 
     @Test(timeout = 15000)
+    public void outputWithoutAnAddressRetainsItsIndexAndScript() throws Exception {
+        try (Fixture f = new Fixture(0L, 10001L)) {
+            JSONObject script = f.output(0).getJSONObject("scriptPubKey");
+            script.remove("address");
+            script.remove("addresses");
+            script.put("hex", "6a");
+            BitcoinyTransaction transaction = f.provider.getTransaction(f.txid);
+            assertEquals(2, transaction.outputs.size());
+            assertEquals("6a", transaction.outputs.get(0).scriptPubKey);
+            assertTrue(transaction.outputs.get(0).addresses.isEmpty());
+            assertEquals(10001L, transaction.outputs.get(1).value);
+        }
+    }
+
+    @Test(timeout = 15000)
     public void largeAltcoinOutputUsesWireAmountWhenDoubleLosesAtomicUnits() throws Exception {
         assumeTrue(!currency.equals("BTC")); // 75 million coins is below LTC's supply, above BTC's.
         long amount = 75000000L * 100000000L + 23L;

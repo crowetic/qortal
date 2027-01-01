@@ -451,9 +451,9 @@ public class PirateChainRefundTests extends Common {
         }
     }
 
-    @Test public void spentOfferCandidatesDoNotCompleteSellerOrHideALaterFundedCandidate() throws Exception {
+    @Test public void unavailableOfferCandidatesDoNotCompleteSellerOrHideALaterFundedCandidate() throws Exception {
         data.constantsVerified = true;
-        for (BitcoinyHTLC.Status spent : List.of(BitcoinyHTLC.Status.REDEEM_IN_PROGRESS, BitcoinyHTLC.Status.REDEEMED)) {
+        for (boolean ambiguousFunding : List.of(false, true)) {
             TradeBotData seller = seller(3, SAPLING);
             seller.setState("BOB_WAITING_FOR_MESSAGE"); seller.setStateValue(15);
             when(at.getIsFinished()).thenReturn(false); data.mode = AcctMode.OFFERING;
@@ -469,8 +469,14 @@ public class PirateChainRefundTests extends Common {
             }
             when(messages.getMessagesByParticipants(any(), any(), any(), any(), any())).thenReturn(List.of(first));
             when(messages.exists(any(), any(), any())).thenReturn(true); // Later candidate's lock message already sent.
-            htlc.when(() -> PirateChainHTLC.determineHtlcStatus(any(), eq("b-1"), anyLong())).thenReturn(spent);
-            htlc.when(() -> PirateChainHTLC.determineHtlcStatus(any(), eq("b-2"), anyLong())).thenReturn(BitcoinyHTLC.Status.FUNDED);
+            var firstFunding = htlc.when(() -> PirateChainHTLC.getUnspentFundingOutput(eq(chain), eq("b-1"),
+                    anyLong(), isNull(), anyInt()));
+            if (ambiguousFunding)
+                firstFunding.thenThrow(new ForeignBlockchainException.AmbiguousFundingException("ambiguous funding"));
+            else
+                firstFunding.thenReturn(null);
+            htlc.when(() -> PirateChainHTLC.getUnspentFundingOutput(eq(chain), eq("b-2"),
+                    anyLong(), isNull(), anyInt())).thenReturn(funding(2, 10000L));
             PirateChainACCTv3 acct = mock(PirateChainACCTv3.class);
             when(acct.populateTradeData(repository, at)).thenReturn(data);
             try (MockedStatic<PirateChainACCTv3> accts = mockStatic(PirateChainACCTv3.class, CALLS_REAL_METHODS);

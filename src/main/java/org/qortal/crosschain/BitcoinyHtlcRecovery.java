@@ -121,14 +121,9 @@ public final class BitcoinyHtlcRecovery {
         }
         String address = coin.deriveP2shAddress(ctx.script);
         // Discovery depends on the agreed amount, not today's mutable fee setting.
-        List<TransactionOutput> outputs = coin.getUnspentOutputs(address, false);
-        if (trade.hasFundingOutpoint()) {
-            List<TransactionOutput> exact = new ArrayList<>();
-            for (TransactionOutput output : outputs)
-                if (trade.getFundingTxid().equals(output.getParentTransactionHash().toString())
-                        && trade.getFundingOutputIndex() == output.getIndex()) exact.add(output);
-            outputs = exact;
-        }
+        List<TransactionOutput> outputs = trade.hasFundingOutpoint()
+                ? coin.getUnspentHtlcOutputs(address, ctx.expected, trade.getFundingTxid(), trade.getFundingOutputIndex())
+                : coin.getUnspentOutputs(address, false);
         ctx.funding = BitcoinyHtlcFees.uniqueFunding(outputs, ctx.script, ctx.expected);
         return ctx;
     }

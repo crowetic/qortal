@@ -62,6 +62,11 @@ public class BitcoinyHtlcRecoveryTests extends Common {
             @Override public void setFeeRequired(long fee) { }
             @Override public int getMedianBlockTime() { return LOCK + 100; }
             @Override public List<TransactionOutput> getUnspentOutputs(String address, boolean pending) { return unspent; }
+            @Override public List<TransactionOutput> getUnspentHtlcOutputs(String address, long amount, String txid, int index) {
+                return unspent.stream().filter(output -> output.getValue().value >= amount && (txid == null
+                        || (txid.equals(output.getParentTransactionHash().toString()) && index == output.getIndex())))
+                        .collect(java.util.stream.Collectors.toList());
+            }
             @Override public String getUnusedReceiveAddress(String wallet) { return destination; }
             @Override public List<TransactionOutput> getOutputs(byte[] hash) { return funding.getOutputs(); }
         };

@@ -9,6 +9,7 @@ import org.qortal.account.PrivateKeyAccount;
 import org.qortal.asset.Asset;
 import org.qortal.block.Block;
 import org.qortal.crosschain.ACCT;
+import org.qortal.crosschain.BitcoinACCTv1;
 import org.qortal.crosschain.TradeBacking;
 import org.qortal.crosschain.AcctMode;
 import org.qortal.crypto.Crypto;
@@ -30,6 +31,7 @@ import org.qortal.data.transaction.MessageTransactionData;
 import org.qortal.data.transaction.TransactionData;
 import org.qortal.group.Group;
 import org.qortal.repository.DataException;
+import org.qortal.repository.MessageRepository;
 import org.qortal.repository.Repository;
 import org.qortal.repository.RepositoryManager;
 import org.qortal.test.common.BlockUtils;
@@ -83,6 +85,32 @@ public abstract class ACCTTests extends Common {
 	@Before
 	public void beforeTest() throws DataException {
 		Common.useDefaultSettings();
+	}
+
+	@Test
+	public void testRedeemPayloadIsMatchedIndependentlyOfDisplayFlags() throws DataException {
+		Repository repository = mock(Repository.class);
+		MessageRepository messages = mock(MessageRepository.class);
+		when(repository.getMessageRepository()).thenReturn(messages);
+		byte[] senderKey = new byte[32];
+		CrossChainTradeData trade = new CrossChainTradeData();
+		trade.qortalAtAddress = Crypto.toATAddress(new byte[32]);
+		trade.qortalPartnerAddress = Crypto.toAddress(senderKey);
+		trade.hashOfSecretA = hashOfSecretA;
+		byte[] payload = buildRedeemMessage(secretA, trade.qortalPartnerAddress);
+		if (getInstance() instanceof BitcoinACCTv1)
+			trade.hashOfSecretB = Crypto.hash160(Arrays.copyOfRange(payload, 32, 64));
+
+		BaseTransactionData base = new BaseTransactionData(0L, Group.NO_GROUP, null, senderKey, 0L, null);
+		for (boolean text : new boolean[] {false, true}) {
+			for (boolean encrypted : new boolean[] {false, true}) {
+				MessageTransactionData message = new MessageTransactionData(base, 4, 0, trade.qortalAtAddress,
+						0L, null, payload, text, encrypted);
+				when(messages.getMessagesByParticipants(null, trade.qortalAtAddress, null, null, null))
+						.thenReturn(List.of(message));
+				assertArrayEquals(secretA, getInstance().findSecretA(repository, trade));
+			}
+		}
 	}
 
 	@Test

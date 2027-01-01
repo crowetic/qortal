@@ -111,6 +111,42 @@ public class BitcoinyWalletParsingTests extends org.qortal.test.common.Common {
         verify(f.provider).broadcastTransaction(aryEq(HashCode.fromString(f.data.get("raw")).asBytes()), eq(f.data.get("txId")));
     }
 
+    @Test public void savedHtlcOutputIsResolvedWithoutDecodingOtherPayments() throws Exception {
+        Fixture f = new Fixture();
+        byte[] fundingHash = f.funding.getTxId().getBytes();
+        byte[] otherHash = Sha256Hash.of(new byte[] {42}).getBytes();
+        long value = f.funding.getOutput(0).getValue().value;
+        when(f.provider.getUnspentOutputs(any(byte[].class), eq(false))).thenReturn(List.of(
+                new UnspentOutput(otherHash, 0, 102, value),
+                new UnspentOutput(fundingHash, 0, 101, value)));
+
+        String address = LegacyAddress.fromScriptHash(params, new byte[20]).toString();
+        List<TransactionOutput> outputs = f.coin.getUnspentHtlcOutputs(address, value, f.funding.getTxId().toString(), 0);
+        assertEquals(1, outputs.size());
+        assertEquals(f.funding.getTxId(), outputs.get(0).getOutPointFor().getHash());
+        assertTrue(f.coin.getUnspentHtlcOutputs(address, value, f.funding.getTxId().toString(), 1).isEmpty());
+        verify(f.provider, never()).getRawTransaction(aryEq(otherHash));
+    }
+
+    @Test public void fundingHistoryAllowsAnEmptyWitnessScriptSig() throws Exception {
+        Fixture f = new Fixture();
+        byte[] scriptHash = new byte[20];
+        String address = LegacyAddress.fromScriptHash(params, scriptHash).toString();
+        String script = HashCode.fromBytes(org.bitcoinj.script.ScriptBuilder.createP2SHOutputScript(scriptHash).getProgram()).toString();
+        String fundingId = f.funding.getTxId().toString();
+        BitcoinyTransaction funding = new BitcoinyTransaction(fundingId, 100, 0, null,
+                List.of(new BitcoinyTransaction.Input("", -1, "00".repeat(32), 0)),
+                List.of(new BitcoinyTransaction.Output(script, 100000L)));
+        when(f.provider.getNetId()).thenReturn("witness-history-" + currency);
+        when(f.provider.getTransaction(fundingId)).thenReturn(funding);
+        when(f.provider.getAddressTransactions(any(byte[].class), eq(true)))
+                .thenReturn(List.of(new TransactionHash(100, fundingId)));
+
+        assertEquals(BitcoinyHTLC.Status.FUNDED, BitcoinyHTLC.determineHtlcStatus(f.provider, address, 100000L));
+        assertEquals(BitcoinyHTLC.Status.FUNDED, BitcoinyHTLC.determineHtlcStatus(f.provider, address, 100000L, fundingId, 0));
+        assertEquals(BitcoinyHTLC.Status.UNFUNDED, BitcoinyHTLC.determineHtlcStatus(f.provider, address, 100000L, fundingId, 1));
+    }
+
     @Test public void legacyHtlcSecretExtractionRemainsCompatible() throws Exception {
         checkHtlcSecret(false);
     }

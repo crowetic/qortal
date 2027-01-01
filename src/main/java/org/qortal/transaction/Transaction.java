@@ -825,6 +825,16 @@ public abstract class Transaction {
 	 * @throws DataException
 	 */
 	public ValidationResult importAsUnconfirmed() throws DataException {
+		return importAsUnconfirmed(null);
+	}
+
+	@FunctionalInterface
+	public interface UnconfirmedImportUpdate {
+		void save(Repository repository) throws DataException;
+	}
+
+	/** Save local state in the same repository commit as a locally imported transaction. */
+	public ValidationResult importAsUnconfirmed(UnconfirmedImportUpdate update) throws DataException {
 		// Attempt to acquire blockchain lock
 		ReentrantLock blockchainLock = Controller.getInstance().getBlockchainLock();
 		blockchainLock.lock();
@@ -857,6 +867,8 @@ public abstract class Transaction {
 			repository.getTransactionRepository().unconfirmTransaction(transactionData);
 
 			this.onImportAsUnconfirmed();
+			if (update != null)
+				update.save(repository);
 
 			repository.saveChanges();
 

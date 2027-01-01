@@ -71,6 +71,12 @@ public class ForeignBlockchainException extends Exception {
 		}
 	}
 
+	public static class AmbiguousFundingException extends ForeignBlockchainException {
+		public AmbiguousFundingException(String message) {
+			super(message);
+		}
+	}
+
 	public static class InsufficientFundsException extends ForeignBlockchainException {
 		public InsufficientFundsException() {
 			super();

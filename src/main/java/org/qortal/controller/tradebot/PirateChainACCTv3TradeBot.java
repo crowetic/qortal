@@ -669,26 +669,16 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 			// The buyer's reserve belongs to this output, not this seller's current fee setting.
 			final long minimumAmountA = tradeBotData.getForeignAmount();
 
-			BitcoinyHTLC.Status htlcStatusA = PirateChainHTLC.determineHtlcStatus(pirateChain.getBlockchainProvider(), p2shAddress, minimumAmountA);
-
-			switch (htlcStatusA) {
-				case UNFUNDED:
-				case FUNDING_IN_PROGRESS:
-					// There might be another MESSAGE from someone else with an actually funded P2SH-A...
-					continue;
-
-				case REDEEM_IN_PROGRESS:
-				case REDEEMED:
-				case REFUND_IN_PROGRESS:
-				case REFUNDED:
-					// A spent candidate does not settle this open offer. Keep checking
-					// messages; seller completion requires exact settlement in redeem().
-					continue;
-
-				case FUNDED:
-					// Fall-through out of switch...
-					break;
+			UnspentOutput funding;
+			try {
+				funding = PirateChainHTLC.getUnspentFundingOutput(pirateChain.getBlockchainProvider(), p2shAddress,
+						minimumAmountA, tradeBotData.getFundingTxid(), tradeBotData.getFundingOutputIndex());
+			} catch (ForeignBlockchainException.AmbiguousFundingException e) {
+				LOGGER.debug("Skipping ARRR offer response for {}: {}", tradeBotData.getAtAddress(), e.getMessage());
+				continue;
 			}
+			if (funding == null || funding.height <= 0)
+				continue;
 
 			// Good to go - send MESSAGE to AT
 
@@ -715,7 +705,8 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 				if (outgoingMessageTransaction.isSignatureValid()) {
 					if (!TradeBacking.canLock(crossChainTradeData, messageTransactionData.getTimestamp(), offerMessageData.lockTimeA, NTP.getTime()))
 						continue;
-					ValidationResult result = outgoingMessageTransaction.importAsUnconfirmed();
+					ValidationResult result = outgoingMessageTransaction.importAsUnconfirmed(repo ->
+							saveSellerFunding(repo, tradeBotData, funding, minimumAmountA));
 
 					if (result != ValidationResult.OK) {
 						LOGGER.warn(() -> String.format("Unable to send MESSAGE to AT %s: %s", messageRecipient, result.name()));
@@ -1186,6 +1177,18 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 		LOGGER.warn("ARRR funding fee unavailable for AT {} (trade {}); falling back to 10000",
 				trade.getAtAddress(), trade.getTradeNativeAddress());
 		return 10000L;
+	}
+
+	private static void saveSellerFunding(Repository repository, TradeBotData trade, UnspentOutput funding, long amount)
+			throws DataException {
+		if (trade.hasFundingOutpoint())
+			return;
+		try {
+			recordFundingDetails(trade, funding, amount);
+		} catch (ForeignBlockchainException e) {
+			throw new DataException("Unable to save ARRR seller funding", e);
+		}
+		repository.getCrossChainRepository().save(trade);
 	}
 
 	private static void recordFundingDetails(TradeBotData trade, UnspentOutput funding, long expectedAmount) throws ForeignBlockchainException {
