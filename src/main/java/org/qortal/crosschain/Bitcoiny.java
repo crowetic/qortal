@@ -430,7 +430,7 @@ public abstract class Bitcoiny extends AbstractBitcoinNetParams implements Forei
 			try {
 				byte[] rawTransactionBytes = this.blockchainProvider.getRawTransaction(txHash);
 
-				Transaction transaction = deserializeTransaction(rawTransactionBytes);
+				Transaction transaction = deserializeTransparentTransaction(rawTransactionBytes);
 				if (!Arrays.equals(txHash, transaction.getTxId().getBytes()))
 					throw new ForeignBlockchainException("Previous transaction hash mismatch");
 				return transaction.getOutputs();
@@ -452,15 +452,52 @@ public abstract class Bitcoiny extends AbstractBitcoinNetParams implements Forei
 	 * ARRR transactions use PirateChainTransaction and the native wallet instead.
 	 */
 	Transaction deserializeTransaction(byte[] rawTransactionBytes) throws ForeignBlockchainException {
-		Context.propagate(bitcoinjContext);
-		MessageSerializer serializer = this.params.getSerializer(false).withProtocolVersion(
-				Math.max(this.params.getDefaultSerializer().getProtocolVersion(),
-						NetworkParameters.ProtocolVersion.WITNESS_VERSION.getBitcoinProtocolVersion()));
-		Transaction transaction = serializer.makeTransaction(rawTransactionBytes);
+		Transaction transaction = transactionSerializer().makeTransaction(rawTransactionBytes);
 		if (transaction.getMessageSize() != rawTransactionBytes.length
 				|| !Arrays.equals(rawTransactionBytes, transaction.bitcoinSerialize()))
 			throw new ForeignBlockchainException("Invalid raw transaction encoding");
 		return transaction;
+	}
+
+	private MessageSerializer transactionSerializer() {
+		Context.propagate(bitcoinjContext);
+		return this.params.getSerializer(false).withProtocolVersion(
+				Math.max(this.params.getDefaultSerializer().getProtocolVersion(),
+						NetworkParameters.ProtocolVersion.WITNESS_VERSION.getBitcoinProtocolVersion()));
+	}
+
+	/**
+	 * Litecoin puts optional MWEB data after the transparent inputs, outputs and witness,
+	 * immediately before locktime. This projection is for output lookup. Callers must check
+	 * the transparent transaction ID against the requested ID.
+	 */
+	Transaction deserializeTransparentTransaction(byte[] raw) throws ForeignBlockchainException {
+		if (!Litecoin.CURRENCY_CODE.equals(getCurrencyCode()) || raw.length < 6
+				|| raw[4] != 0 || (raw[5] & 8) == 0)
+			return deserializeTransaction(raw);
+
+		if (raw[5] != 8 && raw[5] != 9)
+			throw new ForeignBlockchainException("Unsupported Litecoin transaction flags");
+		boolean witness = raw[5] == 9;
+		byte[] projected = Arrays.copyOf(raw, raw.length - (witness ? 0 : 2));
+		if (witness)
+			projected[5] = 1;
+		else
+			System.arraycopy(raw, 6, projected, 4, raw.length - 6);
+
+		// Bitcoinj's provisional locktime starts at the MWEB marker. Keep the prefix
+		// before that field and replace it with the actual final four bytes.
+		Transaction prefix = transactionSerializer().makeTransaction(projected);
+		int extension = prefix.getMessageSize() - Integer.BYTES;
+		int locktime = projected.length - Integer.BYTES;
+		if (prefix.getInputs().isEmpty() || extension <= 4 || extension >= locktime
+				|| (projected[extension] != 0 && projected[extension] != 1)
+				|| (projected[extension] == 0 && (extension + 1 != locktime || prefix.getOutputs().isEmpty()))
+				|| (projected[extension] == 1 && extension + 1 >= locktime))
+			throw new ForeignBlockchainException("Invalid or unsupported Litecoin MWEB transaction");
+
+		System.arraycopy(projected, locktime, projected, extension, Integer.BYTES);
+		return deserializeTransaction(Arrays.copyOf(projected, extension + Integer.BYTES));
 	}
 
 	/**

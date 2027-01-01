@@ -5,6 +5,7 @@ import org.qortal.crypto.TrustlessSSLSocketFactory;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.util.Objects;
@@ -100,6 +101,12 @@ public class ElectrumServer {
 
     public ChainableServer getServer() {
         return this.server;
+    }
+
+    InetAddress getRemoteAddress() {
+        synchronized (this.serverLock) {
+            return this.socket == null ? null : this.socket.getInetAddress();
+        }
     }
 
     public Optional<ChainableServerConnection> closeServer(ChainableServer server, String requestedBy, String notes) {

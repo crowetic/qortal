@@ -184,7 +184,7 @@ public class CrossChainHtlcResource {
 			summary = "Redeems HTLC associated with supplied AT",
 			description = "To be used by a QORT seller (Bob) who needs to redeem ARRR/LTC/DOGE/etc proceeds that are stuck in a P2SH.<br>" +
 					"This requires Bob's trade bot data to be present in the database for this AT.<br>" +
-					"It will fail if the buyer has yet to redeem the QORT held in the AT.",
+					"It will fail if the buyer has yet to redeem the QORT held in the AT. A true result acknowledges a broadcast. Settlement is checked separately.",
 			responses = {
 					@ApiResponse(
 							content = @Content(mediaType = MediaType.TEXT_PLAIN, schema = @Schema(type = "boolean"))
@@ -226,7 +226,7 @@ public class CrossChainHtlcResource {
 			summary = "Redeems HTLC for all applicable ATs in tradebot data",
 			description = "To be used by a QORT seller (Bob) who needs to redeem ARRR/LTC/DOGE/etc proceeds that are stuck in P2SH transactions.<br>" +
 					"This requires Bob's trade bot data to be present in the database for any ATs that need redeeming.<br>" +
-					"Returns true if a new spend was broadcast for at least one attempt. ARRR remains pending until three confirmations. More detail is available in the logs.",
+					"Returns true if a spend broadcast was acknowledged for at least one attempt. Redemption remains pending until confirmation. More detail is available in the logs.",
 			responses = {
 					@ApiResponse(
 							content = @Content(mediaType = MediaType.TEXT_PLAIN, schema = @Schema(type = "boolean"))
@@ -278,21 +278,9 @@ public class CrossChainHtlcResource {
 					|| data.lockTimeA == null || trade.getReceivingAccountInfo() == null
 					|| trade.getReceivingAccountInfo().length != 20) return false;
 			byte[] script = BitcoinyHTLC.buildScript(data.partnerForeignPKH, data.lockTimeA, data.creatorForeignPKH, data.hashOfSecretA);
-			String address = coin.deriveP2shAddress(script);
 			long amount = BitcoinyHtlcRecovery.paymentAmount(trade, data);
-			BitcoinyHTLC.Status status = trade.hasFundingOutpoint()
-					? BitcoinyHTLC.determineHtlcStatus(coin.getBlockchainProvider(), address, amount,
-							trade.getFundingTxid(), trade.getFundingOutputIndex())
-					: BitcoinyHTLC.determineHtlcStatus(coin.getBlockchainProvider(), address, amount);
-			if (status != BitcoinyHTLC.Status.FUNDED)
-				return false;
-			List<TransactionOutput> outputs = trade.hasFundingOutpoint()
-					? coin.getUnspentHtlcOutputs(address, amount, trade.getFundingTxid(), trade.getFundingOutputIndex())
-					: coin.getUnspentOutputs(address, false);
-			Transaction spend = BitcoinyHtlcFees.buildRedeemTransaction(coin, Coin.valueOf(amount),
-					ECKey.fromPrivate(trade.getTradePrivateKey()), outputs, script, secret, trade.getReceivingAccountInfo());
-			coin.broadcastTransaction(spend);
-			return true;
+			return BitcoinySellerRedemption.progress(repository, trade, coin, amount, script, secret)
+					== BitcoinySellerRedemption.Result.SUBMITTED;
 		}
 	}
 

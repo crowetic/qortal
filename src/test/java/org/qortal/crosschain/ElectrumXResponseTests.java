@@ -1,5 +1,6 @@
 package org.qortal.crosschain;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -28,6 +29,26 @@ import static org.junit.Assert.*;
 
 /** Exercise real socket replies without remote servers, wallet keys or timing sleeps. */
 public class ElectrumXResponseTests {
+	private static final String TXID = "12".repeat(32);
+
+	@Test(timeout = 15000)
+	public void corroborationRequiresDistinctPeersAtTheSameBlockAndDepth() throws Exception {
+		try (Fixture fixture = new Fixture("confirmation", "confirmation", "127.0.0.2")) {
+			assertTrue(fixture.provider.hasCorroboratedConfirmation(new byte[] {0x51}, TXID, 3));
+			assertFalse(fixture.provider.hasCorroboratedConfirmation(new byte[] {0x51}, TXID, 4));
+			assertEquals(2, fixture.available.size());
+		}
+		try (Fixture fixture = new Fixture("confirmation", "different-block", "127.0.0.2")) {
+			assertFalse(fixture.provider.hasCorroboratedConfirmation(new byte[] {0x51}, TXID, 3));
+		}
+		try (Fixture fixture = new Fixture("confirmation", "unconfirmed", "127.0.0.2")) {
+			assertFalse(fixture.provider.hasCorroboratedConfirmation(new byte[] {0x51}, TXID, 3));
+		}
+		try (Fixture fixture = new Fixture("confirmation", "confirmation", "127.0.0.1")) {
+			assertFalse(fixture.provider.hasCorroboratedConfirmation(new byte[] {0x51}, TXID, 3));
+			assertEquals(0, fixture.healthy.requests.get());
+		}
+	}
 
 	@Test(timeout = 15000)
 	public void reportedRelayFeeConvertsCoinPerKilobyteExactly() throws Exception {
@@ -109,8 +130,12 @@ public class ElectrumXResponseTests {
 		final AtomicInteger inFlight;
 
 		Fixture(String slowReply, boolean alternative) throws Exception {
-			slow = new ReplyServer(slowReply, 123L);
-			healthy = new ReplyServer("valid", 456L);
+			this(slowReply, alternative ? "valid" : null, "127.0.0.1");
+		}
+
+		Fixture(String slowReply, String healthyReply, String healthyAddress) throws Exception {
+			slow = new ReplyServer(slowReply, 123L, "127.0.0.1");
+			healthy = new ReplyServer(healthyReply, 456L, healthyAddress);
 			provider = new ElectrumX("response-fixture", "00".repeat(32), List.of(), Map.of());
 			// Seed only loopback connections; never start discovery or maintenance threads.
 			Field started = field("connectionManagementStarted");
@@ -121,16 +146,17 @@ public class ElectrumXResponseTests {
 			ElectrumX.Server slowServer = configuration(slow);
 			for (int i = 0; i < 6; i++) slowServer.addResponseTime(6000L);
 			slowConnection = connect(slowServer);
-			if (alternative) connect(configuration(healthy));
+			if (healthyReply != null) connect(configuration(healthy));
 		}
 
 		private ElectrumX.Server configuration(ReplyServer reply) {
-			return new ElectrumX.Server("127.0.0.1", ChainableServer.ConnectionType.TCP, reply.listener.getLocalPort());
+			return new ElectrumX.Server(reply.listener.getInetAddress().getHostAddress(),
+					ChainableServer.ConnectionType.TCP, reply.listener.getLocalPort());
 		}
 
 		private ElectrumServer connect(ElectrumX.Server server) throws Exception {
 			ElectrumServer connection = ElectrumServer.createInstance(server,
-					new InetSocketAddress("127.0.0.1", server.getPort()), 3000,
+					new InetSocketAddress(server.getHostName(), server.getPort()), 3000,
 					new ChainableServerConnectionRecorder(10));
 			connections.add(connection);
 			available.add(connection);
@@ -161,14 +187,17 @@ public class ElectrumXResponseTests {
 	}
 
 	private static class ReplyServer implements AutoCloseable {
-		final ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+		final ServerSocket listener;
 		final AtomicInteger requests = new AtomicInteger();
 		final AtomicReference<Throwable> failure = new AtomicReference<>();
 		final ExecutorService worker = Executors.newSingleThreadExecutor();
 		volatile Socket client;
 		volatile boolean closing;
 
-		ReplyServer(String reply, long balance) throws Exception {
+		ReplyServer(String reply, long balance, String bindAddress) throws Exception {
+			listener = new ServerSocket(0, 1, InetAddress.getByName(bindAddress));
+			if (reply == null)
+				return;
 			worker.submit(() -> {
 				try (Socket socket = listener.accept()) {
 					client = socket;
@@ -177,10 +206,18 @@ public class ElectrumXResponseTests {
 						String line;
 						while ((line = input.readLine()) != null) {
 							JSONObject request = new JSONObject(line);
-							assertEquals(reply.contains("relay") ? "blockchain.relayfee" : "blockchain.scripthash.get_balance", request.getString("method"));
 							requests.incrementAndGet();
 							JSONObject response = new JSONObject().put("id", request.get("id")).put("jsonrpc", "2.0");
-							if (reply.equals("relay"))
+							String method = request.getString("method");
+							if (method.equals("blockchain.scripthash.get_history")) {
+								response.put("result", new JSONArray().put(new JSONObject().put("tx_hash", TXID)
+										.put("height", reply.equals("unconfirmed") ? -1 : 100)));
+							} else if (method.equals("blockchain.headers.subscribe")) {
+								response.put("result", new JSONObject().put("height", 102));
+							} else if (method.equals("blockchain.block.header")) {
+								assertEquals(100, request.getJSONArray("params").getInt(0));
+								response.put("result", (reply.equals("different-block") ? "01" : "00").repeat(120));
+							} else if (reply.equals("relay"))
 								response.put("result", new java.math.BigDecimal("0.001"));
 							else if (reply.equals("bad-relay"))
 								response.put("result", "not-a-number");

@@ -4,7 +4,7 @@ import java.util.Comparator;
 
 public class TransactionHash {
 
-	public static final Comparator<TransactionHash> CONFIRMED_FIRST = (a, b) -> Boolean.compare(a.height != 0, b.height != 0);
+	public static final Comparator<TransactionHash> CONFIRMED_FIRST = Comparator.comparing(tx -> tx.height <= 0);
 
 	public final int height;
 	public final String txHash;
@@ -23,7 +23,7 @@ public class TransactionHash {
 	}
 
 	public String toString() {
-		return this.height == 0
+		return this.height <= 0
 				? String.format("txHash %s (unconfirmed)", this.txHash)
 				: String.format("txHash %s (height %d)", this.txHash, this.height);
 	}

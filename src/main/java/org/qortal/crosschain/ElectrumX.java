@@ -16,6 +16,7 @@ import org.qortal.crypto.Crypto;
 import org.qortal.utils.BitTwiddling;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.text.DecimalFormat;
@@ -24,10 +25,12 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -189,6 +192,7 @@ public class ElectrumX extends BitcoinyBlockchainProvider {
 	private volatile boolean connectionManagementStarted = false;
 	private volatile long lastRpcTimeMs = 0L;
 	private final AtomicInteger inFlightRpcCount = new AtomicInteger(0);
+	private final AtomicLong lastConfirmationRefill = new AtomicLong();
 	private final Map<ChainableServer, Integer> serverFailureCounts = new ConcurrentHashMap<>();
 	private final Map<ChainableServer, Long> serverLastProbeTime = new ConcurrentHashMap<>();
 	private volatile boolean initialProbeCompleted = false;
@@ -592,7 +596,7 @@ public class ElectrumX extends BitcoinyBlockchainProvider {
 		try {
 			Object hex = transactionJson.get("hex");
 			byte[] bytes = hex instanceof String ? HashCode.fromString((String) hex).asBytes() : getRawTransaction(txHash);
-			Transaction transaction = this.blockchain.deserializeTransaction(bytes);
+			Transaction transaction = this.blockchain.deserializeTransparentTransaction(bytes);
 			if (!transaction.getTxId().toString().equalsIgnoreCase(txHash)
 					|| transaction.getOutputs().size() != outputsJson.size())
 				throw new ForeignBlockchainException.NetworkException("Raw transaction identity/output count mismatch from ElectrumX");
@@ -633,7 +637,7 @@ public class ElectrumX extends BitcoinyBlockchainProvider {
 			JSONObject transactionInfo = (JSONObject) rawTransactionInfo;
 
 			Long height = (Long) transactionInfo.get("height");
-			if (!includeUnconfirmed && (height == null || height == 0))
+			if (height == null || (!includeUnconfirmed && height <= 0))
 				// We only want confirmed transactions
 				continue;
 
@@ -643,6 +647,106 @@ public class ElectrumX extends BitcoinyBlockchainProvider {
 		}
 
 		return transactionHashes;
+	}
+
+	@Override
+	public boolean hasCorroboratedConfirmation(byte[] script, String txid, int confirmations)
+			throws ForeignBlockchainException {
+		if (confirmations < 1)
+			throw new IllegalArgumentException("Confirmations must be positive");
+
+		byte[] scriptHash = Crypto.digest(script);
+		Bytes.reverse(scriptHash);
+		String scriptHashHex = HashCode.fromBytes(scriptHash).toString();
+		Set<String> hosts = new HashSet<>();
+		Set<InetAddress> addresses = new HashSet<>();
+		Set<String> confirmedBlocks = new HashSet<>();
+		this.inFlightRpcCount.incrementAndGet();
+		this.lastRpcTimeMs = System.currentTimeMillis();
+		try {
+			ensureConnectionManagementStarted();
+			if (this.availableConnections.isEmpty())
+				startMakingConnections();
+			if (this.connections.size() < 2 && this.maximumConnections >= 2) {
+				long previous = lastConfirmationRefill.get();
+				if (this.lastRpcTimeMs - previous >= 60_000L
+						&& lastConfirmationRefill.compareAndSet(previous, this.lastRpcTimeMs)) {
+					LOGGER.debug("Electrum settlement needs two peers; requesting additional connections");
+					try {
+						this.scheduleMakeConnections.execute(this::makeMoreConnections);
+					} catch (RejectedExecutionException e) {
+						// The provider is shutting down. Keep settlement pending.
+					}
+				}
+			}
+			// All evidence for a vote must come from the same connection.
+			for (ElectrumServer server : new ArrayList<>(this.availableConnections)) {
+				if (hosts.size() >= 4)
+					break;
+				String host = server.getServer().getHostName().toLowerCase(Locale.ROOT);
+				InetAddress address = server.getRemoteAddress();
+				if (address == null || hosts.contains(host) || addresses.contains(address)
+						|| !this.availableConnections.remove(server))
+					continue;
+				hosts.add(host);
+				addresses.add(address);
+				try {
+					String block = confirmedBlock(server, scriptHashHex, txid, confirmations);
+					if (block != null && !confirmedBlocks.add(block))
+						return true;
+				} catch (ForeignBlockchainException e) {
+					LOGGER.debug("Electrum peer {} could not corroborate transaction confirmation: {}", host, e.getMessage());
+				} finally {
+					releaseServer(server);
+				}
+			}
+			return false;
+		} finally {
+			this.lastRpcTimeMs = System.currentTimeMillis();
+			this.inFlightRpcCount.decrementAndGet();
+		}
+	}
+
+	private String confirmedBlock(ElectrumServer server, String scriptHash, String txid, int confirmations)
+			throws ForeignBlockchainException {
+		Object history = confirmationRpc(server, "blockchain.scripthash.get_history", scriptHash);
+		if (!(history instanceof JSONArray))
+			return null;
+		for (Object entry : (JSONArray) history) {
+			if (!(entry instanceof JSONObject))
+				continue;
+			JSONObject transaction = (JSONObject) entry;
+			Object height = transaction.get("height");
+			if (!txid.equals(transaction.get("tx_hash")) || !(height instanceof Long)
+					|| (Long) height <= 0 || (Long) height > Integer.MAX_VALUE)
+				continue;
+			Object tip = confirmationRpc(server, "blockchain.headers.subscribe");
+			if (!(tip instanceof JSONObject))
+				return null;
+			Object tipHeight = ((JSONObject) tip).get("height");
+			if (!(tipHeight instanceof Long) || (Long) tipHeight > Integer.MAX_VALUE
+					|| (Long) tipHeight < (Long) height + confirmations - 1L)
+				return null;
+			Object header = confirmationRpc(server, "blockchain.block.header", height);
+			if (header instanceof String) {
+				String hex = (String) header;
+				if (hex.length() >= 160 && hex.length() <= 32_768 && hex.length() % 2 == 0
+						&& hex.matches("[0-9a-fA-F]+"))
+					return height + ":" + hex.toLowerCase(Locale.ROOT);
+			}
+			return null;
+		}
+		return null;
+	}
+
+	private Object confirmationRpc(ElectrumServer server, String method, Object... params) throws ForeignBlockchainException {
+		Object result = connectedRpc(server, method, params);
+		if (result == null) {
+			this.connections.remove(server);
+			server.closeServer(this.getClass().getSimpleName(), "No settlement confirmation response");
+			throw new ForeignBlockchainException.NetworkException("No response to " + method);
+		}
+		return result;
 	}
 
 	@Override

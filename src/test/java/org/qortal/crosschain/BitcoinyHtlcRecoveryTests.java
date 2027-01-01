@@ -1,5 +1,6 @@
 package org.qortal.crosschain;
 
+import com.google.common.hash.HashCode;
 import org.bitcoinj.core.*;
 import org.bitcoinj.params.MainNetParams;
 import org.bitcoinj.script.Script;
@@ -99,7 +100,7 @@ public class BitcoinyHtlcRecoveryTests extends Common {
     }
     @After public void closeMocks() { Collections.reverse(statics); statics.forEach(MockedStatic::close); }
 
-    private void select(boolean refund) {
+    private void select(boolean refund) throws ForeignBlockchainException {
         ECKey key = refund ? buyer : seller;
         data.mode = refund ? AcctMode.REFUNDED : AcctMode.REDEEMED;
         destination = coin.pkhToAddress(key.getPubKeyHash());
@@ -109,12 +110,17 @@ public class BitcoinyHtlcRecoveryTests extends Common {
                 refund ? "public-synthetic-wallet" : null, null, LOCK, key.getPubKeyHash());
         setFunding(10_000);
     }
-    private void setFunding(long reserve) {
+    private void setFunding(long reserve) throws ForeignBlockchainException {
         byte[] script = BitcoinyHTLC.buildScript(buyer.getPubKeyHash(), LOCK, seller.getPubKeyHash(), data.hashOfSecretA);
         funding = new Transaction(MainNetParams.get());
         funding.addInput(Sha256Hash.wrap("12".repeat(32)), 7, new Script(new byte[0]));
         funding.addOutput(Coin.valueOf(AMOUNT + reserve), ScriptBuilder.createP2SHOutputScript(org.qortal.crypto.Crypto.hash160(script)));
         unspent = List.of(funding.getOutput(0));
+        String txid = funding.getTxId().toString();
+        when(provider.getNetId()).thenReturn(UUID.randomUUID().toString());
+        when(provider.getAddressTransactions(any(byte[].class), eq(true))).thenReturn(List.of(new TransactionHash(90, txid)));
+        when(provider.getTransaction(txid)).thenReturn(new BitcoinyTransaction(txid, 0, 0, null, List.of(),
+                List.of(new BitcoinyTransaction.Output(HashCode.fromBytes(funding.getOutput(0).getScriptBytes()).toString(), AMOUNT + reserve))));
     }
     private HtlcRecoveryApproval approve(HtlcRecoveryQuote q) {
         HtlcRecoveryApproval a = new HtlcRecoveryApproval(); a.tradeAddress = q.tradeAddress; a.quoteId = q.quoteId; a.expiresAt = q.expiresAt; return a;
@@ -183,9 +189,41 @@ public class BitcoinyHtlcRecoveryTests extends Common {
         submit(false); String txid = HtlcRecoveryState.decode(trade.getLastTransactionSignature()).txid;
         when(provider.getAddressTransactions(any(byte[].class), eq(true))).thenReturn(List.of(new TransactionHash(99, txid)));
         assertTrue(BitcoinyHtlcRecovery.holdPending(repository, trade));
-        when(provider.getCurrentHeight()).thenReturn(101);
+        when(provider.hasCorroboratedConfirmation(any(byte[].class), eq(txid), eq(3))).thenReturn(true);
         assertFalse(BitcoinyHtlcRecovery.holdPending(repository, trade));
         assertTrue(HtlcRecoveryState.decode(trade.getLastTransactionSignature()).confirmed);
+    }
+
+    @Test public void ordinaryRedemptionRetriesTheSameSpendAfterRestartAndWaitsForCorroboration() throws Exception {
+        setFunding(50_000L);
+        trade.setFundingTxid(funding.getTxId().toString());
+        trade.setFundingOutputIndex(0);
+        byte[] script = BitcoinyHTLC.buildScript(buyer.getPubKeyHash(), LOCK, seller.getPubKeyHash(), data.hashOfSecretA);
+        assertEquals(BitcoinySellerRedemption.Result.SUBMITTED, sellerProgress(script));
+        byte[] initial = broadcast.clone();
+        String txid = HtlcRecoveryState.decode(trade.getLastTransactionSignature()).txid;
+        assertEquals("BOB_WAITING_FOR_AT_REDEEM", trade.getState());
+        assertEquals(BitcoinySellerRedemption.Result.PENDING, sellerProgress(script));
+        trade = TradeBotData.fromJson(trade.toJson());
+        broadcast = null; // Simulate loss of the first server's mempool.
+        time += 120_000L;
+        feeRate *= 2; // Retry the same signed payout even when the current fee policy changes.
+        when(provider.hasCorroboratedConfirmation(any(byte[].class), eq(txid), eq(1))).thenReturn(true);
+        assertEquals(BitcoinySellerRedemption.Result.PENDING, sellerProgress(script));
+        when(provider.hasCorroboratedConfirmation(any(byte[].class), eq(txid), eq(1))).thenReturn(false);
+        assertEquals(BitcoinySellerRedemption.Result.SUBMITTED, sellerProgress(script));
+        assertArrayEquals(initial, broadcast);
+        assertFalse(HtlcRecoveryState.decode(trade.getLastTransactionSignature()).confirmed);
+        assertEquals(BitcoinySellerRedemption.Result.PENDING, sellerProgress(script));
+        when(provider.hasCorroboratedConfirmation(any(byte[].class), eq(txid), eq(3))).thenReturn(true);
+        assertEquals(BitcoinySellerRedemption.Result.CONFIRMED, sellerProgress(script));
+        assertTrue(HtlcRecoveryState.decode(trade.getLastTransactionSignature()).confirmed);
+        assertEquals(BitcoinySellerRedemption.Result.CONFIRMED, sellerProgress(script));
+        verify(provider, times(2)).broadcastTransaction(any(byte[].class), eq(txid));
+    }
+
+    private BitcoinySellerRedemption.Result sellerProgress(byte[] script) throws Exception {
+        return BitcoinySellerRedemption.progress(repository, trade, coin, AMOUNT, script, secret);
     }
     @Test public void wrongPendingTransactionCannotClearIntent() throws Exception {
         submit(false); broadcast = funding.bitcoinSerialize();

@@ -71,9 +71,20 @@ public class CrossChainHtlcCompatibilityTests extends Common {
                 clock.when(NTP::getTime).thenReturn(1800000000000L);
                 status.when(() -> BitcoinyHTLC.determineHtlcStatus(provider, address, data.expectedForeignAmount)).thenReturn(BitcoinyHTLC.Status.FUNDED);
                 assertTrue(symbols[index], redeem ? new CrossChainHtlcResource().redeemAllHtlc("dummy") : new CrossChainHtlcResource().refundAllHtlc("dummy"));
-                ArgumentCaptor<Transaction> spend = ArgumentCaptor.forClass(Transaction.class); verify(coin).broadcastTransaction(spend.capture());
-                assertEquals(100000000L, spend.getValue().getOutput(0).getValue().value);
-                spend.getValue().getInput(0).getScriptSig().correctlySpends(spend.getValue(), 0, funding.getOutput(0).getScriptPubKey(), Script.ALL_VERIFY_FLAGS);
+                Transaction spend;
+                if (redeem) {
+                    ArgumentCaptor<byte[]> bytes = ArgumentCaptor.forClass(byte[].class);
+                    verify(provider).broadcastTransaction(bytes.capture(), anyString());
+                    spend = new Transaction(params, bytes.getValue());
+                    assertEquals("BOB_WAITING_FOR_AT_REDEEM", trade.getState());
+                    assertFalse(HtlcRecoveryState.decode(trade.getLastTransactionSignature()).confirmed);
+                } else {
+                    ArgumentCaptor<Transaction> transaction = ArgumentCaptor.forClass(Transaction.class);
+                    verify(coin).broadcastTransaction(transaction.capture());
+                    spend = transaction.getValue();
+                }
+                assertEquals(100000000L, spend.getOutput(0).getValue().value);
+                spend.getInput(0).getScriptSig().correctlySpends(spend, 0, funding.getOutput(0).getScriptPubKey(), Script.ALL_VERIFY_FLAGS);
             }
         }
     }

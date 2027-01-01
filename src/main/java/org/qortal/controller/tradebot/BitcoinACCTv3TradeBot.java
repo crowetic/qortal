@@ -699,7 +699,7 @@ public class BitcoinACCTv3TradeBot implements AcctTradeBot {
 	 * <p>
 	 * (This could potentially be 'improved' to send BTC to any address of Bob's choosing by changing the transaction output).
 	 * <p>
-	 * If trade-bot successfully broadcasts the transaction, then this specific trade is done.
+	 * The seller remains in this state until the foreign payout is confirmed.
 	 * @throws ForeignBlockchainException
 	 */
 	private void handleBobWaitingForAtRedeem(Repository repository, TradeBotData tradeBotData,
@@ -711,12 +711,19 @@ public class BitcoinACCTv3TradeBot implements AcctTradeBot {
 
 		// If AT is REFUNDED or CANCELLED then something has gone wrong
 		if (crossChainTradeData.mode == AcctMode.REFUNDED || crossChainTradeData.mode == AcctMode.CANCELLED) {
+			// A Qortal reorg can temporarily remove the redemption. Retain the existing foreign spend.
+			if (BitcoinySellerRedemption.hasPendingIntent(tradeBotData))
+				return;
+
 			// Alice hasn't redeemed the QORT, so there is no point in trying to redeem the BTC
 			TradeBot.updateTradeBotState(repository, tradeBotData, State.BOB_REFUNDED,
 					() -> String.format("AT %s has auto-refunded - trade aborted", tradeBotData.getAtAddress()));
 
 			return;
 		}
+
+		if (crossChainTradeData.mode != AcctMode.REDEEMED || crossChainTradeData.lockTimeA == null)
+			return;
 
 		byte[] secretA = BitcoinACCTv3.getInstance().findSecretA(repository, crossChainTradeData);
 		if (secretA == null) {
@@ -731,43 +738,10 @@ public class BitcoinACCTv3TradeBot implements AcctTradeBot {
 		byte[] receivingAccountInfo = tradeBotData.getReceivingAccountInfo();
 		int lockTimeA = crossChainTradeData.lockTimeA;
 		byte[] redeemScriptA = BitcoinyHTLC.buildScript(crossChainTradeData.partnerForeignPKH, lockTimeA, crossChainTradeData.creatorForeignPKH, crossChainTradeData.hashOfSecretA);
-		String p2shAddressA = bitcoin.deriveP2shAddress(redeemScriptA);
-
-		// Fee for redeem/refund is subtracted from P2SH-A balance.
-		long minimumAmountA = crossChainTradeData.expectedForeignAmount;
-		BitcoinyHTLC.Status htlcStatusA = BitcoinyHTLC.determineHtlcStatus(
-				bitcoin.getBlockchainProvider(), p2shAddressA, minimumAmountA,
-				tradeBotData.getFundingTxid(), tradeBotData.getFundingOutputIndex());
-
-		switch (htlcStatusA) {
-			case UNFUNDED:
-			case FUNDING_IN_PROGRESS:
-				// P2SH-A suddenly not funded? Our best bet at this point is to hope for AT auto-refund
-				return;
-
-			case REDEEM_IN_PROGRESS:
-			case REDEEMED:
-				// Double-check that we have redeemed P2SH-A...
-				break;
-
-			case REFUND_IN_PROGRESS:
-			case REFUNDED:
-				// Wait for AT to auto-refund
-				return;
-
-			case FUNDED: {
-				Coin redeemAmount = Coin.valueOf(crossChainTradeData.expectedForeignAmount);
-				ECKey redeemKey = ECKey.fromPrivate(tradeBotData.getTradePrivateKey());
-				List<TransactionOutput> fundingOutputs = bitcoin.getUnspentHtlcOutputs(p2shAddressA, minimumAmountA,
-						tradeBotData.getFundingTxid(), tradeBotData.getFundingOutputIndex());
-
-				Transaction p2shRedeemTransaction = BitcoinyHtlcFees.buildRedeemTransaction(bitcoin, redeemAmount, redeemKey,
-						fundingOutputs, redeemScriptA, secretA, receivingAccountInfo);
-
-				bitcoin.broadcastTransaction(p2shRedeemTransaction);
-				break;
-			}
-		}
+		long amount = BitcoinyHtlcRecovery.paymentAmount(tradeBotData, crossChainTradeData);
+		if (BitcoinySellerRedemption.progress(repository, tradeBotData, bitcoin, amount, redeemScriptA, secretA)
+				!= BitcoinySellerRedemption.Result.CONFIRMED)
+			return;
 
 		String receivingAddress = bitcoin.pkhToAddress(receivingAccountInfo);
 

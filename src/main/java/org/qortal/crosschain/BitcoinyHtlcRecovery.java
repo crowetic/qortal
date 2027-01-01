@@ -120,6 +120,9 @@ public final class BitcoinyHtlcRecovery {
             ctx.destination = coin.pkhToAddress(ctx.receiving);
         }
         String address = coin.deriveP2shAddress(ctx.script);
+        if (!refund && !trade.hasFundingOutpoint()
+                && BitcoinyHTLC.determineHtlcStatus(coin.getBlockchainProvider(), address, ctx.expected) != BitcoinyHTLC.Status.FUNDED)
+            throw new ForeignBlockchainException("Legacy seller funding cannot be verified as unspent");
         // Discovery depends on the agreed amount, not today's mutable fee setting.
         List<TransactionOutput> outputs = trade.hasFundingOutpoint()
                 ? coin.getUnspentHtlcOutputs(address, ctx.expected, trade.getFundingTxid(), trade.getFundingOutputIndex())
@@ -159,8 +162,8 @@ public final class BitcoinyHtlcRecovery {
     public static HtlcRecoveryQuote preview(Repository repository, TradeBotData trade, boolean refund)
             throws DataException, ForeignBlockchainException {
         HtlcRecoveryState pending = HtlcRecoveryState.decode(trade.getLastTransactionSignature());
-        if (pending != null && !pending.confirmed)
-            throw new ForeignBlockchainException("Approved HTLC recovery is pending: " + pending.txid + "; no replacement submitted");
+        if (pending != null)
+            throw new ForeignBlockchainException("HTLC spend already recorded: " + pending.txid);
         return quote(context(repository, trade, refund), refund, Math.addExact(now(), QUOTE_LIFETIME));
     }
 
@@ -176,8 +179,8 @@ public final class BitcoinyHtlcRecovery {
         TradeBotData latest = repository.getCrossChainRepository().getTradeBotData(trade.getTradePrivateKey());
         if (latest == null) throw new ForeignBlockchainException("Recovery record no longer exists");
         HtlcRecoveryState previous = HtlcRecoveryState.decode(latest.getLastTransactionSignature());
-        if (previous != null && !previous.confirmed)
-            throw new ForeignBlockchainException("Approved recovery already pending: " + previous.txid + "; no replacement submitted");
+        if (previous != null)
+            throw new ForeignBlockchainException("HTLC spend already recorded: " + previous.txid);
         Context ctx = context(repository, latest, refund);
         HtlcRecoveryQuote current = quote(ctx, refund, approval.expiresAt);
         if (!MessageDigest.isEqual(HashCode.fromString(approval.quoteId).asBytes(), HashCode.fromString(current.quoteId).asBytes()))
@@ -199,7 +202,7 @@ public final class BitcoinyHtlcRecovery {
     /** Hold ordinary spending/deletion until the explicitly approved transaction has three confirmations. */
     public static boolean holdPending(Repository repository, TradeBotData trade) throws DataException, ForeignBlockchainException {
         HtlcRecoveryState state = HtlcRecoveryState.decode(trade.getLastTransactionSignature());
-        if (state == null || state.confirmed) return false;
+        if (state == null || state.confirmed || state.automaticSeller) return false;
         if (!trade.hasFundingOutpoint()) throw new ForeignBlockchainException("Pending recovery lacks its saved funding outpoint");
         ACCT acct = SupportedBlockchain.getAcctByName(trade.getAcctName());
         if (acct == null || !(acct.getBlockchain() instanceof Bitcoiny)) return true;
@@ -215,13 +218,10 @@ public final class BitcoinyHtlcRecovery {
         List<TransactionOutput> funding = coin.getOutputs(HashCode.fromString(trade.getFundingTxid()).asBytes());
         if (trade.getFundingOutputIndex() >= funding.size()) throw new ForeignBlockchainException("Pending funding output is missing");
         byte[] script = funding.get(trade.getFundingOutputIndex()).getScriptBytes();
-        for (TransactionHash item : coin.getBlockchainProvider().getAddressTransactions(script, true)) {
-            if (state.txid.equals(item.txHash) && item.height > 0
-                    && coin.getBlockchainProvider().getCurrentHeight() - item.height + 1 >= 3) {
-                trade.setLastTransactionSignature(new HtlcRecoveryState(state.txid, state.attemptedAt, state.fee, true).encode());
-                repository.getCrossChainRepository().save(trade); repository.saveChanges();
-                return false;
-            }
+        if (coin.getBlockchainProvider().hasCorroboratedConfirmation(script, state.txid, 3)) {
+            trade.setLastTransactionSignature(new HtlcRecoveryState(state.txid, state.attemptedAt, state.fee, true).encode());
+            repository.getCrossChainRepository().save(trade); repository.saveChanges();
+            return false;
         }
         return true;
     }

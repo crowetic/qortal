@@ -232,10 +232,12 @@ public class BitcoinyHTLC {
 		if (secret != NO_SECRET_CACHE_ENTRY)
 			return secret;
 
-		List<byte[]> rawTransactions = bitcoiny.getAddressTransactions(p2shAddress);
-
-		for (byte[] rawTransaction : rawTransactions) {
-			Transaction transaction = bitcoiny.deserializeTransaction(rawTransaction);
+		List<TransactionHash> history = bitcoiny.getAddressTransactions(p2shAddress, false);
+		for (TransactionHash entry : history) {
+			byte[] rawTransaction = bitcoiny.getBlockchainProvider().getRawTransaction(HashCode.fromString(entry.txHash).asBytes());
+			Transaction transaction = bitcoiny.deserializeTransparentTransaction(rawTransaction);
+			if (!transaction.getTxId().toString().equals(entry.txHash))
+				throw new ForeignBlockchainException("HTLC history transaction ID mismatch");
 
 			// Cycle through inputs, looking for one that spends our HTLC
 			for (TransactionInput input : transaction.getInputs()) {
@@ -263,7 +265,7 @@ public class BitcoinyHTLC {
 					continue;
 
 				secret = scriptChunks.get(0).data;
-				if (secret.length != BitcoinyHTLC.SECRET_LENGTH)
+				if (secret == null || secret.length != BitcoinyHTLC.SECRET_LENGTH)
 					continue;
 
 				// Cache secret for a while
@@ -340,9 +342,9 @@ public class BitcoinyHTLC {
 
 			if (scriptSigChunks.size() == 4)
 				// If we have 4 chunks, then secret is present, hence redeem
-				cachedStatus = transactionInfo.height == 0 ? Status.REDEEM_IN_PROGRESS : Status.REDEEMED;
+				cachedStatus = transactionInfo.height <= 0 ? Status.REDEEM_IN_PROGRESS : Status.REDEEMED;
 			else
-				cachedStatus = transactionInfo.height == 0 ? Status.REFUND_IN_PROGRESS : Status.REFUNDED;
+				cachedStatus = transactionInfo.height <= 0 ? Status.REFUND_IN_PROGRESS : Status.REFUNDED;
 
 			STATUS_CACHE.put(compoundKey, cachedStatus);
 			return cachedStatus;
@@ -375,7 +377,7 @@ public class BitcoinyHTLC {
 					// Not funding our specific P2SH
 					continue;
 
-				cachedStatus = transactionInfo.height == 0 ? Status.FUNDING_IN_PROGRESS : Status.FUNDED;
+				cachedStatus = transactionInfo.height <= 0 ? Status.FUNDING_IN_PROGRESS : Status.FUNDED;
 				STATUS_CACHE.put(compoundKey, cachedStatus);
 				return cachedStatus;
 			}

@@ -8,6 +8,8 @@ import org.junit.Test;
 import org.qortal.account.PrivateKeyAccount;
 import org.qortal.controller.tradebot.BitcoinACCTv1TradeBot.State;
 import org.qortal.crosschain.AcctMode;
+import org.qortal.crosschain.HtlcRecoveryState;
+import org.qortal.data.at.ATData;
 import org.qortal.data.crosschain.CrossChainTradeData;
 import org.qortal.data.crosschain.TradeBotData;
 import org.qortal.group.Group;
@@ -24,6 +26,26 @@ import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
 public class SellerRecoveryTests extends Common {
+	@Test
+	public void qortalReorgRetainsThePendingSellerSpend() throws Exception {
+		Common.useDefaultSettings();
+		Repository repository = mock(Repository.class);
+		TradeBotData seller = mock(TradeBotData.class);
+		when(seller.getLastTransactionSignature()).thenReturn(
+				new HtlcRecoveryState("11".repeat(32), 1L, 10_000L, false, true).encode());
+		ATData at = mock(ATData.class);
+		when(at.getIsFinished()).thenReturn(true);
+		CrossChainTradeData trade = new CrossChainTradeData();
+		trade.mode = AcctMode.REFUNDED;
+
+		var waiting = BitcoinACCTv3TradeBot.class.getDeclaredMethod("handleBobWaitingForAtRedeem",
+				Repository.class, TradeBotData.class, ATData.class, CrossChainTradeData.class);
+		waiting.setAccessible(true);
+		waiting.invoke(BitcoinACCTv3TradeBot.getInstance(), repository, seller, at, trade);
+		verify(seller, never()).setState(anyString());
+		verifyNoInteractions(repository);
+	}
+
 	@Test
 	public void sellerFundingAndLockMessageCommitTogether() throws Exception {
 		Common.useDefaultSettings();
